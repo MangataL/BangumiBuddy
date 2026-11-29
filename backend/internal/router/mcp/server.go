@@ -59,11 +59,12 @@ func Register(mux *http.ServeMux, origin *url.URL, version string, issuer author
 		// A reverse proxy can forward the public Host over loopback. Check it against the configured host below.
 		DisableLocalhostProtection: true,
 	})
+	grantScopes := mcpoauth.GrantScopes()
 	protected := auth.RequireBearerToken(issuer.VerifyToken, &auth.RequireBearerTokenOptions{
 		ResourceMetadataURL: origin.String() + resourceMetadataPath,
 	})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		info := auth.TokenInfoFromContext(r.Context())
-		if !slices.ContainsFunc(info.Scopes, func(s string) bool { return slices.Contains(metadata.ScopesSupported, s) }) {
+		if !slices.ContainsFunc(info.Scopes, func(s string) bool { return slices.Contains(grantScopes, s) }) {
 			w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_scope", resource_metadata="`+origin.String()+resourceMetadataPath+`"`)
 			http.Error(w, "缺少 MCP 权限", http.StatusForbidden)
 			return

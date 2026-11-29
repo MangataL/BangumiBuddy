@@ -113,7 +113,7 @@ func openIssuer(ctx context.Context, db *sql.DB, origin string, authenticator au
 		Stores:        kv.Stores{ReplayCache: kv.CacheReplay{Cache: cache}},
 		AuthorizationServer: &theauth.AuthorizationServerConfig{
 			Issuer:                     origin,
-			Resources:                  []theauth.ProtectedResource{{Identifier: origin + "/mcp", Scopes: SupportedScopes()}},
+			Resources:                  []theauth.ProtectedResource{{Identifier: origin + "/mcp", Scopes: GrantScopes()}},
 			CIMD:                       cimd,
 			AllowAnonymousRegistration: true,
 			AccessTokenRevocation:      true,
