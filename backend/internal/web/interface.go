@@ -9,6 +9,7 @@ import (
 type Interface interface {
 	ListBangumis(ctx context.Context, req subscriber.ListBangumiReq) ([]BangumiBase, error)
 	GetBangumiTorrents(ctx context.Context, subscriptionID string) ([]Torrent, error)
+	GetBangumiEpisodes(ctx context.Context, subscriptionID string) (BangumiEpisodesResp, error)
 	DeleteTorrent(ctx context.Context, req DeleteTorrentReq) error
 	DeleteSubscription(ctx context.Context, subscriptionID string, deleteFiles bool) error
 	GetBangumiTorrentFiles(ctx context.Context, hash string) ([]File, error)

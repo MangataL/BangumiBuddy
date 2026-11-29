@@ -10,6 +10,8 @@ type Interface interface {
 	DeleteTransferFile(ctx context.Context, filePath string) error
 	// GetTransferFile 获取转移文件，返回完整文件路径，如果文件不存在，返回 ErrTransferFileNotFound
 	GetTransferFile(ctx context.Context, filePath string) (string, error)
+	// ListTransferFiles 列出已转移的文件记录
+	ListTransferFiles(ctx context.Context, req ListFileTransferredReq) ([]FileTransferred, error)
 	// DeleteTransferCache 删除转移缓存
 	DeleteTransferCache(ctx context.Context, req DeleteFileTransferredReq) error
 }

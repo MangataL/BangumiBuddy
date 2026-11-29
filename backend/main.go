@@ -46,6 +46,7 @@ import (
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
 	subscriberrepo "github.com/MangataL/BangumiBuddy/internal/subscriber/repository"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber/rss/mikan"
+	"github.com/MangataL/BangumiBuddy/internal/subscriber/washer"
 	"github.com/MangataL/BangumiBuddy/internal/transfer"
 	_ "github.com/MangataL/BangumiBuddy/internal/transfer/hadrlink"
 	transferrepo "github.com/MangataL/BangumiBuddy/internal/transfer/repository"
@@ -60,198 +61,43 @@ import (
 //go:embed web
 var html embed.FS
 
-func main() {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	initLogger(ctx)
-	var r *gin.Engine
-	var dev bool
-	if os.Getenv("DEV") == "true" {
-		dev = true
+func mustLoad[T any](ctx context.Context, label string, fn func() (T, error)) T {
+	v, err := fn()
+	if err != nil {
+		log.Fatalf(ctx, "%s failed %s", label, err)
 	}
+	return v
+}
+
+func setGinMode(dev bool) {
+	gin.SetMode(gin.ReleaseMode)
 	if dev {
 		gin.SetMode(gin.DebugMode)
-	} else {
-		gin.SetMode(gin.ReleaseMode)
 	}
-	r = gin.Default()
+}
+
+func newGinEngine(dev bool) *gin.Engine {
+	setGinMode(dev)
+	r := gin.Default()
 	if dev {
 		r.Use(log.GinLogger())
 	}
 	r.Use(serverStatic("web", html))
-	r.GET("/favicon.ico", func(c *gin.Context) {
-		file, err := html.ReadFile("web/favicon.ico")
-		if err != nil {
-			c.Status(http.StatusNotFound)
-			return
-		}
-		c.Data(http.StatusOK, "image/x-icon", file)
-	})
+	r.GET("/favicon.ico", serveFavicon)
 	r.Use(log.GinRecovery())
+	return r
+}
 
-	db, err := gorm.Open(sqlitedriver.Open(getDBPath()), &gorm.Config{
-		SkipDefaultTransaction: true,
-	})
+func serveFavicon(c *gin.Context) {
+	file, err := html.ReadFile("web/favicon.ico")
 	if err != nil {
-		log.Fatalf(ctx, "open db failed %s", err)
+		c.Status(http.StatusNotFound)
+		return
 	}
+	c.Data(http.StatusOK, "image/x-icon", file)
+}
 
-	configPath := getConfigPath()
-	initConfig(ctx, configPath)
-	conf, err := viper.NewRepo(configPath)
-	if err != nil {
-		log.Fatalf(ctx, "init config failed %s", err)
-	}
-	authenticator := auth.New(auth.Dependencies{
-		Config:        conf,
-		Cipher:        pbkdf2.NewCipher(),
-		TokenOperator: jwt.NewTokenOperator(),
-	})
-	bfParser := anito.NewParser()
-	networkConfig, err := conf.GetNetworkConfig()
-	if err != nil {
-		log.Fatalf(ctx, "get network config failed %s", err)
-	}
-	networkManager, err := network.NewManager(networkConfig)
-	if err != nil {
-		log.Fatalf(ctx, "init network manager failed %s", err)
-	}
-	conf.RegisterReloadable(viper.ComponentNameNetwork, networkManager)
-
-	rssParser := mikan.NewParser(bfParser, networkManager)
-	tmdbConfig, err := conf.GetTMDBConfig()
-	if err != nil {
-		log.Fatalf(ctx, "get tmdb config failed %s", err)
-	}
-	metaParser := tmdb.NewParser(tmdbConfig, networkManager)
-	conf.RegisterReloadable(viper.ComponentNameTMDB, metaParser)
-
-	noticeConfig, err := conf.GetNoticeConfig()
-	if err != nil {
-		log.Fatalf(ctx, "get notice config failed %s", err)
-	}
-	noticeAdapter := noticeadapter.NewAdapter(noticeConfig, networkManager)
-	conf.RegisterReloadable(viper.ComponentNameNotice, noticeAdapter)
-
-	downloaderConfig, err := conf.GetDownloaderConfig()
-	if err != nil {
-		log.Fatalf(ctx, "get downloader config failed %s", err)
-	}
-	torrentOperator := downloader.NewTorrentOperator(db)
-	downloadAdapter := downloadadapter.NewAdapter(downloaderConfig)
-	conf.RegisterReloadable(viper.ComponentNameDownloader, downloadAdapter)
-
-	downloadManagerConfig, err := conf.GetDownloadManagerConfig()
-	if err != nil {
-		log.Fatalf(ctx, "get download manager config failed %s", err)
-	}
-	downloadManager := downloader.NewManager(downloader.Dependency{
-		Downloader:      downloadAdapter,
-		TorrentOperator: torrentOperator,
-		Config:          downloadManagerConfig,
-		Notifier:        noticeAdapter,
-	})
-	conf.RegisterReloadable(viper.ComponentNameDownloadManager, downloadManager)
-	subscriberConfig, err := conf.GetSubscriberConfig()
-	if err != nil {
-		log.Fatalf(ctx, "get subscriber config failed %s", err)
-	}
-	subscriberRepo := subscriberrepo.New(db)
-
-	subscriberDep := subscriber.Dependency{
-		RSSParser:           rssParser,
-		MetaParser:          metaParser,
-		Repository:          subscriberRepo,
-		Downloader:          downloadManager,
-		TorrentOperator:     torrentOperator,
-		Config:              subscriberConfig,
-		RSSRecordRepository: subscriberRepo,
-		Notifier:            noticeAdapter,
-	}
-	subscriber := subscriber.NewSubscriber(subscriberDep)
-	conf.RegisterReloadable(viper.ComponentNameSubscriber, subscriber)
-	discoveryConfig, err := conf.GetDiscoveryConfig()
-	if err != nil {
-		log.Fatalf(ctx, "get discovery config failed %s", err)
-	}
-	discoveryService := discoverymikan.New(discoveryConfig, subscriber, networkManager)
-	conf.RegisterReloadable(viper.ComponentNameDiscovery, discoveryService)
-
-	magnetService := magnet.New(magnet.Dependency{
-		Downloader:        downloadManager,
-		TorrentOp:         torrentOperator,
-		MetaParser:        metaParser,
-		Repository:        magnetrepo.New(db),
-		BangumiFileParser: bfParser,
-	})
-
-	subtitleOperatorConfig, err := conf.GetSubtitleOperatorConfig()
-	if err != nil {
-		log.Fatalf(ctx, "get subtitle operator config failed %s", err)
-	}
-	fontRepo, err := assrepo.New(db)
-	if err != nil {
-		log.Fatalf(ctx, "初始化字体数据库失败: %v", err)
-	}
-	fontMetaSet := ass.NewFontMetaSet(getFontDir(), fontRepo)
-	subtitleOperator := ass.NewSubsetter(fontMetaSet, subtitleOperatorConfig)
-	conf.RegisterReloadable(viper.ComponentNameSubtitleOperator, subtitleOperator)
-
-	scraperConfig, err := conf.GetScraperConfig()
-	if err != nil {
-		log.Fatalf(ctx, "get scraper config failed %s", err)
-	}
-	scraper := scrape.NewScraper(scrape.Dependency{
-		Config:     scraperConfig,
-		Repository: scraperepo.New(db),
-		MetaParser: metaParser,
-		Network:    networkManager,
-	})
-	conf.RegisterReloadable(viper.ComponentNameScraper, scraper)
-
-	transferConfig, err := conf.GetTransferConfig()
-	if err != nil {
-		log.Fatalf(ctx, "get transfer config failed %s", err)
-	}
-	transfer := transfer.NewTransfer(transfer.Dependency{
-		Config:            transferConfig,
-		TorrentOperator:   torrentOperator,
-		Downloader:        downloadManager,
-		Subscriber:        subscriber,
-		TransferFiles:     transferrepo.NewTransferFilesRepo(db),
-		Notifier:          noticeAdapter,
-		MagnetManager:     magnetService,
-		FontOperator:      subtitleOperator,
-		Scraper:           scraper,
-		BangumiFileParser: bfParser,
-	})
-	conf.RegisterReloadable(viper.ComponentNameTransfer, transfer)
-
-	webService := web.New(web.Dependency{
-		Subscriber:        subscriber,
-		Downloader:        downloadManager,
-		TorrentOperator:   torrentOperator,
-		Transfer:          transfer,
-		Magnet:            magnetService,
-		BangumiFileParser: bfParser,
-	})
-
-	// 注册路由
-
-	// 注册认证相关路由
-	router := ginrouter.New(ginrouter.Dependency{
-		Authenticator:    authenticator,
-		TorrentOperator:  torrentOperator,
-		ConfigRepo:       conf,
-		Subscriber:       subscriber,
-		Discovery:        discoveryService,
-		Web:              webService,
-		Transfer:         transfer,
-		Magnet:           magnetService,
-		Parser:           metaParser,
-		SubtitleOperator: subtitleOperator,
-		Scraper:          scraper,
-	})
+func registerRoutes(r *gin.Engine, router *ginrouter.Router) {
 	r.POST("/apis/v1/token", router.Token)
 	apisRouter := r.Group("/apis/v1", router.CheckToken)
 	apisRouter.PUT("/user", router.UpdateUser)
@@ -265,6 +111,8 @@ func main() {
 	apisRouter.PUT("/config/download/downloader", router.SetDownloaderConfig)
 	apisRouter.GET("/config/subscriber", router.GetSubscriberConfig)
 	apisRouter.PUT("/config/subscriber", router.SetSubscriberConfig)
+	apisRouter.GET("/config/wash", router.GetWashConfig)
+	apisRouter.PUT("/config/wash", router.SetWashConfig)
 	apisRouter.GET("/config/discovery", router.GetDiscoveryConfig)
 	apisRouter.PUT("/config/discovery", router.SetDiscoveryConfig)
 	apisRouter.GET("/config/network", router.GetNetworkConfig)
@@ -291,7 +139,9 @@ func main() {
 	apisRouter.POST("/bangumis/:id/rss_match", router.MarkRSSRecord)
 	apisRouter.POST("/bangumis/:id/download", router.HandleBangumiSubscription)
 	apisRouter.GET("/bangumis/:id/torrents", router.GetBangumiTorrents)
+	apisRouter.GET("/bangumis/:id/episodes", router.GetBangumiEpisodes)
 	apisRouter.GET("/bangumis/calendar", router.GetSubscriptionCalendar)
+	apisRouter.POST("/bangumis/wash", router.WashBangumis)
 
 	// 注册发现相关路由
 	apisRouter.GET("/discovery/mikan/bangumis", router.ListDiscoveryBangumis)
@@ -345,6 +195,157 @@ func main() {
 	r.NoRoute(func(c *gin.Context) {
 		http.ServeFileFS(c.Writer, c.Request, html, "/web/index.html")
 	})
+}
+
+func main() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	initLogger(ctx)
+	r := newGinEngine(os.Getenv("DEV") == "true")
+
+	db := mustLoad(ctx, "open db", func() (*gorm.DB, error) {
+		return gorm.Open(sqlitedriver.Open(getDBPath()), &gorm.Config{
+			SkipDefaultTransaction: true,
+		})
+	})
+
+	configPath := getConfigPath()
+	initConfig(ctx, configPath)
+	conf := mustLoad(ctx, "init config", func() (*viper.Repo, error) {
+		return viper.NewRepo(configPath)
+	})
+	authenticator := auth.New(auth.Dependencies{
+		Config:        conf,
+		Cipher:        pbkdf2.NewCipher(),
+		TokenOperator: jwt.NewTokenOperator(),
+	})
+	bfParser := anito.NewParser()
+	networkConfig := mustLoad(ctx, "get network config", conf.GetNetworkConfig)
+	networkManager := mustLoad(ctx, "init network manager", func() (*network.Manager, error) {
+		return network.NewManager(networkConfig)
+	})
+	conf.RegisterReloadable(viper.ComponentNameNetwork, networkManager)
+
+	rssParser := mikan.NewParser(bfParser, networkManager)
+	tmdbConfig := mustLoad(ctx, "get tmdb config", conf.GetTMDBConfig)
+	metaParser := tmdb.NewParser(tmdbConfig, networkManager)
+	conf.RegisterReloadable(viper.ComponentNameTMDB, metaParser)
+
+	noticeConfig := mustLoad(ctx, "get notice config", conf.GetNoticeConfig)
+	noticeAdapter := noticeadapter.NewAdapter(noticeConfig, networkManager)
+	conf.RegisterReloadable(viper.ComponentNameNotice, noticeAdapter)
+
+	downloaderConfig := mustLoad(ctx, "get downloader config", conf.GetDownloaderConfig)
+	torrentOperator := downloader.NewTorrentOperator(db)
+	downloadAdapter := downloadadapter.NewAdapter(downloaderConfig)
+	conf.RegisterReloadable(viper.ComponentNameDownloader, downloadAdapter)
+
+	downloadManagerConfig := mustLoad(ctx, "get download manager config", conf.GetDownloadManagerConfig)
+	downloadManager := downloader.NewManager(downloader.Dependency{
+		Downloader:      downloadAdapter,
+		TorrentOperator: torrentOperator,
+		Config:          downloadManagerConfig,
+		Notifier:        noticeAdapter,
+	})
+	conf.RegisterReloadable(viper.ComponentNameDownloadManager, downloadManager)
+
+	subscriberConfig := mustLoad(ctx, "get subscriber config", conf.GetSubscriberConfig)
+	subscriberRepo := subscriberrepo.New(db)
+	subscriberService := subscriber.NewSubscriber(subscriber.Dependency{
+		RSSParser:           rssParser,
+		MetaParser:          metaParser,
+		Repository:          subscriberRepo,
+		Downloader:          downloadManager,
+		TorrentOperator:     torrentOperator,
+		Config:              subscriberConfig,
+		RSSRecordRepository: subscriberRepo,
+		Notifier:            noticeAdapter,
+	})
+	conf.RegisterReloadable(viper.ComponentNameSubscriber, subscriberService)
+
+	discoveryConfig := mustLoad(ctx, "get discovery config", conf.GetDiscoveryConfig)
+	discoveryService := discoverymikan.New(discoveryConfig, subscriberService, networkManager)
+	conf.RegisterReloadable(viper.ComponentNameDiscovery, discoveryService)
+
+	magnetService := magnet.New(magnet.Dependency{
+		Downloader:        downloadManager,
+		TorrentOp:         torrentOperator,
+		MetaParser:        metaParser,
+		Repository:        magnetrepo.New(db),
+		BangumiFileParser: bfParser,
+	})
+
+	subtitleOperatorConfig := mustLoad(ctx, "get subtitle operator config", conf.GetSubtitleOperatorConfig)
+	fontRepo := mustLoad(ctx, "init font db", func() (ass.FontMetaRepository, error) {
+		return assrepo.New(db)
+	})
+	fontMetaSet := ass.NewFontMetaSet(getFontDir(), fontRepo)
+	subtitleOperator := ass.NewSubsetter(fontMetaSet, subtitleOperatorConfig)
+	conf.RegisterReloadable(viper.ComponentNameSubtitleOperator, subtitleOperator)
+
+	scraperConfig := mustLoad(ctx, "get scraper config", conf.GetScraperConfig)
+	scraperService := scrape.NewScraper(scrape.Dependency{
+		Config:     scraperConfig,
+		Repository: scraperepo.New(db),
+		MetaParser: metaParser,
+		Network:    networkManager,
+	})
+	conf.RegisterReloadable(viper.ComponentNameScraper, scraperService)
+
+	washConfig := mustLoad(ctx, "get wash config", conf.GetWashConfig)
+	transferFilesRepo := transferrepo.NewTransferFilesRepo(db)
+	washerService := washer.New(washer.Dependency{
+		Config:            washConfig,
+		Subscriber:        subscriberService,
+		Downloader:        downloadManager,
+		TorrentOperator:   torrentOperator,
+		TransferFiles:     transferFilesRepo,
+		BangumiFileParser: bfParser,
+		Notifier:          noticeAdapter,
+	})
+	defer washerService.Close()
+	conf.RegisterReloadable(viper.ComponentNameWash, washerService)
+
+	transferConfig := mustLoad(ctx, "get transfer config", conf.GetTransferConfig)
+	transferService := transfer.NewTransfer(transfer.Dependency{
+		Config:            transferConfig,
+		TorrentOperator:   torrentOperator,
+		Downloader:        downloadManager,
+		Subscriber:        subscriberService,
+		TransferFiles:     transferFilesRepo,
+		Notifier:          noticeAdapter,
+		MagnetManager:     magnetService,
+		FontOperator:      subtitleOperator,
+		Scraper:           scraperService,
+		BangumiFileParser: bfParser,
+		Washer:            washerService,
+	})
+	conf.RegisterReloadable(viper.ComponentNameTransfer, transferService)
+
+	webService := web.New(web.Dependency{
+		Subscriber:        subscriberService,
+		Downloader:        downloadManager,
+		TorrentOperator:   torrentOperator,
+		Transfer:          transferService,
+		Magnet:            magnetService,
+		BangumiFileParser: bfParser,
+	})
+
+	router := ginrouter.New(ginrouter.Dependency{
+		Authenticator:    authenticator,
+		TorrentOperator:  torrentOperator,
+		ConfigRepo:       conf,
+		Subscriber:       subscriberService,
+		Discovery:        discoveryService,
+		Web:              webService,
+		Transfer:         transferService,
+		Magnet:           magnetService,
+		Parser:           metaParser,
+		SubtitleOperator: subtitleOperator,
+		Scraper:          scraperService,
+		Washer:           washerService,
+	})
+	registerRoutes(r, router)
 
 	if err := r.Run("[::]:6937"); err != nil {
 		log.Fatalf(ctx, "run server failed %s", err)

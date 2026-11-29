@@ -335,70 +335,86 @@ func (s *Subscriber) handleSubscriptions(ctx context.Context) {
 	}
 }
 
+func optionalTimePtr(ts time.Time) *time.Time {
+	if ts.IsZero() {
+		return nil
+	}
+	return &ts
+}
+
+func (s *Subscriber) downloadAndNotifyRSSItem(ctx context.Context, bangumi *Bangumi, item RSSItem, hash string) error {
+	err := s.downloader.Download(ctx, downloader.DownloadReq{
+		TorrentLink:    item.TorrentLink,
+		SavePath:       filepath.Join(bangumi.Name, fmt.Sprintf("Season %d", bangumi.Season)),
+		DownloadType:   downloader.DownloadTypeTV,
+		SubscriptionID: bangumi.SubscriptionID,
+		Hash:           hash,
+		RSSGUID:        item.GUID,
+		RSSPublishedAt: optionalTimePtr(item.PublishedAt),
+	})
+	if nerr := s.notifier.NoticeSubscriptionUpdated(ctx, notice.NoticeSubscriptionUpdatedReq{
+		BangumiName:  bangumi.Name,
+		Season:       bangumi.Season,
+		ReleaseGroup: bangumi.ReleaseGroup,
+		RSSGUID:      item.GUID,
+		Poster:       bangumi.PosterURL,
+		Error:        err,
+	}); nerr != nil {
+		log.Warnf(ctx, "通知订阅更新失败 [%s]: %v", item.GUID, nerr)
+	}
+	if err != nil {
+		return fmt.Errorf("下载失败 [%s]: %w", item.GUID, err)
+	}
+	return nil
+}
+
+func (s *Subscriber) shouldSkipRSSItem(ctx context.Context, bangumi *Bangumi, item RSSItem) (bool, error) {
+	if !s.matchesFilters(ctx, item.GUID, bangumi.IncludeRegs, bangumi.ExcludeRegs) {
+		return true, nil
+	}
+	downloaded, err := s.isAlreadyDownloaded(ctx, bangumi.SubscriptionID, item.GUID)
+	if err != nil {
+		return false, fmt.Errorf("检查下载状态失败 [%s]: %w", item.GUID, err)
+	}
+	if downloaded {
+		log.Infof(ctx, "种子已经处理，跳过 [%s]", item.GUID)
+		return true, nil
+	}
+	return false, nil
+}
+
+func (s *Subscriber) processRSSItem(ctx context.Context, bangumi *Bangumi, item RSSItem) error {
+	skip, err := s.shouldSkipRSSItem(ctx, bangumi, item)
+	if err != nil || skip {
+		return err
+	}
+
+	hash, err := extractHashFromTorrentLink(item.TorrentLink)
+	if err != nil {
+		return fmt.Errorf("提取哈希值失败 [%s]: %w", item.GUID, err)
+	}
+
+	if err := s.downloadAndNotifyRSSItem(ctx, bangumi, item, hash); err != nil {
+		return err
+	}
+	if err := s.rssRecord.MarkProcessed(ctx, bangumi.SubscriptionID, item.GUID); err != nil {
+		return fmt.Errorf("标记RSS条目为已处理失败 [%s]: %w", item.GUID, err)
+	}
+	log.Infof(ctx, "成功添加下载任务 [%s]", item.GUID)
+	return nil
+}
+
 func (s *Subscriber) handleBangumiSubscription(ctx context.Context, bangumi *Bangumi) error {
-	// 解析RSS
 	rss, err := s.rssParser.Parse(ctx, bangumi.RSSLink)
 	if err != nil {
 		return fmt.Errorf("解析RSS失败 [%s]: %w", bangumi.Name, err)
 	}
 
 	var errs *multierror.Error
-	// 处理RSS中的每个item
 	for _, item := range rss.Items {
-		// 根据包含和排除规则过滤
-		if !s.matchesFilters(ctx, item.GUID, bangumi.IncludeRegs, bangumi.ExcludeRegs) {
-			continue
+		if err := s.processRSSItem(ctx, bangumi, item); err != nil {
+			errs = multierror.Append(errs, err)
 		}
-
-		// 检查是否已经下载过
-		downloaded, err := s.isAlreadyDownloaded(ctx, bangumi.SubscriptionID, item.GUID)
-		if err != nil {
-			errs = multierror.Append(errs, fmt.Errorf("检查下载状态失败 [%s]: %w", item.GUID, err))
-			continue
-		}
-
-		if downloaded {
-			log.Infof(ctx, "种子已经处理，跳过 [%s]", item.GUID)
-			continue
-		}
-
-		hash, err := extractHashFromTorrentLink(item.TorrentLink)
-		if err != nil {
-			errs = multierror.Append(errs, fmt.Errorf("提取哈希值失败 [%s]: %w", item.GUID, err))
-			continue
-		}
-
-		// 执行下载
-		err = s.downloader.Download(ctx, downloader.DownloadReq{
-			TorrentLink:    item.TorrentLink,
-			SavePath:       filepath.Join(bangumi.Name, fmt.Sprintf("Season %d", bangumi.Season)),
-			DownloadType:   downloader.DownloadTypeTV,
-			SubscriptionID: bangumi.SubscriptionID,
-			Hash:           hash,
-			RSSGUID:        item.GUID,
-		})
-		if nerr := s.notifier.NoticeSubscriptionUpdated(ctx, notice.NoticeSubscriptionUpdatedReq{
-			BangumiName:  bangumi.Name,
-			Season:       bangumi.Season,
-			ReleaseGroup: bangumi.ReleaseGroup,
-			RSSGUID:      item.GUID,
-			Poster:       bangumi.PosterURL,
-			Error:        err,
-		}); nerr != nil {
-			log.Warnf(ctx, "通知订阅更新失败 [%s]: %v", item.GUID, nerr)
-		}
-		if err != nil {
-			errs = multierror.Append(errs, fmt.Errorf("下载失败 [%s]: %w", item.GUID, err))
-			continue
-		}
-
-		// 标记RSS条目为已处理
-		if err := s.rssRecord.MarkProcessed(ctx, bangumi.SubscriptionID, item.GUID); err != nil {
-			errs = multierror.Append(errs, fmt.Errorf("标记RSS条目为已处理失败 [%s]: %w", item.GUID, err))
-			continue
-		}
-
-		log.Infof(ctx, "成功添加下载任务 [%s]", item.GUID)
 	}
 	return errs.ErrorOrNil()
 }

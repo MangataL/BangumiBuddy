@@ -62,6 +62,7 @@ export interface ReleaseGroupSubscription {
   releaseGroup: string;
   episodeTotalNum: number;
   lastAirEpisode: number;
+  episodeOffset?: number;
   priority: number;
   active: boolean;
 }
@@ -72,6 +73,7 @@ export interface BangumiBase {
   posterURL: string;
   airWeekday: number;
   releaseGroups: ReleaseGroupSubscription[];
+  hasDuplicateEpisodes?: boolean;
 }
 
 // RSS匹配项（与后端types.go中的RSSMatch结构保持一致）
@@ -114,6 +116,8 @@ export const TorrentStatusSet = {
 export type TorrentStatus =
   (typeof TorrentStatusSet)[keyof typeof TorrentStatusSet];
 
+export type TorrentEffectiveStatus = "active" | "partial" | "superseded" | "none";
+
 export interface Torrent {
   name: string;
   hash: string;
@@ -126,6 +130,48 @@ export interface Torrent {
   collection?: boolean;
   season?: number;
   episode?: number;
+  effectiveStatus?: TorrentEffectiveStatus;
+  activeReleaseGroup?: string;
+  duplicated?: boolean;
+}
+
+export type EpisodeFileStatus =
+  | "active"
+  | "superseded"
+  | "untransferred"
+  | "downloading"
+  | "downloaded"
+  | "error";
+
+export interface EpisodeFile {
+  subscriptionID: string;
+  releaseGroup: string;
+  priority: number;
+  torrentHash: string;
+  torrentName: string;
+  rssGUID: string;
+  collection: boolean;
+  fileName: string;
+  linkName?: string;
+  torrentStatus: TorrentStatus;
+  effectiveStatus: EpisodeFileStatus;
+  createdAt: string;
+}
+
+export interface BangumiEpisode {
+  episode: number;
+  season: number;
+  duplicated: boolean;
+  activeReleaseGroup?: string;
+  files: EpisodeFile[];
+}
+
+export interface BangumiEpisodesResp {
+  bangumiName: string;
+  season: number;
+  releaseGroups: ReleaseGroupSubscription[];
+  duplicateEpisodeCount: number;
+  episodes: BangumiEpisode[];
 }
 
 export interface RecentUpdatedTorrent {
@@ -233,6 +279,11 @@ export const subscriptionAPI = {
   // 获取番剧的torrents
   getBangumiTorrents: async (id: string): Promise<Torrent[]> => {
     return http.get(`/bangumis/${id}/torrents`);
+  },
+
+  // 获取番剧全部本地单集与各字幕组状态总览
+  getBangumiEpisodes: async (id: string): Promise<BangumiEpisodesResp> => {
+    return http.get(`/bangumis/${id}/episodes`);
   },
 
   // 获取订阅日历

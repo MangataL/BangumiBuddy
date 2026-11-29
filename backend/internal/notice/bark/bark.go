@@ -229,3 +229,14 @@ func (n *notifier) NoticeTaskTransferred(ctx context.Context, req notice.NoticeT
 	}
 	return nil
 }
+
+func (n *notifier) NoticeWashed(ctx context.Context, req notice.NoticeWashedReq) error {
+	title := notice.FormatWashTitle(req)
+	body := notice.FormatWashPlainText(req, "S%d", "错误详情:\n")
+	for _, part := range notice.SplitMessage(body, 2400, utf8.RuneLen) {
+		if err := n.sendNotification(title, part); err != nil {
+			return err
+		}
+	}
+	return nil
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"time"
@@ -89,6 +90,9 @@ func (m *Manager) Download(ctx context.Context, req DownloadReq) error {
 	if err != nil {
 		return fmt.Errorf("更新种子保存路径后，获取种子状态失败: %w", err)
 	}
+	if len(statuses) == 0 {
+		return fmt.Errorf("更新种子保存路径后未找到种子状态: %s", req.Hash)
+	}
 	status := statuses[0]
 
 	// 创建种子信息
@@ -99,6 +103,7 @@ func (m *Manager) Download(ctx context.Context, req DownloadReq) error {
 		TaskID:         req.TaskID,
 		Name:           status.Name,
 		RSSGUID:        req.RSSGUID,
+		RSSPublishedAt: req.RSSPublishedAt,
 	}
 
 	// 根据下载状态设置种子状态
@@ -149,6 +154,7 @@ func (m *Manager) addNewTorrent(ctx context.Context, req DownloadReq) error {
 		TaskID:         req.TaskID,
 		Name:           name,
 		RSSGUID:        req.RSSGUID,
+		RSSPublishedAt: req.RSSPublishedAt,
 	}
 
 	// 保存种子信息
@@ -286,6 +292,48 @@ func (m *Manager) DeleteTorrent(ctx context.Context, hash string) error {
 		return fmt.Errorf("删除种子文件失败: %w", err)
 	}
 	return m.torrentOp.Delete(ctx, hash)
+}
+
+// DeleteTorrentOrCleanup 删除下载任务。如果任务已不存在，确认已知旧文件都已消失后清理记录。
+func (m *Manager) DeleteTorrentOrCleanup(ctx context.Context, torrent Torrent) error {
+	statuses, err := m.GetDownloadStatuses(ctx, []string{torrent.Hash})
+	if err != nil {
+		return fmt.Errorf("查询下载器种子状态失败: %w", err)
+	}
+	if len(statuses) > 0 {
+		if err := m.DeleteTorrent(ctx, torrent.Hash); err != nil {
+			return fmt.Errorf("通过下载器删除种子失败: %w", err)
+		}
+		return nil
+	}
+
+	if err := ensureAbsentTorrentFilesGone(torrent); err != nil {
+		return err
+	}
+	if err := m.torrentOp.Delete(ctx, torrent.Hash); err != nil {
+		return fmt.Errorf("删除种子记录失败: %w", err)
+	}
+	return nil
+}
+
+func ensureAbsentTorrentFilesGone(torrent Torrent) error {
+	if torrent.Path == "" {
+		return nil
+	}
+	for _, fileName := range torrent.FileNames {
+		if fileName == "" {
+			continue
+		}
+		filePath := filepath.Join(torrent.Path, fileName)
+		_, err := os.Lstat(filePath)
+		if err == nil {
+			return errors.New("种子已不在下载器中但旧路径仍存在文件，无法确认归属，已停止自动删除")
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("检查旧路径文件状态失败(%s): %w", filePath, err)
+		}
+	}
+	return nil
 }
 
 func (m *Manager) Reload(config interface{}) error {

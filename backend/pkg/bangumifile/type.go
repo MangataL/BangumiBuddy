@@ -1,8 +1,11 @@
 package bangumifile
 
 type BangumiFile struct {
-	Season       int
-	Episode      int
-	AnimeTitle   string
-	ReleaseGroup string
+	Season            int
+	HasExplicitSeason bool
+	Episode           int
+	Episodes          []int
+	AmbiguousEpisodes bool
+	AnimeTitle        string
+	ReleaseGroup      string
 }

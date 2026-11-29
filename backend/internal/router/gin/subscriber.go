@@ -1,11 +1,14 @@
 package gin
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
+	"github.com/MangataL/BangumiBuddy/internal/subscriber/washer"
+	"github.com/MangataL/BangumiBuddy/pkg/errs"
 )
 
 const (
@@ -208,6 +211,18 @@ func (r *Router) GetBangumiTorrents(c *gin.Context) {
 	c.JSON(http.StatusOK, torrents)
 }
 
+// GetBangumiEpisodes 获取番剧全部本地单集及各字幕组状态总览
+// GET /apis/v1/bangumis/:id/episodes
+func (r *Router) GetBangumiEpisodes(c *gin.Context) {
+	id := c.Param("id")
+	resp, err := r.web.GetBangumiEpisodes(c.Request.Context(), id)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
 // GetSubscriptionCalendar 获取订阅日历
 // GET /apis/v1/bangumis/calendar
 func (r *Router) GetSubscriptionCalendar(c *gin.Context) {
@@ -217,4 +232,28 @@ func (r *Router) GetSubscriptionCalendar(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, calendar)
+}
+
+// WashBangumis 手动预览或执行自动洗版
+// POST /apis/v1/bangumis/wash
+func (r *Router) WashBangumis(c *gin.Context) {
+	var req washer.RunReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, err)
+		return
+	}
+	if req.Mode != washer.ModeScheduledGroup && req.Mode != washer.ModeSameGroupVersion {
+		writeError(c, errs.NewBadRequest("不支持的洗版模式"))
+		return
+	}
+	if r.washer == nil {
+		writeError(c, errors.New("洗版服务未初始化"))
+		return
+	}
+	resp, err := r.washer.RunManual(c.Request.Context(), req)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, resp)
 }

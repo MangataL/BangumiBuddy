@@ -15,6 +15,7 @@ type DownloadReq struct {
 	TaskID         string       // 任务ID，直接下载的会设置这个字段
 	DownloadType   DownloadType // 下载类型
 	RSSGUID        string       // 标记是哪个RSS项
+	RSSPublishedAt *time.Time
 	NotStart       bool         // 是否不启动下载
 }
 
@@ -30,6 +31,7 @@ const (
 type DownloadStatus struct {
 	Hash          string        // 种子哈希值
 	Name          string        // 种子名称
+	SavePath      string        // 保存路径
 	Progress      float64       // 下载进度，0-1
 	DownloadSpeed int64         // 下载速度，单位 bytes/s
 	Status        TorrentStatus // 下载状态，如downloading, completed等
@@ -46,14 +48,15 @@ type TorrentFileSelection struct {
 
 // TorrentFilter 种子过滤条件
 type TorrentFilter struct {
-	Statuses       []TorrentStatus // 状态过滤
-	SubscriptionID string          // 按订阅ID过滤
-	TaskID         string          // 按任务ID过滤
-	Page           types.Page      // 分页
-	StartTime      time.Time       // 按创建时间过滤
-	EndTime        time.Time       // 按更新时间过滤
-	Order          types.Order     // 排序
-	MagnetTask     *bool           // 是否是磁力任务
+	Statuses        []TorrentStatus // 状态过滤
+	SubscriptionID  string          // 按订阅ID过滤
+	SubscriptionIDs []string        // 按多个订阅ID过滤
+	TaskID          string          // 按任务ID过滤
+	Page            types.Page      // 分页
+	StartTime       time.Time       // 按创建时间过滤
+	EndTime         time.Time       // 按更新时间过滤
+	Order           types.Order     // 排序
+	MagnetTask      *bool           // 是否是磁力任务
 }
 
 // Torrent 种子文件
@@ -67,6 +70,7 @@ type Torrent struct {
 	TaskID         string        // 任务ID，直接下载的会设置这个字段
 	TransferType   string        // 转移类型，用于获取转移文件
 	RSSGUID        string        // 标记是哪个RSS项
+	RSSPublishedAt *time.Time
 	CreatedAt      time.Time     // 创建时间
 	UpdatedAt      time.Time     // 更新时间
 	FileNames      []string      // 种子文件名

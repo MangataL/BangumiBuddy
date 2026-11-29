@@ -178,6 +178,21 @@ func (m *MockTorrentOperator) EXPECT() *MockTorrentOperatorMockRecorder {
 	return m.recorder
 }
 
+// CountSubscriptionTorrents mocks base method.
+func (m *MockTorrentOperator) CountSubscriptionTorrents(ctx context.Context, subscriptionIDs []string) (map[string]int, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CountSubscriptionTorrents", ctx, subscriptionIDs)
+	ret0, _ := ret[0].(map[string]int)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CountSubscriptionTorrents indicates an expected call of CountSubscriptionTorrents.
+func (mr *MockTorrentOperatorMockRecorder) CountSubscriptionTorrents(ctx, subscriptionIDs interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CountSubscriptionTorrents", reflect.TypeOf((*MockTorrentOperator)(nil).CountSubscriptionTorrents), ctx, subscriptionIDs)
+}
+
 // Delete mocks base method.
 func (m *MockTorrentOperator) Delete(ctx context.Context, hash string) error {
 	m.ctrl.T.Helper()

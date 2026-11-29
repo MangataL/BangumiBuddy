@@ -11,6 +11,10 @@ func (r *Repo) GetNoticeConfig() (adapter.Config, error) {
 	if err := r.GetComponentConfig(ComponentNameNotice, &config); err != nil {
 		return adapter.Config{}, err
 	}
+	if config.NoticePoints.Washed == nil {
+		defaultTrue := true
+		config.NoticePoints.Washed = &defaultTrue
+	}
 	return config, nil
 }
 

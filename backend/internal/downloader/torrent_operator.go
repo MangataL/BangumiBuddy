@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,20 +14,21 @@ import (
 
 // torrentSchema 是Torrent的数据库模型
 type torrentSchema struct {
-	ID             int       `gorm:"type:int;primaryKey;autoIncrement"`
-	Hash           string    `gorm:"type:char(32);uniqueIndex"`
-	Name           string    `gorm:"type:varchar(255)"`
-	BangumiName    string    `gorm:"type:varchar(255)"`
-	Path           string    `gorm:"type:varchar(2048)"`
-	Status         string    `gorm:"type:varchar(255)"`
-	StatusDetail   string    `gorm:"type:text"`
-	SubscriptionID string    `gorm:"type:varchar(36);not null;index;default:''"`
-	TaskID         string    `gorm:"type:varchar(36);not null;index;default:''"`
-	TransferType   string    `gorm:"type:varchar(16)"`
-	RSSGUID        string    `gorm:"type:varchar(255)"`
-	CreatedAt      time.Time `gorm:"type:datetime;autoCreateTime;index"`
-	UpdatedAt      time.Time `gorm:"type:datetime;autoUpdateTime"`
-	FileNames      string    `gorm:"type:text"`
+	ID             int        `gorm:"type:int;primaryKey;autoIncrement"`
+	Hash           string     `gorm:"type:char(32);uniqueIndex"`
+	Name           string     `gorm:"type:varchar(255)"`
+	BangumiName    string     `gorm:"type:varchar(255)"`
+	Path           string     `gorm:"type:varchar(2048)"`
+	Status         string     `gorm:"type:varchar(255)"`
+	StatusDetail   string     `gorm:"type:text"`
+	SubscriptionID string     `gorm:"type:varchar(36);not null;index;default:''"`
+	TaskID         string     `gorm:"type:varchar(36);not null;index;default:''"`
+	TransferType   string     `gorm:"type:varchar(16)"`
+	RSSGUID        string     `gorm:"type:varchar(255)"`
+	RSSPublishedAt *time.Time `gorm:"column:rss_published_at;type:datetime"`
+	CreatedAt      time.Time  `gorm:"type:datetime;autoCreateTime;index"`
+	UpdatedAt      time.Time  `gorm:"type:datetime;autoUpdateTime"`
+	FileNames      string     `gorm:"type:text"`
 }
 
 // TableName 指定表名
@@ -38,6 +40,11 @@ const fileNamesSeparator = "|#"
 
 // ToTorrent 将数据库模型转换为业务模型
 func (m *torrentSchema) ToTorrent() Torrent {
+	var rssPublishedAt *time.Time
+	if m.RSSPublishedAt != nil {
+		t := *m.RSSPublishedAt
+		rssPublishedAt = &t
+	}
 	return Torrent{
 		Hash:           m.Hash,
 		Path:           m.Path,
@@ -48,6 +55,7 @@ func (m *torrentSchema) ToTorrent() Torrent {
 		Name:           m.Name,
 		TransferType:   m.TransferType,
 		RSSGUID:        m.RSSGUID,
+		RSSPublishedAt: rssPublishedAt,
 		CreatedAt:      m.CreatedAt,
 		UpdatedAt:      m.UpdatedAt,
 		FileNames:      strings.Split(m.FileNames, fileNamesSeparator),
@@ -65,6 +73,10 @@ func (m *torrentSchema) FromTorrent(t Torrent) {
 	m.TransferType = t.TransferType
 	m.Name = t.Name
 	m.RSSGUID = t.RSSGUID
+	if t.RSSPublishedAt != nil {
+		ts := *t.RSSPublishedAt
+		m.RSSPublishedAt = &ts
+	}
 	m.FileNames = strings.Join(t.FileNames, fileNamesSeparator)
 }
 
@@ -113,11 +125,12 @@ func (t *torrentOperator) Save(ctx context.Context, torrent Torrent) error {
 				WHEN status IN (?, ?) THEN status 
 				ELSE ? 
 				END`, TorrentStatusTransferred, TorrentStatusTransferredError, model.Status),
-			"status_detail":   model.StatusDetail,
-			"subscription_id": model.SubscriptionID,
-			"task_id":         model.TaskID,
-			"transfer_type":   model.TransferType,
-			"rss_guid":        model.RSSGUID,
+			"status_detail":    model.StatusDetail,
+			"subscription_id":  model.SubscriptionID,
+			"task_id":          model.TaskID,
+			"transfer_type":    model.TransferType,
+			"rss_guid":         model.RSSGUID,
+			"rss_published_at": gorm.Expr("COALESCE(?, rss_published_at)", model.RSSPublishedAt),
 		}),
 	}).Create(model).Error
 }
@@ -140,12 +153,7 @@ func (t *torrentOperator) Get(ctx context.Context, hash string) (Torrent, error)
 	return model.ToTorrent(), nil
 }
 
-// List 列出所有种子文件
-func (t *torrentOperator) List(ctx context.Context, filter TorrentFilter) ([]Torrent, int, error) {
-	var models []torrentSchema
-	query := t.db.WithContext(ctx)
-
-	// 应用过滤条件
+func applyStatusAndIDFilter(query *gorm.DB, filter TorrentFilter) *gorm.DB {
 	if len(filter.Statuses) > 0 {
 		statuses := make([]string, len(filter.Statuses))
 		for i, status := range filter.Statuses {
@@ -153,23 +161,25 @@ func (t *torrentOperator) List(ctx context.Context, filter TorrentFilter) ([]Tor
 		}
 		query = query.Where("status IN ?", statuses)
 	}
-
 	if filter.SubscriptionID != "" {
 		query = query.Where("subscription_id = ?", filter.SubscriptionID)
 	}
-
+	if len(filter.SubscriptionIDs) > 0 {
+		query = query.Where("subscription_id IN ?", filter.SubscriptionIDs)
+	}
 	if filter.TaskID != "" {
 		query = query.Where("task_id = ?", filter.TaskID)
 	}
+	return query
+}
 
+func applyTimeAndTaskFilter(query *gorm.DB, filter TorrentFilter) *gorm.DB {
 	if !filter.StartTime.IsZero() {
 		query = query.Where("created_at >= ?", filter.StartTime)
 	}
-
 	if !filter.EndTime.IsZero() {
 		query = query.Where("created_at <= ?", filter.EndTime)
 	}
-
 	if filter.MagnetTask != nil {
 		if *filter.MagnetTask {
 			query = query.Where("task_id <> ''")
@@ -177,30 +187,52 @@ func (t *torrentOperator) List(ctx context.Context, filter TorrentFilter) ([]Tor
 			query = query.Where("task_id = ''")
 		}
 	}
+	return query
+}
 
-	// 获取总数
+// List 列出所有种子文件
+func (t *torrentOperator) List(ctx context.Context, filter TorrentFilter) ([]Torrent, int, error) {
+	var models []torrentSchema
+	query := applyTimeAndTaskFilter(applyStatusAndIDFilter(t.db.WithContext(ctx), filter), filter)
+
 	var total int64
-	err := query.WithContext(ctx).Model(&torrentSchema{}).Count(&total).Error
-	if err != nil {
+	if err := query.WithContext(ctx).Model(&torrentSchema{}).Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 
-	query = filter.Page.Apply(query)
-	query = filter.Order.Apply(query)
-
-	// 执行查询
-	err = query.Find(&models).Error
-	if err != nil {
+	query = filter.Order.Apply(filter.Page.Apply(query))
+	if err := query.Find(&models).Error; err != nil {
 		return nil, 0, err
 	}
 
-	// 转换为业务模型
 	torrents := make([]Torrent, len(models))
 	for i, model := range models {
 		torrents[i] = model.ToTorrent()
 	}
 
 	return torrents, int(total), nil
+}
+
+func (t *torrentOperator) CountSubscriptionTorrents(ctx context.Context, subscriptionIDs []string) (map[string]int, error) {
+	counts := make(map[string]int, len(subscriptionIDs))
+	for ids := range slices.Chunk(subscriptionIDs, 500) {
+		var rows []struct {
+			SubscriptionID string
+			Count          int
+		}
+		err := t.db.WithContext(ctx).Model(&torrentSchema{}).
+			Select("subscription_id, COUNT(*) AS count").
+			Where("subscription_id IN ? AND task_id = ''", ids).
+			Group("subscription_id").
+			Scan(&rows).Error
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			counts[row.SubscriptionID] = row.Count
+		}
+	}
+	return counts, nil
 }
 
 // Delete 删除种子文件

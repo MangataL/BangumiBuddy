@@ -66,6 +66,9 @@ func (r *Repository) List(ctx context.Context, req subscriber.ListBangumiReq) ([
 	var models []bangumiSchema
 
 	db := r.db.WithContext(ctx).Model(&bangumiSchema{})
+	if req.SummaryOnly {
+		db = db.Select("subscription_id", "name", "season", "active", "release_group", "priority")
+	}
 
 	if req.Active != nil {
 		db = db.Where("active = ?", *req.Active)

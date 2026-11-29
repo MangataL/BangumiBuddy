@@ -44,8 +44,9 @@ type GetFileTransferredReq struct {
 }
 
 type ListFileTransferredReq struct {
-	BangumiName string
-	Season      int
+	SubscriptionID string
+	BangumiName    string
+	Season         int
 }
 
 type DeleteFileTransferredReq struct {
