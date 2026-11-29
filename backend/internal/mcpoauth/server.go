@@ -35,6 +35,7 @@ type Server struct {
 	authenticator auth.Authenticator
 	issuer        *theauth.TheAuth
 	store         *sqlitestore.Store
+	cache         kv.Cache
 	db            *sql.DB
 }
 
@@ -125,7 +126,7 @@ func openIssuer(ctx context.Context, db *sql.DB, origin string, authenticator au
 	if err != nil {
 		return nil, err
 	}
-	return &Server{origin: origin, authenticator: authenticator, issuer: issuer, store: store, db: db}, nil
+	return &Server{origin: origin, authenticator: authenticator, issuer: issuer, store: store, cache: cache, db: db}, nil
 }
 
 func (s *Server) Close() error {

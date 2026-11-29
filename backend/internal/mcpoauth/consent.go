@@ -140,5 +140,36 @@ func (s *Server) completeConsent(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, 400, "invalid_request")
 		return
 	}
+	if decision.Action == theauth.ConsentApprove {
+		callback, err := url.Parse(res.RedirectURL)
+		if err != nil {
+			oauthError(w, 500, "server_error")
+			return
+		}
+		if callback.Scheme == "https" || callback.Scheme == "http" {
+			origin := callback.Scheme + "://" + callback.Host
+			if _, err := s.cache.SetNX(r.Context(), browserOriginKey(origin), []byte{1}, 0); err != nil {
+				oauthError(w, 500, "server_error")
+				return
+			}
+		}
+	}
 	writeJSON(w, 200, map[string]string{"redirect_uri": res.RedirectURL})
+}
+
+func browserOriginKey(origin string) string {
+	origin = strings.ToLower(origin)
+	if strings.HasPrefix(origin, "https://") {
+		origin = strings.TrimSuffix(origin, ":443")
+	} else {
+		origin = strings.TrimSuffix(origin, ":80")
+	}
+	return "mcp-browser-origin:" + origin
+}
+
+// BrowserOriginAllowed bounds cross-origin browser access to approved callback sites.
+// Every tool request still requires its own scoped bearer token.
+func (s *Server) BrowserOriginAllowed(ctx context.Context, origin string) (bool, error) {
+	_, found, err := s.cache.Get(ctx, browserOriginKey(origin))
+	return found, err
 }

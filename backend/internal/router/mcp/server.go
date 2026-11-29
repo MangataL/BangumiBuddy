@@ -1,7 +1,9 @@
 package mcp
 
 import (
+	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -10,13 +12,13 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 
+	"github.com/MangataL/BangumiBuddy/internal/mcpoauth"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
 )
 
 const (
 	Path                 = "/mcp"
 	resourceMetadataPath = "/.well-known/oauth-protected-resource/mcp"
-	readSubscriptions    = "subscriptions:read"
 )
 
 // PublicOrigin is the canonical browser and client-facing address behind the reverse proxy.
@@ -27,16 +29,21 @@ func PublicOrigin(raw string) (*url.URL, error) {
 		return nil, errors.New("MCP_PUBLIC_URL 必须是 HTTPS 站点地址，例如 https://buddy.example.com")
 	}
 	u.Path = ""
-	u.Host = strings.TrimSuffix(u.Host, ":443")
+	u.Host = strings.ToLower(strings.TrimSuffix(u.Host, ":443"))
 	return u, nil
 }
 
-func Register(mux *http.ServeMux, origin *url.URL, version string, verifier auth.TokenVerifier, subscriptions subscriber.Interface) {
+type authorization interface {
+	VerifyToken(context.Context, string, *http.Request) (*auth.TokenInfo, error)
+	BrowserOriginAllowed(context.Context, string) (bool, error)
+}
+
+func Register(mux *http.ServeMux, origin *url.URL, version string, issuer authorization, subscriptions subscriber.Interface) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "BangumiBuddy", Version: version}, nil)
 	registerSubscriptions(server, subscriptions)
 	metadata := &oauthex.ProtectedResourceMetadata{
 		Resource: origin.String() + Path, ResourceName: "BangumiBuddy",
-		AuthorizationServers: []string{origin.String()}, ScopesSupported: []string{readSubscriptions},
+		AuthorizationServers: []string{origin.String()}, ScopesSupported: []string{mcpoauth.Scope},
 		BearerMethodsSupported: []string{"header"},
 	}
 	metadataHandler := auth.ProtectedResourceMetadataHandler(metadata)
@@ -47,17 +54,59 @@ func Register(mux *http.ServeMux, origin *url.URL, version string, verifier auth
 		// A reverse proxy can forward the public Host over loopback. Check it against the configured host below.
 		DisableLocalhostProtection: true,
 	})
-	protected := auth.RequireBearerToken(verifier, &auth.RequireBearerTokenOptions{
+	protected := auth.RequireBearerToken(issuer.VerifyToken, &auth.RequireBearerTokenOptions{
 		ResourceMetadataURL: origin.String() + resourceMetadataPath, Scopes: metadata.ScopesSupported,
 	})(transport)
 	mux.HandleFunc(Path, func(w http.ResponseWriter, r *http.Request) {
-		requestOrigin := r.Header.Get("Origin")
-		hostMatches := strings.EqualFold(strings.TrimSuffix(r.Host, ":443"), origin.Host)
-		originMatches := requestOrigin == "" || strings.EqualFold(strings.TrimSuffix(requestOrigin, ":443"), origin.String())
-		if !hostMatches || !originMatches {
+		hostMatches := strings.EqualFold(r.Host, origin.Host) ||
+			(origin.Port() == "" && strings.EqualFold(r.Host, origin.Host+":443"))
+		if !hostMatches {
 			http.Error(w, "请求来源与 MCP_PUBLIC_URL 不一致", http.StatusForbidden)
+			return
+		}
+		w.Header().Add("Vary", "Origin")
+		requestOrigin := r.Header.Get("Origin")
+		sameOrigin := strings.EqualFold(requestOrigin, origin.String()) ||
+			(origin.Port() == "" && strings.EqualFold(requestOrigin, origin.String()+":443"))
+		if requestOrigin != "" && !sameOrigin && !allowBrowserRequest(w, r, requestOrigin, issuer) {
 			return
 		}
 		protected.ServeHTTP(w, r)
 	})
+}
+
+func allowBrowserRequest(w http.ResponseWriter, r *http.Request, origin string, issuer authorization) bool {
+	if !validBrowserOrigin(origin) {
+		http.Error(w, "无效的浏览器来源", http.StatusForbidden)
+		return false
+	}
+	w.Header().Set("Access-Control-Allow-Origin", origin)
+	w.Header().Set("Access-Control-Expose-Headers", "WWW-Authenticate, MCP-Protocol-Version, Mcp-Session-Id")
+	// Preflight and the unauthenticated discovery challenge contain no private data.
+	if r.Method == http.MethodOptions {
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, MCP-Protocol-Version, Mcp-Session-Id, Mcp-Method, Mcp-Name, Last-Event-ID")
+		w.WriteHeader(http.StatusNoContent)
+		return false
+	}
+	if r.Header.Get("Authorization") != "" {
+		allowed, err := issuer.BrowserOriginAllowed(r.Context(), origin)
+		if err != nil {
+			http.Error(w, "无法检查浏览器来源", http.StatusInternalServerError)
+			return false
+		}
+		if !allowed {
+			http.Error(w, "此浏览器来源未经授权", http.StatusForbidden)
+			return false
+		}
+	}
+	return true
+}
+
+func validBrowserOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Hostname() == "" || origin != u.Scheme+"://"+u.Host {
+		return false
+	}
+	return u.Scheme == "https" || (u.Scheme == "http" && (u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback()))
 }

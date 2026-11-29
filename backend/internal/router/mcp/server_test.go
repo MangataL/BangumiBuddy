@@ -15,8 +15,22 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
 
+	"github.com/MangataL/BangumiBuddy/internal/mcpoauth"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
 )
+
+type testIssuer struct{}
+
+func (testIssuer) VerifyToken(_ context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
+	if token == "read-token" {
+		return &auth.TokenInfo{Scopes: []string{mcpoauth.Scope}, Expiration: time.Now().Add(time.Hour)}, nil
+	}
+	return &auth.TokenInfo{Expiration: time.Now().Add(time.Hour)}, nil
+}
+
+func (testIssuer) BrowserOriginAllowed(_ context.Context, origin string) (bool, error) {
+	return origin == "https://reader.example", nil
+}
 
 func TestSubscriptionsOverHTTP(t *testing.T) {
 	mux := http.NewServeMux()
@@ -25,13 +39,7 @@ func TestSubscriptionsOverHTTP(t *testing.T) {
 	origin, err := PublicOrigin(host.URL + "/")
 	require.NoError(t, err)
 	subscriptions := subscriber.NewMockInterface(gomock.NewController(t))
-	verify := func(_ context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
-		if token == "read-token" {
-			return &auth.TokenInfo{Scopes: []string{readSubscriptions}, Expiration: time.Now().Add(time.Hour)}, nil
-		}
-		return &auth.TokenInfo{Expiration: time.Now().Add(time.Hour)}, nil
-	}
-	Register(mux, origin, "test", verify, subscriptions)
+	Register(mux, origin, "test", testIssuer{}, subscriptions)
 
 	response, err := host.Client().Post(host.URL+Path, "application/json", nil)
 	require.NoError(t, err)
@@ -41,7 +49,7 @@ func TestSubscriptionsOverHTTP(t *testing.T) {
 	metadata, err := oauthex.GetProtectedResourceMetadata(t.Context(), host.URL+resourceMetadataPath, host.URL+Path, host.Client())
 	require.NoError(t, err)
 	require.Equal(t, []string{host.URL}, metadata.AuthorizationServers)
-	require.Equal(t, []string{readSubscriptions}, metadata.ScopesSupported)
+	require.Equal(t, []string{mcpoauth.Scope}, metadata.ScopesSupported)
 
 	request, err := http.NewRequest(http.MethodPost, host.URL+Path, nil)
 	require.NoError(t, err)
@@ -76,11 +84,41 @@ func TestSubscriptionsOverHTTP(t *testing.T) {
 	require.JSONEq(t, `{"subscriptions":[{"subscriptionID":"s1","name":"星","season":2,"active":false,"releaseGroup":"","priority":0}]}`, string(data))
 }
 
+func TestBrowserDiscoveryAndAccess(t *testing.T) {
+	mux := http.NewServeMux()
+	serverURL, err := PublicOrigin("https://buddy.example")
+	require.NoError(t, err)
+	Register(mux, serverURL, "test", testIssuer{}, nil)
+	for _, tc := range []struct {
+		method, origin, token string
+		want                  int
+	}{
+		{"OPTIONS", "https://reader.example", "", 204},
+		{"POST", "https://reader.example", "", 401},
+		{"POST", "https://another.example", "read-token", 403},
+		{"OPTIONS", "null", "", 403},
+		{"DELETE", "https://reader.example", "read-token", 405}, // stateless transport reached
+	} {
+		req := httptest.NewRequest(tc.method, serverURL.String()+Path, nil)
+		req.Header.Set("Origin", tc.origin)
+		if tc.token != "" {
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+		}
+		resp := httptest.NewRecorder()
+		mux.ServeHTTP(resp, req)
+		require.Equal(t, tc.want, resp.Code, "%s %s", tc.method, tc.origin)
+		if tc.origin == "https://reader.example" {
+			require.Equal(t, tc.origin, resp.Header().Get("Access-Control-Allow-Origin"))
+			require.Contains(t, resp.Header().Get("Access-Control-Expose-Headers"), "WWW-Authenticate")
+		}
+	}
+}
+
 func TestPublicOrigin(t *testing.T) {
 	origin, err := PublicOrigin("https://buddy.example:9443/")
 	require.NoError(t, err)
 	require.Equal(t, "https://buddy.example:9443", origin.String())
-	origin, err = PublicOrigin("https://buddy.example:443/")
+	origin, err = PublicOrigin("https://BUDDY.EXAMPLE:443/")
 	require.NoError(t, err)
 	require.Equal(t, "https://buddy.example", origin.String())
 	for _, raw := range []string{"", "http://buddy.example", "https:///path", "https://example.com/mcp", "https://user@example.com", "https://example.com?q=1", "https://example.com/#anchor"} {

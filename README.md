@@ -139,6 +139,16 @@ docker-compose up -d
 
 ⚠️ **重要**: 首次登录后请立即修改密码！
 
+### 连接 MCP 客户端
+
+实例管理员在容器环境变量中设置 `MCP_PUBLIC_URL=https://buddy.example.com`，把域名替换为用户访问 BangumiBuddy 的 HTTPS 站点地址，然后重新创建容器。反向代理应将整个站点转发到 BangumiBuddy 并保留原始 `Host`，让客户端能访问 MCP 服务、OAuth 发现端点和网页登录页。未设置此变量时，实例不启用 MCP。
+
+在支持远程 MCP 和 OAuth 自动发现的客户端中添加 Streamable HTTP 服务，地址填写 `https://buddy.example.com/mcp`。首次连接时，在浏览器中用 BangumiBuddy 账号登录，核对客户端和权限后点击“允许读取订阅”。客户端可以通过元数据文档（CIMD）标识自己，也可以动态注册（DCR）。匿名 DCR 每次注册接受一个回调地址，同一来源 IP 每分钟可注册一次。
+
+授权的客户端可以调用 `list_subscriptions` 查看订阅，可按番名模糊搜索，也可按启用状态筛选。这个工具只返回订阅 ID、番名、季、启用状态、字幕组和优先级。直接从浏览器调用时，网页应与用户批准的 OAuth 回调地址同源。
+
+OAuth 注册信息、签名密钥和续期状态保存在主数据库旁的 `<主数据库文件名>.oauth.sqlite`。重建容器时保留原有 `/data` 卷和站点地址，客户端就能继续使用已有授权。
+
 ### 路径挂载说明
 
 | 容器路径      | 说明                                                 | 必需 |

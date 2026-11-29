@@ -9,7 +9,7 @@ RUN npm install -g pnpm && \
     rm -rf node_modules
 
 # 后端构建
-FROM golang:1.26 AS backend-builder
+FROM golang:1.26-bookworm AS backend-builder
 
 # 安装 HarfBuzz / FreeType 开发库和构建工具
 RUN apt-get update && apt-get install -y \
