@@ -111,7 +111,7 @@ func newTestLog(t *testing.T) (*testWriter, *ZapLogger) {
 	writer := newTestWriter(t)
 	enc := zapcore.NewConsoleEncoder(zap.NewDevelopmentEncoderConfig())
 	core := zapcore.NewCore(enc, zapcore.Lock(zapcore.AddSync(writer)), zapcore.DebugLevel)
-	log := NewZapLogger(core, "stdio")
+	log := newZapLogger(core, "stdio")
 	return writer, log
 }
 

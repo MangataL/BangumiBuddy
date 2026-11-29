@@ -49,8 +49,3 @@ func Fatal(ctx context.Context, args ...interface{}) {
 func Fatalf(ctx context.Context, format string, args ...interface{}) {
 	defaultLogger.Fatalf(ctx, format, args...)
 }
-
-// GetFileName 获取日志文件名
-func GetFileName() string {
-	return defaultLogger.GetFileName()
-}
