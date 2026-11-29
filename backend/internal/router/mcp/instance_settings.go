@@ -241,13 +241,16 @@ func registerInstanceSettings(c *catalog, repo *viper.Repo) {
 		sections[def.name] = def
 		scoped := settingsSchema{"type": "string", "const": def.name}
 		readSchemas = append(readSchemas, settingsEnvelope(scoped, def.fields.schema(false)))
-		writeSchemas = append(writeSchemas, settingsEnvelope(scoped, def.fields.schema(true)))
+		patchSchema := def.fields.schema(true)
+		patchSchema["title"] = def.name
+		writeSchemas = append(writeSchemas, patchSchema)
 	}
 
 	sectionArg := settingsSchema{"type": "string", "enum": names}
 	readInput := settingsEnvelope(sectionArg, nil)
-	writeInput := settingsEnvelope(sectionArg, settingsSchema{"type": "object"})
-	writeInput["oneOf"] = writeSchemas
+	writeInput := settingsEnvelope(sectionArg, settingsSchema{
+		"type": "object", "description": "填写对应 section 下需要修改的字段", "anyOf": writeSchemas,
+	})
 
 	for _, op := range []struct {
 		name, scope, description string
@@ -265,10 +268,7 @@ func registerInstanceSettings(c *catalog, repo *viper.Repo) {
 			input:       writeInput, output: settingsEnvelope(sectionArg, nil),
 		},
 	} {
-		if _, exists := c.scopes[op.name]; exists {
-			panic("duplicate MCP tool: " + op.name)
-		}
-		c.scopes[op.name] = op.scope
+		c.requireScope(op.name, op.scope)
 		c.server.AddTool(&mcp.Tool{
 			Name: op.name, Description: op.description, InputSchema: op.input, OutputSchema: op.output,
 			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: !op.write, DestructiveHint: new(false)},
@@ -342,7 +342,7 @@ func instanceSettingsCall(raw json.RawMessage, repo *viper.Repo, sections map[st
 
 func settingsError(err error) *mcp.CallToolResult {
 	result := &mcp.CallToolResult{}
-	result.SetError(err)
+	result.SetError(toolError{err})
 	return result
 }
 

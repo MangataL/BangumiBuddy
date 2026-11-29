@@ -288,14 +288,16 @@ func TestMediaWashTools(t *testing.T) {
 
 func TestMediaSubtitleTools(t *testing.T) {
 	const secret = "https://tracker.example/passkey"
-	mapping := map[string]string{"/source/1.ass": "/media/episode.ass"}
+	src := filepath.Join(t.TempDir(), "1.ass")
+	require.NoError(t, os.WriteFile(src, []byte("subtitle"), 0600))
+	mapping := map[string]string{src: "/media/episode.ass"}
 	m := mediaMagnetStub{
 		preview: func(req magnet.PreviewAddSubtitlesReq) (magnet.PreviewAddSubtitlesResp, error) {
 			assert.Equal(t, magnet.PreviewAddSubtitlesReq{
 				TaskID: "task", SubtitlePath: "/source", DstPath: "episodes", EpisodeOffset: new(-1), ExtensionLevel: new(0),
 			}, req)
 			return magnet.PreviewAddSubtitlesResp{SubtileFiles: map[string]magnet.AddSubtitlesResult{
-				"/source/1.ass": {SubtitleFile: "/source/1.ass", TargetPath: "/media/episode.ass"},
+				src:             {SubtitleFile: src, TargetPath: "/media/episode.ass"},
 				"/source/2.ass": {SubtitleFile: "/source/2.ass", Error: secret},
 			}}, nil
 		},
@@ -304,7 +306,7 @@ func TestMediaSubtitleTools(t *testing.T) {
 			if req.PreserveOriginal {
 				return magnet.AddSubtitlesResp{SuccessCount: 1}
 			}
-			return magnet.AddSubtitlesResp{FailedDetails: map[string]string{"/source/1.ass": secret}}
+			return magnet.AddSubtitlesResp{FailedDetails: map[string]string{src: secret}}
 		},
 	}
 
@@ -317,13 +319,15 @@ func TestMediaSubtitleTools(t *testing.T) {
 	require.NotContains(t, preview, secret)
 
 	write := connectMediaTool(t, host, mcpoauth.MediaWrite)
-	result := callMediaTool(t, write, "attach_subtitles", map[string]any{"subtitleFiles": mapping}, false)
+	args := map[string]any{"taskID": "task", "subtitlePath": "/source", "dstPath": "episodes", "episodeOffset": -1, "extensionLevel": 0, "subtitleFiles": mapping}
+	result := callMediaTool(t, write, "attach_subtitles", args, false)
 	require.JSONEq(t, `{"successCount":1,"failedDetails":{}}`, result)
-	result = callMediaTool(t, write, "attach_subtitles", map[string]any{"subtitleFiles": mapping, "preserveOriginal": false}, false)
-	require.JSONEq(t, `{"successCount":0,"failedDetails":{"/source/1.ass":"添加字幕失败"}}`, result)
-	callMediaTool(t, write, "attach_subtitles", map[string]any{
-		"subtitleFiles": map[string]string{"/source/1.ass": "/source/./1.ass"},
-	}, true)
+	args["preserveOriginal"] = false
+	result = callMediaTool(t, write, "attach_subtitles", args, false)
+	require.Contains(t, result, "添加字幕失败")
+	require.NotContains(t, result, secret)
+	args["subtitleFiles"] = map[string]string{src: "/different/dest.ass"}
+	callMediaTool(t, write, "attach_subtitles", args, true)
 }
 
 func TestMediaAttachSubtitleFiles(t *testing.T) {
@@ -332,10 +336,19 @@ func TestMediaAttachSubtitleFiles(t *testing.T) {
 	subtitle := []byte("subtitle contents")
 	require.NoError(t, os.WriteFile(src, subtitle, 0600))
 
-	host := newMediaToolHost(t, Dependencies{Magnet: magnet.New(magnet.Dependency{})})
+	manager := magnet.New(magnet.Dependency{})
+	target := dst
+	host := newMediaToolHost(t, Dependencies{Magnet: mediaMagnetStub{
+		preview: func(magnet.PreviewAddSubtitlesReq) (magnet.PreviewAddSubtitlesResp, error) {
+			return magnet.PreviewAddSubtitlesResp{SubtileFiles: map[string]magnet.AddSubtitlesResult{src: {TargetPath: target}}}, nil
+		}, attach: func(req magnet.AddSubtitlesReq) magnet.AddSubtitlesResp {
+			return manager.AddSubtitles(t.Context(), req)
+		},
+	}})
 	session := connectMediaTool(t, host, mcpoauth.MediaWrite)
 	mapping := map[string]string{src: dst}
-	result := callMediaTool(t, session, "attach_subtitles", map[string]any{"subtitleFiles": mapping}, false)
+	args := map[string]any{"taskID": "task", "subtitlePath": src, "subtitleFiles": mapping}
+	result := callMediaTool(t, session, "attach_subtitles", args, false)
 	require.JSONEq(t, `{"successCount":1,"failedDetails":{}}`, result)
 	for _, path := range []string{src, dst} {
 		contents, err := os.ReadFile(path)
@@ -345,12 +358,17 @@ func TestMediaAttachSubtitleFiles(t *testing.T) {
 
 	alias := filepath.Join(root, "alias.ass")
 	require.NoError(t, os.Symlink(src, alias))
-	callMediaTool(t, session, "attach_subtitles", map[string]any{"subtitleFiles": map[string]string{src: alias}}, true)
+	target = alias
+	args["subtitleFiles"] = map[string]string{src: alias}
+	callMediaTool(t, session, "attach_subtitles", args, true)
 	contents, err := os.ReadFile(src)
 	require.NoError(t, err)
 	require.Equal(t, subtitle, contents)
 
-	result = callMediaTool(t, session, "attach_subtitles", map[string]any{"subtitleFiles": mapping, "preserveOriginal": false}, false)
+	target = dst
+	args["preserveOriginal"] = false
+	args["subtitleFiles"] = mapping
+	result = callMediaTool(t, session, "attach_subtitles", args, false)
 	require.JSONEq(t, `{"successCount":1,"failedDetails":{}}`, result)
 	require.NoFileExists(t, src)
 	contents, err = os.ReadFile(dst)

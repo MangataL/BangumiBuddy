@@ -39,7 +39,7 @@ func TestSubscriptionsOverHTTP(t *testing.T) {
 	origin, err := PublicOrigin(host.URL + "/")
 	require.NoError(t, err)
 	subscriptions := subscriber.NewMockInterface(gomock.NewController(t))
-	Register(mux, origin, "test", testIssuer{}, subscriptions)
+	Register(mux, origin, "test", testIssuer{}, Dependencies{Subscriber: subscriptions})
 
 	response, err := host.Client().Post(host.URL+Path, "application/json", nil)
 	require.NoError(t, err)
@@ -49,7 +49,7 @@ func TestSubscriptionsOverHTTP(t *testing.T) {
 	metadata, err := oauthex.GetProtectedResourceMetadata(t.Context(), host.URL+resourceMetadataPath, host.URL+Path, host.Client())
 	require.NoError(t, err)
 	require.Equal(t, []string{host.URL}, metadata.AuthorizationServers)
-	require.Equal(t, []string{mcpoauth.Scope}, metadata.ScopesSupported)
+	require.Equal(t, mcpoauth.SupportedScopes(), metadata.ScopesSupported)
 
 	request, err := http.NewRequest(http.MethodPost, host.URL+Path, nil)
 	require.NoError(t, err)
@@ -82,13 +82,22 @@ func TestSubscriptionsOverHTTP(t *testing.T) {
 	data, err := json.Marshal(result.StructuredContent)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"subscriptions":[{"subscriptionID":"s1","name":"星","season":2,"active":false,"releaseGroup":"","priority":0}]}`, string(data))
+	_, err = session.CallTool(t.Context(), &mcp.CallToolParams{Name: "delete_subscription", Arguments: map[string]any{"subscriptionID": "s1"}})
+	require.ErrorContains(t, err, "未获授权")
+	bad, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_subscriptions", Arguments: map[string]any{"name": map[string]string{"private": "example-secret"}}})
+	require.NoError(t, err)
+	require.True(t, bad.IsError)
+	text, err := json.Marshal(bad)
+	require.NoError(t, err)
+	require.NotContains(t, string(text), "example-secret")
+
 }
 
 func TestBrowserDiscoveryAndAccess(t *testing.T) {
 	mux := http.NewServeMux()
 	serverURL, err := PublicOrigin("https://buddy.example")
 	require.NoError(t, err)
-	Register(mux, serverURL, "test", testIssuer{}, nil)
+	Register(mux, serverURL, "test", testIssuer{}, Dependencies{})
 	for _, tc := range []struct {
 		method, origin, token string
 		want                  int

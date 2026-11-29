@@ -80,7 +80,9 @@ scraper:
 		require.Equal(t, tool.Name != "update_settings", tool.Annotations.ReadOnlyHint)
 		if tool.Name == "update_settings" {
 			schema := tool.InputSchema.(map[string]any)
-			require.Len(t, schema["oneOf"], 11)
+			properties := schema["properties"].(map[string]any)
+			settings := properties["settings"].(map[string]any)
+			require.Len(t, settings["anyOf"], 11)
 			data, err := json.Marshal(schema)
 			require.NoError(t, err)
 			require.Contains(t, string(data), `"writeOnly":true`)
@@ -231,6 +233,14 @@ func TestInstanceSystemMCP(t *testing.T) {
 	result := callInstanceTool(t, client, "check_qbittorrent", nil)
 	require.False(t, result.IsError, "%v", result.Content)
 	require.Equal(t, map[string]any{"connected": true}, result.StructuredContent)
+	anonymous := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/api/v2/app/version", r.URL.Path)
+		assert.Empty(t, r.Header.Get("Authorization"))
+		_, _ = w.Write([]byte("v5.0.5"))
+	}))
+	t.Cleanup(anonymous.Close)
+	result = callInstanceTool(t, client, "check_qbittorrent", map[string]any{"connection": map[string]string{"host": anonymous.URL}})
+	require.False(t, result.IsError)
 
 	result = callInstanceTool(t, client, "update_settings", map[string]any{
 		"section":  "download.downloader",

@@ -11,6 +11,7 @@ import (
 	"github.com/MangataL/BangumiBuddy/internal/mcpoauth"
 	"github.com/MangataL/BangumiBuddy/internal/scrape"
 	"github.com/MangataL/BangumiBuddy/pkg/subtitle"
+	"github.com/MangataL/BangumiBuddy/pkg/utils"
 )
 
 type previewSubtitleInput struct {
@@ -23,8 +24,20 @@ type previewSubtitleInput struct {
 	ExtensionLevel  *int   `json:"extensionLevel,omitempty" jsonschema:"保留字幕文件名的扩展名层数，省略时全部保留"`
 }
 
+func (in previewSubtitleInput) matches(ctx context.Context, m magnet.Interface) (magnet.PreviewAddSubtitlesResp, error) {
+	if strings.TrimSpace(in.TaskID) == "" || strings.TrimSpace(in.SubtitlePath) == "" {
+		return magnet.PreviewAddSubtitlesResp{}, errors.New("需提供磁力任务 ID 和字幕路径")
+	}
+	return m.PreviewAddSubtitles(ctx, magnet.PreviewAddSubtitlesReq{
+		TaskID: in.TaskID, SubtitlePath: in.SubtitlePath, DstPath: in.DstPath,
+		EpisodeLocation: in.EpisodeLocation, EpisodeOffset: in.EpisodeOffset,
+		Season: in.Season, ExtensionLevel: in.ExtensionLevel,
+	})
+}
+
 type attachSubtitlesInput struct {
-	SubtitleFiles    map[string]string `json:"subtitleFiles" jsonschema:"源字幕路径到目标字幕路径的映射，使用预览返回的路径"`
+	previewSubtitleInput
+	SubtitleFiles    map[string]string `json:"subtitleFiles" jsonschema:"从相同任务和匹配参数的预览中选取源字幕与目标路径"`
 	PreserveOriginal *bool             `json:"preserveOriginal,omitempty" jsonschema:"默认 true，复制字幕并保留源文件。设为 false 会移动并可能删除源文件"`
 }
 
@@ -54,14 +67,7 @@ func registerMedia(c *catalog, d Dependencies) {
 
 	addTool(c, mcpoauth.MediaRead, "preview_subtitle_matches", "预览字幕与磁力任务媒体文件的匹配结果及目标路径。", readOnly,
 		func(ctx context.Context, in previewSubtitleInput) (magnet.PreviewAddSubtitlesResp, error) {
-			if strings.TrimSpace(in.TaskID) == "" || strings.TrimSpace(in.SubtitlePath) == "" {
-				return magnet.PreviewAddSubtitlesResp{}, errors.New("需提供磁力任务 ID 和字幕路径")
-			}
-			result, err := d.Magnet.PreviewAddSubtitles(ctx, magnet.PreviewAddSubtitlesReq{
-				TaskID: in.TaskID, SubtitlePath: in.SubtitlePath, DstPath: in.DstPath,
-				EpisodeLocation: in.EpisodeLocation, EpisodeOffset: in.EpisodeOffset,
-				Season: in.Season, ExtensionLevel: in.ExtensionLevel,
-			})
+			result, err := in.matches(ctx, d.Magnet)
 			if err != nil {
 				return magnet.PreviewAddSubtitlesResp{}, errors.New("预览字幕匹配失败")
 			}
@@ -75,19 +81,34 @@ func registerMedia(c *catalog, d Dependencies) {
 			return out, nil
 		})
 
-	addTool(c, mcpoauth.MediaWrite, "attach_subtitles", "按路径映射复制字幕，目标路径已有文件时可能覆盖。preserveOriginal 为 false 时会移动字幕并可能删除源文件。", destructive,
+	addTool(c, mcpoauth.MediaWrite, "attach_subtitles", "按同一任务的预览结果复制选中的字幕，目标路径已有文件时可能覆盖。preserveOriginal 为 false 时会移动字幕并可能删除源文件。", destructive,
 		func(ctx context.Context, in attachSubtitlesInput) (magnet.AddSubtitlesResp, error) {
 			if len(in.SubtitleFiles) == 0 {
 				return magnet.AddSubtitlesResp{}, errors.New("需提供至少一组源字幕和目标路径")
 			}
+			preview, err := in.matches(ctx, d.Magnet)
+			if err != nil {
+				return magnet.AddSubtitlesResp{}, errors.New("无法重新匹配任务字幕")
+			}
+			// Recheck the selected pairs before writing. The client may choose
+			// a subset of the preview, while the task determines the destinations.
+			targets := make(map[string]bool, len(in.SubtitleFiles))
 			for src, dst := range in.SubtitleFiles {
-				if strings.TrimSpace(src) == "" || strings.TrimSpace(dst) == "" || filepath.Clean(src) == filepath.Clean(dst) {
-					return magnet.AddSubtitlesResp{}, errors.New("源字幕和目标路径必须非空且不同")
+				match, ok := preview.SubtileFiles[src]
+				if !ok || match.Error != "" || dst != match.TargetPath || !utils.IsSubtitleFile(src) || !utils.IsSubtitleFile(dst) || filepath.Clean(src) == filepath.Clean(dst) {
+					return magnet.AddSubtitlesResp{}, errors.New("路径未匹配当前任务，请重新预览字幕")
 				}
-				sourceInfo, sourceErr := os.Stat(src)
-				targetInfo, targetErr := os.Stat(dst)
-				if sourceErr == nil && targetErr == nil && os.SameFile(sourceInfo, targetInfo) {
-					return magnet.AddSubtitlesResp{}, errors.New("源字幕和目标路径指向同一文件")
+				if _, selectedSource := in.SubtitleFiles[dst]; selectedSource || targets[filepath.Clean(dst)] {
+					return magnet.AddSubtitlesResp{}, errors.New("每个目标路径只能对应一个源字幕，且不能覆盖其他选中的源字幕")
+				}
+				targets[filepath.Clean(dst)] = true
+				source, err := os.Lstat(src)
+				if err != nil || !source.Mode().IsRegular() {
+					return magnet.AddSubtitlesResp{}, errors.New("源字幕必须是普通文件")
+				}
+				target, err := os.Lstat(dst)
+				if err == nil && (!target.Mode().IsRegular() || os.SameFile(source, target)) || err != nil && !os.IsNotExist(err) {
+					return magnet.AddSubtitlesResp{}, errors.New("目标字幕路径不可写或指向源文件")
 				}
 			}
 			preserve := in.PreserveOriginal == nil || *in.PreserveOriginal

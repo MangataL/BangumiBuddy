@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
@@ -13,7 +14,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 
 	"github.com/MangataL/BangumiBuddy/internal/mcpoauth"
-	"github.com/MangataL/BangumiBuddy/internal/subscriber"
 )
 
 const (
@@ -38,12 +38,17 @@ type authorization interface {
 	BrowserOriginAllowed(context.Context, string) (bool, error)
 }
 
-func Register(mux *http.ServeMux, origin *url.URL, version string, issuer authorization, subscriptions subscriber.Interface) {
+func Register(mux *http.ServeMux, origin *url.URL, version string, issuer authorization, dep Dependencies) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "BangumiBuddy", Version: version}, nil)
-	registerSubscriptions(server, subscriptions)
+	c := &catalog{server: server, scopes: make(map[string]string)}
+	registerSubscriptions(c, dep.Subscriber)
+	registerLibrary(c, dep)
+	registerMedia(c, dep)
+	registerInstance(c, dep)
+	server.AddReceivingMiddleware(c.authorize)
 	metadata := &oauthex.ProtectedResourceMetadata{
 		Resource: origin.String() + Path, ResourceName: "BangumiBuddy",
-		AuthorizationServers: []string{origin.String()}, ScopesSupported: []string{mcpoauth.Scope},
+		AuthorizationServers: []string{origin.String()}, ScopesSupported: mcpoauth.SupportedScopes(),
 		BearerMethodsSupported: []string{"header"},
 	}
 	metadataHandler := auth.ProtectedResourceMetadataHandler(metadata)
@@ -55,8 +60,16 @@ func Register(mux *http.ServeMux, origin *url.URL, version string, issuer author
 		DisableLocalhostProtection: true,
 	})
 	protected := auth.RequireBearerToken(issuer.VerifyToken, &auth.RequireBearerTokenOptions{
-		ResourceMetadataURL: origin.String() + resourceMetadataPath, Scopes: metadata.ScopesSupported,
-	})(transport)
+		ResourceMetadataURL: origin.String() + resourceMetadataPath,
+	})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		info := auth.TokenInfoFromContext(r.Context())
+		if !slices.ContainsFunc(info.Scopes, func(s string) bool { return slices.Contains(metadata.ScopesSupported, s) }) {
+			w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_scope", resource_metadata="`+origin.String()+resourceMetadataPath+`"`)
+			http.Error(w, "缺少 MCP 权限", http.StatusForbidden)
+			return
+		}
+		transport.ServeHTTP(w, r)
+	}))
 	mux.HandleFunc(Path, func(w http.ResponseWriter, r *http.Request) {
 		hostMatches := strings.EqualFold(r.Host, origin.Host) ||
 			(origin.Port() == "" && strings.EqualFold(r.Host, origin.Host+":443"))

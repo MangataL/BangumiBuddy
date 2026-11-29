@@ -4,8 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
-
+	"github.com/MangataL/BangumiBuddy/internal/mcpoauth"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
 	"github.com/MangataL/BangumiBuddy/pkg/log"
 )
@@ -28,24 +27,21 @@ type subscription struct {
 	Priority     int    `json:"priority"`
 }
 
-func registerSubscriptions(server *mcp.Server, subscriptions subscriber.Interface) {
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "list_subscriptions",
-		Description: "列出 BangumiBuddy 的番剧订阅，可按番名和启用状态筛选。",
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input listInput) (*mcp.CallToolResult, listOutput, error) {
-		items, err := subscriptions.List(ctx, subscriber.ListBangumiReq{FuzzName: input.Name, Active: input.Active, SummaryOnly: true})
-		if err != nil {
-			log.Errorf(ctx, "MCP 读取订阅失败: %v", err)
-			return nil, listOutput{}, errors.New("读取订阅失败")
-		}
-		out := listOutput{Subscriptions: make([]subscription, 0, len(items))}
-		for _, item := range items {
-			out.Subscriptions = append(out.Subscriptions, subscription{
-				ID: item.SubscriptionID, Name: item.Name, Season: item.Season, Active: item.Active,
-				ReleaseGroup: item.ReleaseGroup, Priority: item.Priority,
-			})
-		}
-		return nil, out, nil
-	})
+func registerSubscriptions(c *catalog, subscriptions subscriber.Interface) {
+	addTool(c, mcpoauth.Scope, "list_subscriptions", "列出 BangumiBuddy 的番剧订阅，可按番名和启用状态筛选。", readOnly,
+		func(ctx context.Context, input listInput) (listOutput, error) {
+			items, err := subscriptions.List(ctx, subscriber.ListBangumiReq{FuzzName: input.Name, Active: input.Active, SummaryOnly: true})
+			if err != nil {
+				log.Errorf(ctx, "MCP 读取订阅失败: %v", err)
+				return listOutput{}, errors.New("读取订阅失败")
+			}
+			out := listOutput{Subscriptions: make([]subscription, 0, len(items))}
+			for _, item := range items {
+				out.Subscriptions = append(out.Subscriptions, subscription{
+					ID: item.SubscriptionID, Name: item.Name, Season: item.Season, Active: item.Active,
+					ReleaseGroup: item.ReleaseGroup, Priority: item.Priority,
+				})
+			}
+			return out, nil
+		})
 }

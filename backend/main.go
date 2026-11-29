@@ -384,7 +384,10 @@ func main() {
 		defer oauth.Close()
 		mux := http.NewServeMux()
 		oauth.Register(mux)
-		mcprouter.Register(mux, origin, cmp.Or(upgrade.BuildVersion, "dev"), oauth, subscriberService)
+		mcprouter.Register(mux, origin, cmp.Or(upgrade.BuildVersion, "dev"), oauth, mcprouter.Dependencies{
+			ConfigRepo: conf, Subscriber: subscriberService, Discovery: discoveryService, Web: webService,
+			Magnet: magnetService, Parser: metaParser, SubtitleOperator: subtitleOperator, Scraper: scraperService, Washer: washerService,
+		})
 		mux.HandleFunc("GET /mcp-consent", func(w http.ResponseWriter, req *http.Request) {
 			w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
 			w.Header().Set("Referrer-Policy", "no-referrer")
