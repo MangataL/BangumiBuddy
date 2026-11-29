@@ -92,7 +92,7 @@ type libraryMikanAnime struct {
 }
 
 func registerLibraryDiscovery(c *catalog, service discovery.Interface, parser meta.Parser) {
-	const scope = mcpoauth.DiscoveryRead
+	const scope = mcpoauth.LibraryRead
 	addTool(c, scope, "list_seasonal_anime", "按年份和季度列出蜜柑番剧及播出日期。", readOnly,
 		func(ctx context.Context, in librarySeasonInput) (libraryItems[discovery.BangumiCandidate], error) {
 			switch in.Season {

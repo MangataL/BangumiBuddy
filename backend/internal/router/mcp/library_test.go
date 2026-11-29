@@ -61,16 +61,16 @@ func libraryTestCall(t *testing.T, session *mcp.ClientSession, name string, args
 func TestLibraryToolCatalog(t *testing.T) {
 	session, c := libraryTestSession(t, Dependencies{})
 	want := map[string]string{
-		"list_seasonal_anime": mcpoauth.DiscoveryRead, "search_mikan": mcpoauth.DiscoveryRead,
-		"get_mikan_anime": mcpoauth.DiscoveryRead, "list_release_groups": mcpoauth.DiscoveryRead,
-		"search_tmdb": mcpoauth.DiscoveryRead, "get_tmdb_details": mcpoauth.DiscoveryRead,
-		"list_subscription_groups": mcpoauth.SubscriptionDetails, "get_subscription": mcpoauth.SubscriptionDetails,
-		"parse_subscription_rss": mcpoauth.SubscriptionDetails, "preview_rss_matches": mcpoauth.SubscriptionDetails,
-		"list_rss_matches": mcpoauth.SubscriptionDetails, "list_subscription_episodes": mcpoauth.SubscriptionDetails,
-		"list_subscription_torrents": mcpoauth.SubscriptionDetails,
-		"create_subscription":        mcpoauth.SubscriptionWrite, "update_subscription": mcpoauth.SubscriptionWrite,
-		"set_rss_processed": mcpoauth.SubscriptionWrite, "run_subscription_download": mcpoauth.DownloadWrite,
-		"delete_subscription": mcpoauth.DeleteFiles,
+		"list_seasonal_anime": mcpoauth.LibraryRead, "search_mikan": mcpoauth.LibraryRead,
+		"get_mikan_anime": mcpoauth.LibraryRead, "list_release_groups": mcpoauth.LibraryRead,
+		"search_tmdb": mcpoauth.LibraryRead, "get_tmdb_details": mcpoauth.LibraryRead,
+		"list_subscription_groups": mcpoauth.LibraryRead, "get_subscription": mcpoauth.LibraryRead,
+		"parse_subscription_rss": mcpoauth.LibraryRead, "preview_rss_matches": mcpoauth.LibraryRead,
+		"list_rss_matches": mcpoauth.LibraryRead, "list_subscription_episodes": mcpoauth.LibraryRead,
+		"list_subscription_torrents": mcpoauth.LibraryRead,
+		"create_subscription":        mcpoauth.LibraryWrite, "update_subscription": mcpoauth.LibraryWrite,
+		"set_rss_processed": mcpoauth.LibraryWrite, "run_subscription_download": mcpoauth.LibraryWrite,
+		"delete_subscription": mcpoauth.LibraryWrite,
 	}
 	require.Equal(t, want, c.scopes)
 	list, err := session.ListTools(t.Context(), nil)
@@ -81,8 +81,8 @@ func TestLibraryToolCatalog(t *testing.T) {
 		require.NotEmpty(t, scope)
 		require.NotNil(t, tool.InputSchema)
 		require.NotNil(t, tool.OutputSchema)
-		require.Equal(t, scope == mcpoauth.DiscoveryRead || scope == mcpoauth.SubscriptionDetails, tool.Annotations.ReadOnlyHint)
-		require.Equal(t, scope == mcpoauth.DeleteFiles, *tool.Annotations.DestructiveHint)
+		require.Equal(t, scope == mcpoauth.LibraryRead, tool.Annotations.ReadOnlyHint)
+		require.Equal(t, tool.Name == "delete_subscription", *tool.Annotations.DestructiveHint)
 	}
 }
 

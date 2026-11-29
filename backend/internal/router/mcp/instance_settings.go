@@ -253,22 +253,22 @@ func registerInstanceSettings(c *catalog, repo *viper.Repo) {
 	})
 
 	for _, op := range []struct {
-		name, scope, description string
-		input, output            settingsSchema
-		write                    bool
+		name, description string
+		input, output     settingsSchema
+		write             bool
 	}{
 		{
-			name: "get_settings", scope: mcpoauth.SettingsRead,
+			name:        "get_settings",
 			description: "读取指定的配置组。凭证字段已隐藏，qBittorrent 地址只显示主机和端口。",
 			input:       readInput, output: settingsSchema{"type": "object", "oneOf": readSchemas},
 		},
 		{
-			name: "update_settings", scope: mcpoauth.SettingsWrite, write: true,
+			name: "update_settings", write: true,
 			description: "更新指定配置组中的字段。省略的字段保留原值，数组字段整体替换。凭证字段只写。",
 			input:       writeInput, output: settingsEnvelope(sectionArg, nil),
 		},
 	} {
-		c.requireScope(op.name, op.scope)
+		c.requireScope(op.name, mcpoauth.InstanceAdmin)
 		c.server.AddTool(&mcp.Tool{
 			Name: op.name, Description: op.description, InputSchema: op.input, OutputSchema: op.output,
 			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: !op.write, DestructiveHint: new(false)},

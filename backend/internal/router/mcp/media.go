@@ -65,7 +65,7 @@ func registerMedia(c *catalog, d Dependencies) {
 	registerDownloadTools(c, d.Web, d.Magnet)
 	registerWashTools(c, d.Washer)
 
-	addTool(c, mcpoauth.MediaRead, "preview_subtitle_matches", "预览字幕与磁力任务媒体文件的匹配结果及目标路径。", readOnly,
+	addTool(c, mcpoauth.LibraryRead, "preview_subtitle_matches", "预览字幕与磁力任务媒体文件的匹配结果及目标路径。", readOnly,
 		func(ctx context.Context, in previewSubtitleInput) (magnet.PreviewAddSubtitlesResp, error) {
 			result, err := in.matches(ctx, d.Magnet)
 			if err != nil {
@@ -81,7 +81,7 @@ func registerMedia(c *catalog, d Dependencies) {
 			return out, nil
 		})
 
-	addTool(c, mcpoauth.MediaWrite, "attach_subtitles", "按同一任务的预览结果复制选中的字幕，目标路径已有文件时可能覆盖。preserveOriginal 为 false 时会移动字幕并可能删除源文件。", destructive,
+	addTool(c, mcpoauth.LibraryWrite, "attach_subtitles", "按同一任务的预览结果复制选中的字幕，目标路径已有文件时可能覆盖。preserveOriginal 为 false 时会移动字幕并可能删除源文件。", destructive,
 		func(ctx context.Context, in attachSubtitlesInput) (magnet.AddSubtitlesResp, error) {
 			if len(in.SubtitleFiles) == 0 {
 				return magnet.AddSubtitlesResp{}, errors.New("需提供至少一组源字幕和目标路径")
@@ -124,13 +124,13 @@ func registerMedia(c *catalog, d Dependencies) {
 			return out, nil
 		})
 
-	addTool(c, mcpoauth.MediaRead, "list_scrape_tasks", "列出待补全媒体元数据的刮削任务。", readOnly,
+	addTool(c, mcpoauth.LibraryRead, "list_scrape_tasks", "列出待补全媒体元数据的刮削任务。", readOnly,
 		func(ctx context.Context, _ empty) (scrapeTasksOutput, error) {
 			tasks, err := d.Scraper.ListTasks(ctx)
 			return mediaResult(scrapeTasksOutput{Tasks: append([]scrape.MetadataCheckTask{}, tasks...)}, err, "读取刮削任务列表失败")
 		})
 
-	addTool(c, mcpoauth.MediaWrite, "run_scrape_task", "立即执行指定刮削任务并写入补全的媒体元数据。", write,
+	addTool(c, mcpoauth.LibraryWrite, "run_scrape_task", "立即执行指定刮削任务并写入补全的媒体元数据。", write,
 		func(ctx context.Context, in scrapeTaskInput) (empty, error) {
 			if in.ID == 0 {
 				return empty{}, errors.New("需提供有效的刮削任务 ID")
@@ -138,12 +138,12 @@ func registerMedia(c *catalog, d Dependencies) {
 			return mediaResult(empty{}, d.Scraper.TriggerScrape(ctx, in.ID), "执行刮削任务失败")
 		})
 
-	addTool(c, mcpoauth.MediaWrite, "run_all_scrape_tasks", "立即执行全部待处理刮削任务并写入补全的媒体元数据。", write,
+	addTool(c, mcpoauth.LibraryWrite, "run_all_scrape_tasks", "立即执行全部待处理刮削任务并写入补全的媒体元数据。", write,
 		func(ctx context.Context, _ empty) (empty, error) {
 			return mediaResult(empty{}, d.Scraper.TriggerScrapeAll(ctx), "执行全部刮削任务失败")
 		})
 
-	addTool(c, mcpoauth.MediaRead, "list_fonts", "分页列出字幕字体索引中的字体。", readOnly,
+	addTool(c, mcpoauth.LibraryRead, "list_fonts", "分页列出字幕字体索引中的字体。", readOnly,
 		func(ctx context.Context, in mediaPage) (fontsOutput, error) {
 			page, size, err := in.values()
 			if err != nil {
@@ -153,13 +153,13 @@ func registerMedia(c *catalog, d Dependencies) {
 			return mediaResult(fontsOutput{Fonts: append([]subtitle.Font{}, fonts...)}, err, "读取字体列表失败")
 		})
 
-	addTool(c, mcpoauth.MediaRead, "get_font_index_stats", "查询字幕字体索引的条目数、初始化状态及是否需要重建。", readOnly,
+	addTool(c, mcpoauth.LibraryRead, "get_font_index_stats", "查询字幕字体索引的条目数、初始化状态及是否需要重建。", readOnly,
 		func(ctx context.Context, _ empty) (subtitle.FontMetaSetStats, error) {
 			stats, err := d.SubtitleOperator.GetFontMetaSetStats(ctx)
 			return mediaResult(stats, err, "读取字体索引统计失败")
 		})
 
-	addTool(c, mcpoauth.MediaWrite, "rebuild_font_index", "扫描字体目录并重建字幕字体索引。", write,
+	addTool(c, mcpoauth.LibraryWrite, "rebuild_font_index", "扫描字体目录并重建字幕字体索引。", write,
 		func(ctx context.Context, _ empty) (empty, error) {
 			return mediaResult(empty{}, d.SubtitleOperator.InitFontMetaSet(ctx), "重建字体索引失败")
 		})

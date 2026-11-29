@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -60,12 +61,16 @@ func connectMediaTool(t *testing.T, host *httptest.Server, scope string) *mcp.Cl
 func TestMediaToolScopes(t *testing.T) {
 	host := newMediaToolHost(t, Dependencies{})
 	want := map[string][]string{
-		mcpoauth.DownloadRead:  {"list_recent_torrents", "list_torrent_files", "list_magnet_tasks", "get_magnet_task", "find_similar_task_files"},
-		mcpoauth.DownloadWrite: {"transfer_torrent", "create_magnet_task", "initialize_magnet_task", "update_magnet_task"},
-		mcpoauth.DeleteFiles:   {"delete_torrent", "delete_magnet_task", "apply_wash"},
-		mcpoauth.MediaRead:     {"preview_wash", "preview_subtitle_matches", "list_scrape_tasks", "list_fonts", "get_font_index_stats"},
-		mcpoauth.MediaWrite:    {"attach_subtitles", "run_scrape_task", "run_all_scrape_tasks", "rebuild_font_index"},
+		mcpoauth.LibraryRead: {
+			"list_recent_torrents", "list_torrent_files", "list_magnet_tasks", "get_magnet_task", "find_similar_task_files",
+			"preview_wash", "preview_subtitle_matches", "list_scrape_tasks", "list_fonts", "get_font_index_stats",
+		},
+		mcpoauth.LibraryWrite: {
+			"transfer_torrent", "create_magnet_task", "initialize_magnet_task", "update_magnet_task",
+			"delete_torrent", "delete_magnet_task", "apply_wash", "attach_subtitles", "run_scrape_task", "run_all_scrape_tasks", "rebuild_font_index",
+		},
 	}
+	destructiveTools := []string{"delete_torrent", "delete_magnet_task", "apply_wash", "attach_subtitles"}
 	for scope, names := range want {
 		t.Run(scope, func(t *testing.T) {
 			session := connectMediaTool(t, host, scope)
@@ -74,8 +79,8 @@ func TestMediaToolScopes(t *testing.T) {
 			var listed []string
 			for _, tool := range result.Tools {
 				listed = append(listed, tool.Name)
-				readOnly := scope == mcpoauth.DownloadRead || scope == mcpoauth.MediaRead
-				destructive := scope == mcpoauth.DeleteFiles || tool.Name == "attach_subtitles"
+				readOnly := scope == mcpoauth.LibraryRead
+				destructive := slices.Contains(destructiveTools, tool.Name)
 				require.Equal(t, readOnly, tool.Annotations.ReadOnlyHint, tool.Name)
 				require.Equal(t, destructive, *tool.Annotations.DestructiveHint, tool.Name)
 				require.NotNil(t, tool.InputSchema, tool.Name)
@@ -85,7 +90,7 @@ func TestMediaToolScopes(t *testing.T) {
 		})
 	}
 
-	session := connectMediaTool(t, host, mcpoauth.DownloadWrite)
+	session := connectMediaTool(t, host, mcpoauth.LibraryRead)
 	_, err := session.CallTool(t.Context(), &mcp.CallToolParams{
 		Name: "delete_torrent", Arguments: map[string]any{"hash": "abc"},
 	})
@@ -226,7 +231,7 @@ func TestMediaDownloadTools(t *testing.T) {
 			},
 		},
 	})
-	read := connectMediaTool(t, host, mcpoauth.DownloadRead)
+	read := connectMediaTool(t, host, mcpoauth.LibraryRead)
 	result := callMediaTool(t, read, "list_recent_torrents", map[string]any{"startTime": createdAt, "pageSize": 3}, false)
 	require.NotContains(t, result, "tracker.example")
 	require.Contains(t, result, "番剧")
@@ -237,7 +242,7 @@ func TestMediaDownloadTools(t *testing.T) {
 	require.JSONEq(t, `{"files":[]}`, callMediaTool(t, read, "find_similar_task_files",
 		map[string]any{"taskID": "task", "similarFilePath": "episode.mkv"}, false))
 
-	write := connectMediaTool(t, host, mcpoauth.DownloadWrite)
+	write := connectMediaTool(t, host, mcpoauth.LibraryWrite)
 	created := callMediaTool(t, write, "create_magnet_task", map[string]any{"magnetLink": link, "type": "tv"}, false)
 	require.NotContains(t, created, "tracker.example")
 	require.Contains(t, created, `"taskID":"task"`)
@@ -252,12 +257,11 @@ func TestMediaDownloadTools(t *testing.T) {
 	require.JSONEq(t, `{}`, callMediaTool(t, write, "update_magnet_task",
 		map[string]any{"taskID": "task", "tmdbID": 42, "torrent": payload.Torrent}, false))
 
-	del := connectMediaTool(t, host, mcpoauth.DeleteFiles)
-	callMediaTool(t, del, "delete_magnet_task", map[string]any{"taskID": "task"}, false)
-	callMediaTool(t, del, "delete_magnet_task", map[string]any{"taskID": "task", "deleteFiles": true}, false)
+	callMediaTool(t, write, "delete_magnet_task", map[string]any{"taskID": "task"}, false)
+	callMediaTool(t, write, "delete_magnet_task", map[string]any{"taskID": "task", "deleteFiles": true}, false)
 	require.Equal(t, []bool{false, true}, magnetDeletes)
-	callMediaTool(t, del, "delete_torrent", map[string]any{"hash": "abc"}, false)
-	callMediaTool(t, del, "delete_torrent", map[string]any{"hash": "abc", "deleteOriginFiles": true}, false)
+	callMediaTool(t, write, "delete_torrent", map[string]any{"hash": "abc"}, false)
+	callMediaTool(t, write, "delete_torrent", map[string]any{"hash": "abc", "deleteOriginFiles": true}, false)
 	require.Equal(t, []web.DeleteTorrentReq{{Hash: "abc"}, {Hash: "abc", DeleteOriginFiles: true}}, torrentDeletes)
 }
 
@@ -272,15 +276,15 @@ func TestMediaWashTools(t *testing.T) {
 	})
 	t.Cleanup(service.Close)
 	host := newMediaToolHost(t, Dependencies{Washer: service})
-	read := connectMediaTool(t, host, mcpoauth.MediaRead)
+	read := connectMediaTool(t, host, mcpoauth.LibraryRead)
 	preview := callMediaTool(t, read, "preview_wash", map[string]any{"mode": "scheduled_group"}, false)
 	require.JSONEq(t, `{"mode":"scheduled_group","dryRun":true,"subscriptionTargets":[],"torrentTargets":[],"deletedSubscriptions":0,"deletedTorrents":0,"skippedCount":0,"failures":[]}`, preview)
 	callMediaTool(t, read, "preview_wash", map[string]any{"mode": "scheduled_group", "dryRun": false}, true)
 
-	del := connectMediaTool(t, host, mcpoauth.DeleteFiles)
-	callMediaTool(t, del, "apply_wash", map[string]any{"mode": "same_group_version"}, true)
-	callMediaTool(t, del, "apply_wash", map[string]any{"mode": "scheduled_group", "targetHashes": []string{"abc"}}, true)
-	result := callMediaTool(t, del, "apply_wash", map[string]any{
+	write := connectMediaTool(t, host, mcpoauth.LibraryWrite)
+	callMediaTool(t, write, "apply_wash", map[string]any{"mode": "same_group_version"}, true)
+	callMediaTool(t, write, "apply_wash", map[string]any{"mode": "scheduled_group", "targetHashes": []string{"abc"}}, true)
+	result := callMediaTool(t, write, "apply_wash", map[string]any{
 		"mode": "same_group_version", "targetHashes": []string{"abc"},
 	}, false)
 	require.JSONEq(t, `{"mode":"same_group_version","dryRun":false,"subscriptionTargets":[],"torrentTargets":[],"deletedSubscriptions":0,"deletedTorrents":0,"skippedCount":1,"failures":[]}`, result)
@@ -311,14 +315,14 @@ func TestMediaSubtitleTools(t *testing.T) {
 	}
 
 	host := newMediaToolHost(t, Dependencies{Magnet: m})
-	read := connectMediaTool(t, host, mcpoauth.MediaRead)
+	read := connectMediaTool(t, host, mcpoauth.LibraryRead)
 	preview := callMediaTool(t, read, "preview_subtitle_matches", map[string]any{
 		"taskID": "task", "subtitlePath": "/source", "dstPath": "episodes", "episodeOffset": -1, "extensionLevel": 0,
 	}, false)
 	require.Contains(t, preview, "/media/episode.ass")
 	require.NotContains(t, preview, secret)
 
-	write := connectMediaTool(t, host, mcpoauth.MediaWrite)
+	write := connectMediaTool(t, host, mcpoauth.LibraryWrite)
 	args := map[string]any{"taskID": "task", "subtitlePath": "/source", "dstPath": "episodes", "episodeOffset": -1, "extensionLevel": 0, "subtitleFiles": mapping}
 	result := callMediaTool(t, write, "attach_subtitles", args, false)
 	require.JSONEq(t, `{"successCount":1,"failedDetails":{}}`, result)
@@ -345,7 +349,7 @@ func TestMediaAttachSubtitleFiles(t *testing.T) {
 			return manager.AddSubtitles(t.Context(), req)
 		},
 	}})
-	session := connectMediaTool(t, host, mcpoauth.MediaWrite)
+	session := connectMediaTool(t, host, mcpoauth.LibraryWrite)
 	mapping := map[string]string{src: dst}
 	args := map[string]any{"taskID": "task", "subtitlePath": src, "subtitleFiles": mapping}
 	result := callMediaTool(t, session, "attach_subtitles", args, false)
