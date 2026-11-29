@@ -142,13 +142,13 @@ func TestLibraryDiscoveryCalls(t *testing.T) {
 	require.Contains(t, groups, `"message":"读取发布组失败"`)
 
 	parser.EXPECT().SearchMovies(gomock.Any(), "电影").Return([]meta.Meta{{TMDBID: 3, ChineseName: "电影"}}, nil)
-	movies := libraryTestCall(t, session, "search_tmdb", map[string]any{"query": "电影", "kind": "movie"}, false)
+	movies := libraryTestCall(t, session, "search_tmdb", map[string]any{"query": "电影", "type": "movie"}, false)
 	require.Contains(t, movies, `"tmdbID":3`)
 	parser.EXPECT().ParseTV(gomock.Any(), 4).Return(meta.Meta{TMDBID: 4, Seasons: []meta.Season{{Number: 1}}}, nil)
 	tv := libraryTestCall(t, session, "get_tmdb_details", map[string]any{"tmdbID": 4}, false)
 	require.Contains(t, tv, `"number":1`)
 	parser.EXPECT().ParseMovie(gomock.Any(), 3).Return(meta.Meta{}, errors.New(libraryTestPrivateURL))
-	libraryTestCall(t, session, "get_tmdb_details", map[string]any{"tmdbID": 3, "kind": "movie"}, true)
+	libraryTestCall(t, session, "get_tmdb_details", map[string]any{"tmdbID": 3, "type": "movie"}, true)
 }
 
 type libraryTestWeb struct {

@@ -74,9 +74,9 @@ func TestSubscriptionsOverHTTP(t *testing.T) {
 	require.Equal(t, "list_subscriptions", tools.Tools[0].Name)
 	require.True(t, tools.Tools[0].Annotations.ReadOnlyHint)
 	active := false
-	subscriptions.EXPECT().List(gomock.Any(), subscriber.ListBangumiReq{FuzzName: "星", Active: &active, SummaryOnly: true}).
+	subscriptions.EXPECT().List(gomock.Any(), subscriber.ListBangumiReq{FuzzName: "星", Name: "星", Season: 2, SubscriptionIDs: []string{"s1"}, Active: &active, SummaryOnly: true}).
 		Return([]subscriber.Bangumi{{SubscriptionID: "s1", Name: "星", Season: 2, RSSLink: "private-feed"}}, nil)
-	result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_subscriptions", Arguments: map[string]any{"name": "星", "active": false}})
+	result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_subscriptions", Arguments: map[string]any{"name": "星", "exactName": "星", "season": 2, "subscriptionIDs": []string{"s1"}, "active": false}})
 	require.NoError(t, err)
 	require.False(t, result.IsError)
 	data, err := json.Marshal(result.StructuredContent)

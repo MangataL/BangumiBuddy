@@ -46,18 +46,20 @@ func registerInstance(c *catalog, d Dependencies) {
 
 	addTool(c, mcpoauth.SystemRead, "check_qbittorrent", "检查 qBittorrent 的连接。默认使用已保存的配置，也可传入一组独立的连接参数进行测试。", readOnly,
 		func(ctx context.Context, in qbitCheckInput) (qbitCheckOutput, error) {
-			conn := in.Connection
-			if conn == nil {
+			var conn qbittorrent.Config
+			if in.Connection != nil {
+				conn = qbittorrent.Config{Host: in.Connection.Host, Username: in.Connection.Username, Password: in.Connection.Password}
+			} else {
 				var cfg adapter.Config
 				if err := d.ConfigRepo.ReadComponentConfig(viper.ComponentNameDownloader, &cfg); err != nil {
 					return qbitCheckOutput{}, errors.New("读取下载器配置失败")
 				}
-				conn = &cfg.QBitTorrent
+				conn = cfg.QBitTorrent
 			}
 			if parseInstanceHTTPAddress(conn.Host) == nil {
 				return qbitCheckOutput{}, errors.New("请提供 qBittorrent 的 HTTP 或 HTTPS 地址")
 			}
-			if err := qbittorrent.CheckConnection(ctx, *conn); err != nil {
+			if err := qbittorrent.CheckConnection(ctx, conn); err != nil {
 				return qbitCheckOutput{}, errors.New("qBittorrent 连接失败，请检查地址和凭证")
 			}
 			return qbitCheckOutput{Connected: true}, nil
@@ -86,7 +88,13 @@ type directoryOutput struct {
 }
 
 type qbitCheckInput struct {
-	Connection *qbittorrent.Config `json:"connection,omitempty" jsonschema:"待测试的独立配置，传入时只使用其中的地址和凭证"`
+	Connection *qbitConnection `json:"connection,omitempty" jsonschema:"待测试的独立配置，传入时只使用其中的地址和凭证"`
+}
+
+type qbitConnection struct {
+	Host     string `json:"host" jsonschema:"qBittorrent Web UI 的 HTTP 或 HTTPS 地址"`
+	Username string `json:"username,omitempty" jsonschema:"启用认证时使用的用户名"`
+	Password string `json:"password,omitempty" jsonschema:"启用认证时使用的密码"`
 }
 
 type qbitCheckOutput struct {
