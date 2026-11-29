@@ -417,7 +417,7 @@ func (t *Transfer) transferFile(ctx context.Context, newFilePathWithoutExt strin
 		}
 	}
 	// 查找并转移相关的字幕和音频文件
-	relatedFiles, err := t.transferRelatedFilesTracked(ctx, meta, newFilePathWithoutExt)
+	relatedFiles, err := t.transferRelatedFiles(ctx, meta, newFilePathWithoutExt)
 	createdFiles = append(createdFiles, relatedFiles...)
 	if err != nil {
 		rollback()
@@ -473,12 +473,6 @@ var audioExtensions = map[string]struct{}{
 	".ogg":  {},
 }
 
-// 转移相关的字幕和音频文件
-func (t *Transfer) transferRelatedFiles(ctx context.Context, meta Meta, newFilePathWithoudExt string) error {
-	_, err := t.transferRelatedFilesTracked(ctx, meta, newFilePathWithoudExt)
-	return err
-}
-
 func (t *Transfer) expandRelatedSubtitleSubsets(
 	ctx context.Context,
 	meta Meta,
@@ -505,7 +499,7 @@ func (t *Transfer) expandRelatedSubtitleSubsets(
 	return newFiles, nil
 }
 
-func (t *Transfer) transferRelatedFilesTracked(ctx context.Context, meta Meta, newFilePathWithoudExt string) ([]string, error) {
+func (t *Transfer) transferRelatedFiles(ctx context.Context, meta Meta, newFilePathWithoutExt string) ([]string, error) {
 	files, err := utils.FindSameBaseFiles(meta.FilePath)
 	if err != nil {
 		return nil, errors.WithMessage(err, "获取相关文件列表失败")
@@ -528,7 +522,7 @@ func (t *Transfer) transferRelatedFilesTracked(ctx context.Context, meta Meta, n
 			continue
 		}
 
-		newRelatedFilePath := newFilePathWithoudExt + t.makeFileExt(fileExt, isSubtitle)
+		newRelatedFilePath := newFilePathWithoutExt + t.makeFileExt(fileExt, isSubtitle)
 		log.Infof(ctx, "转移相关文件 %s 到 %s", file, newRelatedFilePath)
 		if _, err := GetFileTransfer(t.config.TransferType).Transfer(ctx, file, newRelatedFilePath); err != nil {
 			return transferred, errors.WithMessagef(err, "转移 %s 文件失败", file)

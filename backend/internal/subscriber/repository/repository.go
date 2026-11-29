@@ -23,13 +23,6 @@ type Repository struct {
 	db *gorm.DB
 }
 
-// NewRepository 创建存储层实例
-func NewRepository(db *gorm.DB) *Repository {
-	db.AutoMigrate(&bangumiSchema{})
-	db.AutoMigrate(&rssRecordSchema{})
-	return &Repository{db: db}
-}
-
 // New 创建一个新的 Repository 实例
 func New(db *gorm.DB) *Repository {
 	db.AutoMigrate(&bangumiSchema{})

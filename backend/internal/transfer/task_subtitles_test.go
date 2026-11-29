@@ -45,7 +45,8 @@ func TestGenerateSubsetWhenCompanionExists(t *testing.T) {
 			require.Empty(t, prepareTaskSubtitles(ctx, root, media, subsetter))
 			RegisterFileTransfer(t.Name(), taskTestLink{})
 			tr := Transfer{config: Config{EnableSubtitleSubset: true, TransferType: t.Name()}, fontSubsetter: subsetter}
-			require.NoError(t, tr.transferRelatedFiles(ctx, media[0].meta, filepath.Join(library, "S01E01")))
+			_, err := tr.transferRelatedFiles(ctx, media[0].meta, filepath.Join(library, "S01E01"))
+			require.NoError(t, err)
 			data, err := os.ReadFile(filepath.Join(library, "S01E01.subset"+tc.suffix))
 			require.NoError(t, err)
 			require.Contains(t, string(data), "Dialogue: Default,A")
