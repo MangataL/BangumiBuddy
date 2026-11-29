@@ -80,6 +80,9 @@ func TestPublicOrigin(t *testing.T) {
 	origin, err := PublicOrigin("https://buddy.example:9443/")
 	require.NoError(t, err)
 	require.Equal(t, "https://buddy.example:9443", origin.String())
+	origin, err = PublicOrigin("https://buddy.example:443/")
+	require.NoError(t, err)
+	require.Equal(t, "https://buddy.example", origin.String())
 	for _, raw := range []string{"", "http://buddy.example", "https:///path", "https://example.com/mcp", "https://user@example.com", "https://example.com?q=1", "https://example.com/#anchor"} {
 		_, err := PublicOrigin(raw)
 		require.Error(t, err, raw)

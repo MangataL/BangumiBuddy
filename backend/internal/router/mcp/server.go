@@ -27,6 +27,7 @@ func PublicOrigin(raw string) (*url.URL, error) {
 		return nil, errors.New("MCP_PUBLIC_URL 必须是 HTTPS 站点地址，例如 https://buddy.example.com")
 	}
 	u.Path = ""
+	u.Host = strings.TrimSuffix(u.Host, ":443")
 	return u, nil
 }
 
@@ -51,7 +52,9 @@ func Register(mux *http.ServeMux, origin *url.URL, version string, verifier auth
 	})(transport)
 	mux.HandleFunc(Path, func(w http.ResponseWriter, r *http.Request) {
 		requestOrigin := r.Header.Get("Origin")
-		if !strings.EqualFold(r.Host, origin.Host) || (requestOrigin != "" && !strings.EqualFold(requestOrigin, origin.String())) {
+		hostMatches := strings.EqualFold(strings.TrimSuffix(r.Host, ":443"), origin.Host)
+		originMatches := requestOrigin == "" || strings.EqualFold(strings.TrimSuffix(requestOrigin, ":443"), origin.String())
+		if !hostMatches || !originMatches {
 			http.Error(w, "请求来源与 MCP_PUBLIC_URL 不一致", http.StatusForbidden)
 			return
 		}
