@@ -40,7 +40,7 @@ function ConsentControls({ details, submitted, failed, onDecision }: {
   onDecision: (input: Decision) => void;
 }) {
   const [selected, setSelected] = useState<string[]>(() =>
-    details.permissions.map((p) => p.scope).filter((scope) => scope === "subscriptions:read")
+    details.permissions.map((p) => p.scope).filter((scope) => scope === "library:read")
   );
   return (
     <>

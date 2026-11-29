@@ -143,24 +143,15 @@ docker-compose up -d
 
 实例管理员在容器环境变量中设置 `MCP_PUBLIC_URL=https://buddy.example.com`，把域名替换为用户访问 BangumiBuddy 的 HTTPS 站点地址，然后重新创建容器。反向代理应将整个站点转发到 BangumiBuddy 并保留原始 `Host`，让客户端能访问 MCP 服务、OAuth 发现端点和网页登录页。未设置此变量时，实例不启用 MCP。
 
-在支持远程 MCP 和 OAuth 自动发现的客户端中添加 Streamable HTTP 服务，地址填写 `https://buddy.example.com/mcp`。首次连接时，在浏览器中用 BangumiBuddy 账号登录，核对客户端和回调地址，勾选允许的操作，然后点击“允许所选操作”。客户端可以通过元数据文档（CIMD）标识自己，也可以动态注册（DCR）。匿名 DCR 每次注册接受一个回调地址，同一来源 IP 每分钟可注册一次。
+在支持远程 MCP 和 OAuth 自动发现的客户端中添加 Streamable HTTP 服务，只需填写服务地址 `https://buddy.example.com/mcp`。首次连接时，在浏览器中用 BangumiBuddy 账号登录，核对客户端和回调地址，勾选允许的操作，然后点击“允许所选操作”。客户端可以通过元数据文档（CIMD）标识自己，也可以动态注册（DCR）。匿名 DCR 每次注册接受一个回调地址，同一来源 IP 每分钟可注册一次。
 
-默认只勾选“查看订阅摘要”，可用 `list_subscriptions` 按番名、启用状态查询。已有客户端刷新令牌后仍保留原授权。要增加权限，从客户端重新发起 OAuth 授权，在浏览器中勾选所需操作。客户端的工具列表和每次调用都按本次授权检查。直接从网页调用时，该网页应与已批准的 OAuth 回调地址同源。
+授权页只显示客户端请求的权限。客户端省略权限范围时，页面列出全部三项。三项可独立选择，只有“查看番剧与媒体”会默认勾选。客户端的工具列表和每次调用都按所选权限检查。升级前已授权的客户端继续使用原有工具，刷新令牌后仍保留原授权。要增加权限，从客户端重新发起 OAuth 授权。直接从网页调用时，该网页应与已批准的 OAuth 回调地址同源。
 
 | 授权范围 | 可调用的工具 |
 | --- | --- |
-| 查看订阅摘要 `subscriptions:read` | `list_subscriptions` |
-| 查找番剧 `discovery:read` | `list_seasonal_anime`、`search_mikan`、`get_mikan_anime`、`list_release_groups`、`search_tmdb`、`get_tmdb_details` |
-| 查看订阅详情 `subscriptions:details` | `list_subscription_groups`、`get_subscription`、`parse_subscription_rss`、`preview_rss_matches`、`list_rss_matches`、`list_subscription_episodes`、`list_subscription_torrents` |
-| 管理订阅 `subscriptions:write` | `create_subscription`、`update_subscription`、`set_rss_processed` |
-| 查看下载 `downloads:read` | `list_recent_torrents`、`list_torrent_files`、`list_magnet_tasks`、`get_magnet_task`、`find_similar_task_files` |
-| 管理下载和转移 `downloads:write` | `run_subscription_download`、`transfer_torrent`、`create_magnet_task`、`initialize_magnet_task`、`update_magnet_task` |
-| 查看媒体维护信息 `media:read` | `preview_wash`、`preview_subtitle_matches`、`list_scrape_tasks`、`list_fonts`、`get_font_index_stats` |
-| 维护媒体库 `media:write` | `attach_subtitles`、`run_scrape_task`、`run_all_scrape_tasks`、`rebuild_font_index` |
-| 删除任务和媒体文件 `library:delete` | `delete_subscription`、`delete_torrent`、`delete_magnet_task`、`apply_wash` |
-| 查看实例配置 `settings:read` | `get_settings` |
-| 修改实例配置 `settings:write` | `update_settings` |
-| 查看运行环境 `system:read` | `get_logs`、`list_directories`、`check_qbittorrent` |
+| 查看番剧与媒体 `library:read` | **番剧与订阅** · `list_seasonal_anime`、`search_mikan`、`get_mikan_anime`、`list_release_groups`、`search_tmdb`、`get_tmdb_details`、`list_subscriptions`、`list_subscription_groups`、`get_subscription`、`parse_subscription_rss`、`preview_rss_matches`、`list_rss_matches`、`list_subscription_episodes`、`list_subscription_torrents`<br>**下载** · `list_recent_torrents`、`list_torrent_files`、`list_magnet_tasks`、`get_magnet_task`、`find_similar_task_files`<br>**媒体** · `preview_wash`、`preview_subtitle_matches`、`list_scrape_tasks`、`list_fonts`、`get_font_index_stats` |
+| 管理订阅与媒体 `library:write` | **订阅与下载** · `create_subscription`、`update_subscription`、`set_rss_processed`、`run_subscription_download`、`transfer_torrent`、`create_magnet_task`、`initialize_magnet_task`、`update_magnet_task`<br>**媒体维护** · `attach_subtitles`、`run_scrape_task`、`run_all_scrape_tasks`、`rebuild_font_index`<br>**删除与洗版** · `delete_subscription`、`delete_torrent`、`delete_magnet_task`、`apply_wash`。这些操作可能永久删除原始文件和已入库文件。 |
+| 管理实例 `instance:admin` | **查看和修改设置** · `get_settings`、`update_settings`<br>**读取日志、浏览服务器目录和检查连接** · `get_logs`、`list_directories`、`check_qbittorrent` |
 
 洗版可先用 `preview_wash` 查看候选项，再通过 `apply_wash` 提交选定的订阅 ID 或种子哈希。`delete_torrent` 会删除已转移的媒体文件，`deleteOriginFiles` 控制是否同时删除下载器中的任务和原始文件。`update_settings` 按配置组更新指定字段，省略的字段会保留，密码和令牌只允许写入。
 

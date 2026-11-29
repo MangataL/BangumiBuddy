@@ -52,8 +52,8 @@ type empty struct{}
 type toolError struct{ error }
 
 func (c *catalog) requireScope(name, scope string) {
-	if !slices.Contains(mcpoauth.SupportedScopes(), scope) {
-		panic("unknown MCP scope: " + scope)
+	if mcpoauth.ScopeForCapability(scope) == "" {
+		panic("unknown MCP capability: " + scope)
 	}
 	if _, exists := c.scopes[name]; exists {
 		panic("duplicate MCP tool: " + name)
@@ -78,9 +78,13 @@ func addTool[In, Out any](c *catalog, scope, name, description string, mode effe
 func (c *catalog) authorize(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 		allowed := func(name string) bool {
-			scope, registered := c.scopes[name]
+			capability, registered := c.scopes[name]
 			extra := req.GetExtra()
-			return registered && extra != nil && extra.TokenInfo != nil && slices.Contains(extra.TokenInfo.Scopes, scope)
+			if !registered || extra == nil || extra.TokenInfo == nil {
+				return false
+			}
+			scopes := extra.TokenInfo.Scopes
+			return slices.Contains(scopes, capability) || slices.Contains(scopes, mcpoauth.ScopeForCapability(capability))
 		}
 		switch method {
 		case "tools/call":

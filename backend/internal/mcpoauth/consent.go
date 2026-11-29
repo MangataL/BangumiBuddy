@@ -51,7 +51,7 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 	// request to our own page, which loads its validated details after login.
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	if _, err := s.authorizationRequest(r.URL.Query()); err != nil {
+	if _, err := s.authorizationRequest(r.URL.RawQuery); err != nil {
 		oauthError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -59,7 +59,11 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, next.String(), http.StatusFound)
 }
 
-func (s *Server) authorizationRequest(q url.Values) (theauth.AuthorizeRequest, error) {
+func (s *Server) authorizationRequest(rawQuery string) (theauth.AuthorizeRequest, error) {
+	q, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return theauth.AuthorizeRequest{}, errors.New("invalid_request")
+	}
 	if !s.validResource(q) {
 		return theauth.AuthorizeRequest{}, errors.New("invalid_target")
 	}
@@ -72,15 +76,21 @@ func (s *Server) authorizationRequest(q url.Values) (theauth.AuthorizeRequest, e
 	}
 	// URL-only clients may omit scope. Let the account choose from the catalog
 	// in that case. An explicit client request is an upper bound on consent.
-	requested := strings.Fields(q.Get("scope"))
-	if len(requested) == 0 {
-		requested = SupportedScopes()
-	} else {
-		supported := SupportedScopes()
-		for _, scope := range requested {
-			if !slices.Contains(supported, scope) {
+	supported := SupportedScopes()
+	requested := supported
+	if q.Has("scope") {
+		requested = nil
+		// Reconnecting clients may include earlier grants alongside newly
+		// requested scopes. Only the explicit public scopes go on the ticket.
+		for _, scope := range strings.Fields(q.Get("scope")) {
+			if slices.Contains(supported, scope) {
+				requested = append(requested, scope)
+			} else if ScopeForCapability(scope) == "" {
 				return theauth.AuthorizeRequest{}, errors.New("invalid_scope")
 			}
+		}
+		if len(q["scope"]) != 1 || len(requested) == 0 {
+			return theauth.AuthorizeRequest{}, errors.New("invalid_scope")
 		}
 	}
 	return theauth.AuthorizeRequest{
@@ -111,7 +121,7 @@ func (s *Server) webSession(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Server) previewConsent(w http.ResponseWriter, r *http.Request) {
-	req, err := s.authorizationRequest(r.URL.Query())
+	req, err := s.authorizationRequest(r.URL.RawQuery)
 	if err != nil {
 		oauthError(w, 400, err.Error())
 		return
@@ -144,10 +154,6 @@ func (s *Server) completeConsent(w http.ResponseWriter, r *http.Request) {
 	var decision theauth.ConsentDecision
 	switch input.Decision {
 	case "allow":
-		// A page loaded before an upgrade only offered the summary permission.
-		if input.Scopes == nil {
-			input.Scopes = []string{Scope}
-		}
 		if len(input.Scopes) == 0 {
 			oauthError(w, 400, "invalid_scope")
 			return

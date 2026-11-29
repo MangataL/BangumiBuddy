@@ -2,6 +2,7 @@ package mcpoauth
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -103,9 +104,13 @@ func (f *flow) preview(q url.Values) consentPreview {
 	return decode[consentPreview](f.t, f.request("GET", endpoint, "", "", f.web.AccessToken), 200)
 }
 
-func (f *flow) decide(ticket, decision string) *httptest.ResponseRecorder {
+func (f *flow) decide(ticket, decision string, scopes ...string) *httptest.ResponseRecorder {
 	f.t.Helper()
-	payload, err := json.Marshal(map[string]string{"ticket": ticket, "decision": decision})
+	input := map[string]any{"ticket": ticket, "decision": decision}
+	if scopes != nil {
+		input["scopes"] = scopes
+	}
+	payload, err := json.Marshal(input)
 	require.NoError(f.t, err)
 	return f.request("POST", "/apis/v1/mcp-oauth/consent", "application/json", string(payload), f.web.AccessToken)
 }
@@ -144,52 +149,55 @@ func TestPublicClients(t *testing.T) {
 			meta := decode[oauthex.AuthServerMeta](t, f.request("GET", "/.well-known/oauth-authorization-server", "", "", ""), 200)
 			require.True(t, meta.ClientIDMetadataDocumentSupported)
 			require.Equal(t, []string{"S256"}, meta.CodeChallengeMethodsSupported)
-			require.Equal(t, SupportedScopes(), meta.ScopesSupported)
+			require.Equal(t, []string{"library:read", "library:write", "instance:admin"}, meta.ScopesSupported)
 			if kind == "DCR" {
 				clientID = f.register(redirect)
 			}
 			verifier, err := crypto.NewCodeVerifier()
 			require.NoError(t, err)
-			q := url.Values{"response_type": {"code"}, "client_id": {clientID}, "redirect_uri": {redirect}, "scope": {Scope}, "state": {"client-state"},
+			q := url.Values{"response_type": {"code"}, "client_id": {clientID}, "redirect_uri": {redirect}, "scope": {LibraryRead + " " + LibraryWrite}, "state": {"client-state"},
 				"resource": {testOrigin + "/mcp"}, "code_challenge": {crypto.CodeChallenge(verifier)}, "code_challenge_method": {"S256"}}
 			first := f.preview(q)
 			require.Equal(t, "Reader", first.ClientName)
 			require.Equal(t, redirect, first.RedirectURI)
-			require.Equal(t, []string{Scope}, first.Scopes)
+			require.Equal(t, []string{LibraryRead, LibraryWrite}, first.Scopes)
 			denied := callback(t, f.decide(first.Ticket, "deny"))
 			require.Equal(t, "access_denied", denied.Query().Get("error"))
 			require.Empty(t, denied.Query().Get("code"))
 			allowed, err := f.issuer.BrowserOriginAllowed(ctx, "https://client.example")
 			require.NoError(t, err)
 			require.False(t, allowed)
-			require.Equal(t, 400, f.decide(first.Ticket, "allow").Code)
+			require.Equal(t, 400, f.decide(first.Ticket, "allow", LibraryRead).Code)
 			preview := f.preview(q)
-			code := callback(t, f.decide(preview.Ticket, "allow")).Query().Get("code")
+			code := callback(t, f.decide(preview.Ticket, "allow", LibraryRead, LibraryWrite)).Query().Get("code")
 			require.NotEmpty(t, code)
 			f.reopen()
 			allowed, err = f.issuer.BrowserOriginAllowed(ctx, "https://client.example")
 			require.NoError(t, err)
 			require.True(t, allowed)
-			require.Equal(t, 400, f.decide(preview.Ticket, "allow").Code)
+			require.Equal(t, 400, f.decide(preview.Ticket, "allow", LibraryRead, LibraryWrite).Code)
 			exchange := url.Values{"grant_type": {"authorization_code"}, "code": {code}, "client_id": {clientID}, "code_verifier": {verifier}, "redirect_uri": {redirect}, "resource": {"https://another.example/mcp"}}
 			require.Equal(t, "invalid_target", decode[map[string]string](t, f.token(exchange), 400)["error"])
 			exchange.Set("resource", testOrigin+"/mcp")
 			firstTokens := decode[theauth.TokenResponse](t, f.token(exchange), 200)
-			require.Equal(t, Scope, firstTokens.Scope)
+			require.ElementsMatch(t, []string{LibraryRead, LibraryWrite}, strings.Fields(firstTokens.Scope))
 			require.NotEmpty(t, firstTokens.RefreshToken)
 			f.reopen()
 			info, err := f.issuer.VerifyToken(ctx, firstTokens.AccessToken, nil)
 			require.NoError(t, err)
 			require.True(t, info.Expiration.After(time.Now()))
 			require.NotEmpty(t, info.UserID)
-			require.Equal(t, []string{Scope}, info.Scopes)
+			require.ElementsMatch(t, []string{LibraryRead, LibraryWrite}, info.Scopes)
 			for _, bad := range []string{firstTokens.RefreshToken, f.web.AccessToken} {
 				_, err := f.issuer.VerifyToken(ctx, bad, nil)
 				require.ErrorIs(t, err, mcpauth.ErrInvalidToken)
 			}
-			refresh := url.Values{"grant_type": {"refresh_token"}, "client_id": {clientID}, "refresh_token": {firstTokens.RefreshToken}}
+			refresh := url.Values{"grant_type": {"refresh_token"}, "client_id": {clientID}, "refresh_token": {firstTokens.RefreshToken}, "scope": {LibraryRead}}
 			rotated := decode[theauth.TokenResponse](t, f.token(refresh), 200)
 			require.NotEqual(t, firstTokens.RefreshToken, rotated.RefreshToken)
+			info, err = f.issuer.VerifyToken(ctx, rotated.AccessToken, nil)
+			require.NoError(t, err)
+			require.Equal(t, []string{LibraryRead}, info.Scopes)
 			require.Equal(t, 400, f.token(refresh).Code)
 			refresh.Set("refresh_token", rotated.RefreshToken)
 			require.Equal(t, 400, f.token(refresh).Code)
@@ -218,8 +226,13 @@ func TestConsentAndPublicEndpointBoundaries(t *testing.T) {
 	q.Set("redirect_uri", "https://unregistered.example/callback")
 	require.Equal(t, 400, f.request("GET", "/apis/v1/mcp-oauth/consent?"+q.Encode(), "", "", f.web.AccessToken).Code)
 	q.Set("redirect_uri", callbackURI)
-	q.Set("scope", "unknown:write")
-	require.Equal(t, 400, f.request("GET", "/apis/v1/mcp-oauth/consent?"+q.Encode(), "", "", f.web.AccessToken).Code)
+	for _, scopes := range [][]string{{"unknown:write"}, {LibraryRead + " unknown:write"}, {SubscriptionRead}, {""}, {"  "}, {"", LibraryWrite}} {
+		q["scope"] = scopes
+		for _, path := range []string{"/oauth/authorize?", "/apis/v1/mcp-oauth/consent?"} {
+			resp := f.request("GET", path+q.Encode(), "", "", f.web.AccessToken)
+			require.Equal(t, "invalid_scope", decode[map[string]string](t, resp, 400)["error"])
+		}
+	}
 	q.Del("scope")
 	preview := f.preview(q)
 	body, err := json.Marshal(map[string]string{"ticket": preview.Ticket, "decision": "allow"})
@@ -230,7 +243,7 @@ func TestConsentAndPublicEndpointBoundaries(t *testing.T) {
 	resp := httptest.NewRecorder()
 	f.mux.ServeHTTP(resp, req)
 	require.Equal(t, 403, resp.Code)
-	code := callback(t, f.decide(preview.Ticket, "allow")).Query().Get("code")
+	code := callback(t, f.decide(preview.Ticket, "allow", LibraryRead)).Query().Get("code")
 	other, err := crypto.NewCodeVerifier()
 	require.NoError(t, err)
 	require.Equal(t, 400, f.token(url.Values{"grant_type": {"authorization_code"}, "code": {code}, "client_id": {client}, "code_verifier": {other}, "redirect_uri": {callbackURI}}).Code)
@@ -247,28 +260,76 @@ func TestConsentGrantsOnlySelectedPermissions(t *testing.T) {
 		"code_challenge": {crypto.CodeChallenge(verifier)}, "code_challenge_method": {"S256"}}
 	// URL-only clients can omit the scope parameter and let the user choose.
 	preview := f.preview(q)
-	require.ElementsMatch(t, SupportedScopes(), preview.Scopes)
-	require.Len(t, preview.Permissions, len(SupportedScopes()))
-	q.Set("scope", Scope+" "+SubscriptionWrite)
+	require.Equal(t, []string{LibraryRead, LibraryWrite, InstanceAdmin}, preview.Scopes)
+	require.Len(t, preview.Permissions, 3)
+	// The SDK includes earlier grants when reconnecting. They must not add groups to the ticket.
+	q.Set("scope", SubscriptionRead+" "+LibraryWrite+" "+InstanceAdmin)
 	preview = f.preview(q)
-	require.ElementsMatch(t, []string{Scope, SubscriptionWrite}, preview.Scopes)
-	decide := func(scopes []string) *httptest.ResponseRecorder {
-		payload, err := json.Marshal(map[string]any{"ticket": preview.Ticket, "decision": "allow", "scopes": scopes})
-		require.NoError(t, err)
-		return f.request("POST", "/apis/v1/mcp-oauth/consent", "application/json", string(payload), f.web.AccessToken)
+	require.Equal(t, []string{LibraryWrite, InstanceAdmin}, preview.Scopes)
+	require.Len(t, preview.Permissions, 2)
+	require.Equal(t, LibraryWrite, preview.Permissions[0].Scope)
+	require.Equal(t, InstanceAdmin, preview.Permissions[1].Scope)
+	require.Equal(t, 400, f.decide(preview.Ticket, "allow").Code)
+	require.Equal(t, 400, f.decide(preview.Ticket, "allow", []string{}...).Code)
+	for _, scope := range []string{LibraryRead, SubscriptionRead} {
+		require.Equal(t, 400, f.decide(preview.Ticket, "allow", scope).Code)
 	}
-	require.Equal(t, 400, decide([]string{}).Code)
-	require.Equal(t, 400, decide([]string{SettingsWrite}).Code)
-	code := callback(t, decide([]string{SubscriptionWrite})).Query().Get("code")
+	code := callback(t, f.decide(preview.Ticket, "allow", LibraryWrite)).Query().Get("code")
 	token := decode[theauth.TokenResponse](t, f.token(url.Values{"grant_type": {"authorization_code"}, "code": {code}, "client_id": {client},
 		"redirect_uri": {redirect}, "code_verifier": {verifier}}), 200)
-	require.Equal(t, SubscriptionWrite, token.Scope)
+	require.Equal(t, LibraryWrite, token.Scope)
 	f.reopen()
-	refresh := url.Values{"grant_type": {"refresh_token"}, "client_id": {client}, "refresh_token": {token.RefreshToken}, "scope": {SettingsWrite}}
+	refresh := url.Values{"grant_type": {"refresh_token"}, "client_id": {client}, "refresh_token": {token.RefreshToken}, "scope": {InstanceAdmin}}
 	require.Equal(t, 400, f.token(refresh).Code)
 	refresh.Del("scope")
 	renewed := decode[theauth.TokenResponse](t, f.token(refresh), 200)
 	info, err := f.issuer.VerifyToken(t.Context(), renewed.AccessToken, nil)
 	require.NoError(t, err)
-	require.Equal(t, []string{SubscriptionWrite}, info.Scopes)
+	require.Equal(t, []string{LibraryWrite}, info.Scopes)
+}
+
+func TestLegacyConsentAndRefreshRetainExactGrants(t *testing.T) {
+	f := newFlow(t, &theauth.CIMDConfig{TrustPolicy: theauth.AllowAnyHTTPS()})
+	const redirect = "https://client.example/return"
+	client := f.register(redirect)
+	verifier, err := crypto.NewCodeVerifier()
+	require.NoError(t, err)
+	// Issue the signed request an old page would already hold at upgrade time.
+	ctx := context.WithValue(t.Context(), previewKey{}, new(consentPreview))
+	result, err := f.issuer.issuer.StartAuthorize(ctx, theauth.AuthorizeRequest{
+		ResponseType: "code", ClientID: client, RedirectURI: redirect, State: "client-state",
+		Scope: []string{SubscriptionRead, SettingsRead, DeleteFiles}, Resource: testOrigin + "/mcp",
+		CodeChallenge: crypto.CodeChallenge(verifier), CodeChallengeMethod: "S256",
+	}, &account)
+	require.NoError(t, err)
+	page, err := url.Parse(result.RedirectURL)
+	require.NoError(t, err)
+	ticket := page.Query().Get("consent_ticket")
+	require.NotEmpty(t, ticket)
+	f.reopen()
+	require.Equal(t, 400, f.decide(ticket, "allow").Code)
+	for _, scope := range []string{LibraryRead, LibraryWrite, InstanceAdmin, SettingsWrite} {
+		require.Equal(t, 400, f.decide(ticket, "allow", scope).Code)
+	}
+	code := callback(t, f.decide(ticket, "allow", SubscriptionRead, SettingsRead)).Query().Get("code")
+	token := decode[theauth.TokenResponse](t, f.token(url.Values{"grant_type": {"authorization_code"}, "code": {code}, "client_id": {client},
+		"redirect_uri": {redirect}, "code_verifier": {verifier}}), 200)
+	f.reopen()
+	info, err := f.issuer.VerifyToken(t.Context(), token.AccessToken, nil)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{SubscriptionRead, SettingsRead}, info.Scopes)
+	refresh := url.Values{"grant_type": {"refresh_token"}, "client_id": {client}, "refresh_token": {token.RefreshToken}}
+	for _, scope := range []string{LibraryRead, InstanceAdmin, DeleteFiles} {
+		refresh.Set("scope", scope)
+		require.Equal(t, 400, f.token(refresh).Code)
+	}
+	refresh.Del("scope")
+	renewed := decode[theauth.TokenResponse](t, f.token(refresh), 200)
+	require.ElementsMatch(t, []string{SubscriptionRead, SettingsRead}, strings.Fields(renewed.Scope))
+	refresh.Set("refresh_token", renewed.RefreshToken)
+	refresh.Set("scope", SubscriptionRead)
+	narrowed := decode[theauth.TokenResponse](t, f.token(refresh), 200)
+	info, err = f.issuer.VerifyToken(t.Context(), narrowed.AccessToken, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{SubscriptionRead}, info.Scopes)
 }
