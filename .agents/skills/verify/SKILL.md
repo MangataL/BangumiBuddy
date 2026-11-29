@@ -43,6 +43,23 @@ python .agents/skills/verify/scripts/verify.py doctor "$session"
 python .agents/skills/verify/scripts/verify.py api "$session" GET /subtitle/meta-sets/stats
 ```
 
+## 验收剧集管理的真实下载
+
+准备 Google Chrome 和 qBittorrent。从仓库根目录运行以下命令。macOS 默认使用 `/Applications/qBittorrent.app`，其他安装位置用 `--qbittorrent` 指定可执行文件。
+
+```sh
+make build-frontend
+verify_env=$(mktemp -d)
+python3 -m venv "$verify_env/venv"
+"$verify_env/venv/bin/pip" install fonttools playwright
+"$verify_env/venv/bin/python" -B .agents/skills/verify/scripts/episodes_live.py \
+  "artifacts/verify/live-chitose-$(date +%Y%m%d-%H%M%S)"
+```
+
+脚本启动独立的 qBittorrent 和 BangumiBuddy。蜜柑的三条 RSS 各只匹配一个种子，总大小约 782 MB。ANi 的前半订阅下载第 13 集，收到 BT 数据后即可验收分段删除。后半的 ANi 第 20 集和桜都第 07 集完整下载。桜都订阅用 `+13` 偏移映射到第 20 集。设置 `TMDB_TOKEN` 可使用实时 TMDB。省略时使用本地的同季元数据。
+
+脚本等待下载和状态同步，再用浏览器转移文件、筛选重复、删除重复副本和前半订阅。证据目录包含截图、清理前的下载状态和各步骤的 API 响应。用 `--timeout` 调整下载等待秒数。下载达到验收条件后，脚本另给应用 90 秒同步状态。运行退出后保留证据，清除本次下载文件和媒体库。
+
 ## Evidence
 
 - 记录用户动作、API 响应、最终文件和用户可见结果。涉及按钮、布局或动效时，保留前后截图或连续录屏；单靠 API 不能证明页面交互。

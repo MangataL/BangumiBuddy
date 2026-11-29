@@ -95,7 +95,7 @@ class Session:
         }
 
 
-def start(scratch, evidence, peers, stack):
+def start(scratch, evidence, peers, stack, *, downloader=None, tmdb_token=None):
     for folder in ("fonts", "download", "library"):
         (scratch / folder).mkdir()
     install_fonts(FONTS_DIR, scratch / "fonts")
@@ -114,17 +114,19 @@ def start(scratch, evidence, peers, stack):
     patched.write_text(code.replace(literal, f'r.Run("127.0.0.1:{port}")'))
     overlay = scratch / "overlay.json"
     write_json(overlay, {"Replace": {str(main): str(patched)}})
-    tmdb = "-X github.com/cyruzin/golang-tmdb.baseURL=" + peers + "/3"
+    build = ["go", "build", "-overlay", str(overlay)]
+    if tmdb_token is None:
+        build.extend(["-ldflags", "-X github.com/cyruzin/golang-tmdb.baseURL=" + peers + "/3"])
     binary = scratch / "BangumiBuddy"
     subprocess.run(
-        ["go", "build", "-overlay", str(overlay), "-ldflags", tmdb, "-o", binary, "."],
+        [*build, "-o", binary, "."],
         cwd=backend,
         check=True,
     )
     config = {
-        "tmdb": {"tmdb_token": "local-fixture"},
+        "tmdb": {"tmdb_token": tmdb_token or "local-fixture"},
         "download": {
-            "downloader": {"download_type": "qbittorrent", "qbittorrent": {"host": peers}},
+            "downloader": {"download_type": "qbittorrent", "qbittorrent": downloader or {"host": peers}},
             "manager": {"tv_save_path": str(scratch / "download")},
         },
         "transfer": {
