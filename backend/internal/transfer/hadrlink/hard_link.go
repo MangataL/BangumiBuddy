@@ -13,10 +13,6 @@ func init() {
 	transfer.RegisterFileTransfer("hardlink", &hardLink{})
 }
 
-func NewHardLink() transfer.FileTransfer {
-	return &hardLink{}
-}
-
 type hardLink struct{}
 
 func (h *hardLink) Transfer(ctx context.Context, src string, dst string) (originFile string, err error) {
