@@ -35,7 +35,7 @@ type subscription struct {
 }
 
 func registerSubscriptions(c *catalog, subscriptions subscriber.Interface) {
-	addTool(c, mcpoauth.SubscriptionRead, "list_subscriptions", "列出 BangumiBuddy 的番剧订阅，可按番名和启用状态筛选。", readOnly,
+	addTool(c, mcpoauth.LibraryRead, "list_subscriptions", "列出 BangumiBuddy 的番剧订阅，可按番名和启用状态筛选。", readOnly,
 		func(ctx context.Context, input listInput) (listOutput, error) {
 			req := input.query()
 			req.SummaryOnly = true

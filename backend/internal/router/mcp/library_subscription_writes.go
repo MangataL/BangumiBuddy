@@ -49,7 +49,7 @@ type libraryDeleteSubscriptionInput struct {
 }
 
 func registerLibrarySubscriptionWrites(c *catalog, d Dependencies) {
-	const scope = mcpoauth.SubscriptionWrite
+	const scope = mcpoauth.LibraryWrite
 	addTool(c, scope, "create_subscription", "创建并启用订阅。必须提供 RSS 地址或蜜柑候选项、TMDB 剧集 ID、季数、发布组和总集数。已启用的订阅会被定时下载任务处理。", write,
 		func(ctx context.Context, in libraryCreateSubscriptionInput) (librarySubscription, error) {
 			if in.Season <= 0 || in.TMDBID <= 0 || in.EpisodeTotalNum <= 0 || strings.TrimSpace(in.ReleaseGroup) == "" {
@@ -93,14 +93,14 @@ func registerLibrarySubscriptionWrites(c *catalog, d Dependencies) {
 			})
 			return empty{}, libraryServiceError(err, "设置 RSS 处理状态失败")
 		})
-	addTool(c, mcpoauth.DownloadWrite, "run_subscription_download", "立即执行一次订阅下载。符合规则且未处理的条目可能加入下载器，也可能更新 RSS 处理记录。", write,
+	addTool(c, scope, "run_subscription_download", "立即执行一次订阅下载。符合规则且未处理的条目可能加入下载器，也可能更新 RSS 处理记录。", write,
 		func(ctx context.Context, in librarySubscriptionID) (empty, error) {
 			if err := in.validate(); err != nil {
 				return empty{}, err
 			}
 			return empty{}, libraryServiceError(d.Subscriber.HandleBangumiSubscription(ctx, in.SubscriptionID), "运行订阅下载失败")
 		})
-	addTool(c, mcpoauth.DeleteFiles, "delete_subscription", "删除订阅、种子记录和转移记录。设置 deleteFiles 为 true 会同时删除下载文件和已转移文件。默认保留文件。", destructive,
+	addTool(c, scope, "delete_subscription", "删除订阅、种子记录和转移记录。设置 deleteFiles 为 true 会同时删除下载文件和已转移文件。默认保留文件。", destructive,
 		func(ctx context.Context, in libraryDeleteSubscriptionInput) (empty, error) {
 			if err := in.validate(); err != nil {
 				return empty{}, err

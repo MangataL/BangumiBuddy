@@ -27,10 +27,14 @@ import (
 type testIssuer struct{}
 
 func (testIssuer) VerifyToken(_ context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
-	if token == "read-token" {
-		return &auth.TokenInfo{Scopes: []string{mcpoauth.SubscriptionRead}, Expiration: time.Now().Add(time.Hour)}, nil
+	info := &auth.TokenInfo{Expiration: time.Now().Add(time.Hour)}
+	switch token {
+	case "read-token":
+		info.Scopes = []string{mcpoauth.LibraryRead}
+	case "old-token":
+		info.Scopes = []string{"subscriptions:read"}
 	}
-	return &auth.TokenInfo{Expiration: time.Now().Add(time.Hour)}, nil
+	return info, nil
 }
 
 func (testIssuer) BrowserOriginAllowed(_ context.Context, origin string) (bool, error) {
@@ -56,13 +60,16 @@ func TestSubscriptionsOverHTTP(t *testing.T) {
 	require.Equal(t, []string{host.URL}, metadata.AuthorizationServers)
 	require.Equal(t, []string{"library:read", "library:write", "instance:admin"}, metadata.ScopesSupported)
 
-	request, err := http.NewRequest(http.MethodPost, host.URL+Path, nil)
-	require.NoError(t, err)
-	request.Header.Set("Authorization", "Bearer unscoped-token")
-	response, err = host.Client().Do(request)
-	require.NoError(t, err)
-	response.Body.Close()
-	require.Equal(t, http.StatusForbidden, response.StatusCode)
+	for _, token := range []string{"unscoped-token", "old-token"} {
+		request, err := http.NewRequest(http.MethodPost, host.URL+Path, nil)
+		require.NoError(t, err)
+		request.Header.Set("Authorization", "Bearer "+token)
+		response, err := host.Client().Do(request)
+		require.NoError(t, err)
+		response.Body.Close()
+		require.Equal(t, http.StatusForbidden, response.StatusCode)
+		require.Contains(t, response.Header.Get("WWW-Authenticate"), "insufficient_scope")
+	}
 
 	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
 	session, err := client.Connect(t.Context(), &mcp.StreamableClientTransport{
@@ -75,9 +82,10 @@ func TestSubscriptionsOverHTTP(t *testing.T) {
 	t.Cleanup(func() { _ = session.Close() })
 	tools, err := session.ListTools(t.Context(), nil)
 	require.NoError(t, err)
-	require.Len(t, tools.Tools, 1)
-	require.Equal(t, "list_subscriptions", tools.Tools[0].Name)
-	require.True(t, tools.Tools[0].Annotations.ReadOnlyHint)
+	require.NotEmpty(t, tools.Tools)
+	for _, tool := range tools.Tools {
+		require.True(t, tool.Annotations.ReadOnlyHint, tool.Name)
+	}
 	active := false
 	subscriptions.EXPECT().List(gomock.Any(), subscriber.ListBangumiReq{FuzzName: "星", Name: "星", Season: 2, SubscriptionIDs: []string{"s1"}, Active: &active, SummaryOnly: true}).
 		Return([]subscriber.Bangumi{{SubscriptionID: "s1", Name: "星", Season: 2, RSSLink: "private-feed"}}, nil)

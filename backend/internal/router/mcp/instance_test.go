@@ -32,8 +32,8 @@ func instanceTestSession(t *testing.T, initial string) (*mcp.ClientSession, *vip
 	c := &catalog{server: server, scopes: make(map[string]string)}
 	registerInstance(c, Dependencies{ConfigRepo: repo, Web: web.New(web.Dependency{})})
 	require.Equal(t, map[string]string{
-		"get_settings": mcpoauth.SettingsRead, "update_settings": mcpoauth.SettingsWrite,
-		"get_logs": mcpoauth.SystemRead, "list_directories": mcpoauth.SystemRead, "check_qbittorrent": mcpoauth.SystemRead,
+		"get_settings": mcpoauth.InstanceAdmin, "update_settings": mcpoauth.InstanceAdmin,
+		"get_logs": mcpoauth.InstanceAdmin, "list_directories": mcpoauth.InstanceAdmin, "check_qbittorrent": mcpoauth.InstanceAdmin,
 	}, c.scopes)
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
 	ss, err := server.Connect(t.Context(), serverTransport, nil)

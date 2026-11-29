@@ -76,7 +76,7 @@ func washSummary(result washer.RunResp) washOutput {
 }
 
 func registerWashTools(c *catalog, service *washer.Service) {
-	addTool(c, mcpoauth.MediaRead, "preview_wash", "预览洗版候选项。scheduled_group 预览可删除的已停止订阅，same_group_version 预览可替换的旧版种子。", readOnly,
+	addTool(c, mcpoauth.LibraryRead, "preview_wash", "预览洗版候选项。scheduled_group 预览可删除的已停止订阅，same_group_version 预览可替换的旧版种子。", readOnly,
 		func(ctx context.Context, in previewWashInput) (washOutput, error) {
 			if in.Mode != washer.ModeScheduledGroup && in.Mode != washer.ModeSameGroupVersion {
 				return washOutput{}, errors.New("洗版模式必须为 scheduled_group 或 same_group_version")
@@ -85,7 +85,7 @@ func registerWashTools(c *catalog, service *washer.Service) {
 			return mediaResult(washSummary(result), err, "预览洗版失败")
 		})
 
-	addTool(c, mcpoauth.DeleteFiles, "apply_wash", "执行选定的洗版目标。符合条件的下载器任务和原始文件会被删除，scheduled_group 模式还会删除符合条件的已停止订阅。", destructive,
+	addTool(c, mcpoauth.LibraryWrite, "apply_wash", "执行选定的洗版目标。符合条件的下载器任务和原始文件会被删除，scheduled_group 模式还会删除符合条件的已停止订阅。", destructive,
 		func(ctx context.Context, in applyWashInput) (washOutput, error) {
 			switch in.Mode {
 			case washer.ModeScheduledGroup:

@@ -18,7 +18,7 @@ import (
 func registerInstance(c *catalog, d Dependencies) {
 	registerInstanceSettings(c, d.ConfigRepo)
 
-	addTool(c, mcpoauth.SystemRead, "get_logs", "读取实例日志，支持级别、关键词和分页。日志消息中的凭证及 URL 会被隐藏。", readOnly,
+	addTool(c, mcpoauth.InstanceAdmin, "get_logs", "读取实例日志，支持级别、关键词和分页。日志消息中的凭证及 URL 会被隐藏。", readOnly,
 		func(_ context.Context, in logInput) (logOutput, error) {
 			entries, err := log.ReadEntries(log.Query{Level: in.Level, Keyword: in.Keyword, Limit: in.Limit, Offset: in.Offset})
 			if err != nil {
@@ -33,7 +33,7 @@ func registerInstance(c *catalog, d Dependencies) {
 			return logOutput{Entries: entries}, nil
 		})
 
-	addTool(c, mcpoauth.SystemRead, "list_directories", "列出服务器指定路径下的直接子目录和可用文件系统根目录。", readOnly,
+	addTool(c, mcpoauth.InstanceAdmin, "list_directories", "列出服务器指定路径下的直接子目录和可用文件系统根目录。", readOnly,
 		func(ctx context.Context, in directoryInput) (directoryOutput, error) {
 			result, err := d.Web.ListDirs(ctx, in.Path)
 			if err != nil {
@@ -44,7 +44,7 @@ func registerInstance(c *catalog, d Dependencies) {
 			}, nil
 		})
 
-	addTool(c, mcpoauth.SystemRead, "check_qbittorrent", "检查 qBittorrent 的连接。默认使用已保存的配置，也可传入一组独立的连接参数进行测试。", readOnly,
+	addTool(c, mcpoauth.InstanceAdmin, "check_qbittorrent", "检查 qBittorrent 的连接。默认使用已保存的配置，也可传入一组独立的连接参数进行测试。", readOnly,
 		func(ctx context.Context, in qbitCheckInput) (qbitCheckOutput, error) {
 			var conn qbittorrent.Config
 			if in.Connection != nil {

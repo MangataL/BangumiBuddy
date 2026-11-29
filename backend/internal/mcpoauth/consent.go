@@ -22,7 +22,6 @@ type consentPreview struct {
 	ClientID    string       `json:"client_id"`
 	ClientName  string       `json:"client_name"`
 	RedirectURI string       `json:"redirect_uri"`
-	Scopes      []string     `json:"scopes"`
 	Permissions []permission `json:"permissions"`
 	Ticket      string       `json:"ticket"`
 }
@@ -37,7 +36,6 @@ func requestConsent(ctx context.Context, req theauth.ConsentRequest) (theauth.Co
 	preview.ClientID = req.Client.ID
 	preview.ClientName = req.Client.Name
 	preview.RedirectURI = req.Client.RedirectURI
-	preview.Scopes = req.RequestedScopes
 	for _, p := range permissions {
 		if slices.Contains(req.RequestedScopes, p.Scope) {
 			preview.Permissions = append(preview.Permissions, p)
@@ -79,18 +77,14 @@ func (s *Server) authorizationRequest(rawQuery string) (theauth.AuthorizeRequest
 	supported := SupportedScopes()
 	requested := supported
 	if q.Has("scope") {
-		requested = nil
-		// Reconnecting clients may include earlier grants alongside newly
-		// requested scopes. Only the explicit public scopes go on the ticket.
-		for _, scope := range strings.Fields(q.Get("scope")) {
-			if slices.Contains(supported, scope) {
-				requested = append(requested, scope)
-			} else if ScopeForCapability(scope) == "" {
-				return theauth.AuthorizeRequest{}, errors.New("invalid_scope")
-			}
-		}
+		requested = strings.Fields(q.Get("scope"))
 		if len(q["scope"]) != 1 || len(requested) == 0 {
 			return theauth.AuthorizeRequest{}, errors.New("invalid_scope")
+		}
+		for _, scope := range requested {
+			if !slices.Contains(supported, scope) {
+				return theauth.AuthorizeRequest{}, errors.New("invalid_scope")
+			}
 		}
 	}
 	return theauth.AuthorizeRequest{

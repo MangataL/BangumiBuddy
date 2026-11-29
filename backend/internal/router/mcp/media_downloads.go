@@ -135,7 +135,7 @@ func magnetDownloadSummary(t web.MagnetTask) publicMagnetDownload {
 }
 
 func registerDownloadTools(c *catalog, w web.Interface, m magnet.Interface) {
-	addTool(c, mcpoauth.DownloadRead, "list_recent_torrents", "分页列出最近创建的订阅种子，可按时间范围筛选。", readOnly,
+	addTool(c, mcpoauth.LibraryRead, "list_recent_torrents", "分页列出最近创建的订阅种子，可按时间范围筛选。", readOnly,
 		func(ctx context.Context, in recentTorrentsInput) (recentTorrentsOutput, error) {
 			page, size, err := in.values()
 			if err != nil {
@@ -159,7 +159,7 @@ func registerDownloadTools(c *catalog, w web.Interface, m magnet.Interface) {
 			return out, nil
 		})
 
-	addTool(c, mcpoauth.DownloadRead, "list_torrent_files", "按种子哈希列出订阅种子的媒体文件及转移路径。", readOnly,
+	addTool(c, mcpoauth.LibraryRead, "list_torrent_files", "按种子哈希列出订阅种子的媒体文件及转移路径。", readOnly,
 		func(ctx context.Context, in mediaTorrentInput) (mediaTorrentFiles, error) {
 			if strings.TrimSpace(in.Hash) == "" {
 				return mediaTorrentFiles{}, errors.New("需提供种子哈希")
@@ -168,7 +168,7 @@ func registerDownloadTools(c *catalog, w web.Interface, m magnet.Interface) {
 			return mediaResult(mediaTorrentFiles{Files: append([]web.File{}, files...)}, err, "读取种子文件失败")
 		})
 
-	addTool(c, mcpoauth.DownloadRead, "list_magnet_tasks", "分页列出磁力任务和下载进度。", readOnly,
+	addTool(c, mcpoauth.LibraryRead, "list_magnet_tasks", "分页列出磁力任务和下载进度。", readOnly,
 		func(ctx context.Context, in mediaPage) (magnetTasksOutput, error) {
 			page, size, err := in.values()
 			if err != nil {
@@ -185,7 +185,7 @@ func registerDownloadTools(c *catalog, w web.Interface, m magnet.Interface) {
 			return out, nil
 		})
 
-	addTool(c, mcpoauth.DownloadRead, "get_magnet_task", "读取磁力任务详情、文件选择和下载进度。", readOnly,
+	addTool(c, mcpoauth.LibraryRead, "get_magnet_task", "读取磁力任务详情、文件选择和下载进度。", readOnly,
 		func(ctx context.Context, in magnetTaskInput) (publicMagnetDownload, error) {
 			if strings.TrimSpace(in.TaskID) == "" {
 				return publicMagnetDownload{}, errors.New("需提供磁力任务 ID")
@@ -194,7 +194,7 @@ func registerDownloadTools(c *catalog, w web.Interface, m magnet.Interface) {
 			return mediaResult(magnetDownloadSummary(task), err, "读取磁力任务失败")
 		})
 
-	addTool(c, mcpoauth.DownloadRead, "find_similar_task_files", "查找磁力任务中与参考文件同目录且标题相近的媒体文件。", readOnly,
+	addTool(c, mcpoauth.LibraryRead, "find_similar_task_files", "查找磁力任务中与参考文件同目录且标题相近的媒体文件。", readOnly,
 		func(ctx context.Context, in similarTaskFilesInput) (similarTaskFilesOutput, error) {
 			if strings.TrimSpace(in.TaskID) == "" || strings.TrimSpace(in.FilePath) == "" {
 				return similarTaskFilesOutput{}, errors.New("需提供磁力任务 ID 和参考文件路径")
@@ -203,7 +203,7 @@ func registerDownloadTools(c *catalog, w web.Interface, m magnet.Interface) {
 			return mediaResult(similarTaskFilesOutput{Files: append([]string{}, files...)}, err, "查找相似文件失败")
 		})
 
-	addTool(c, mcpoauth.DownloadWrite, "transfer_torrent", "按种子哈希手动转移已下载文件到媒体库。", write,
+	addTool(c, mcpoauth.LibraryWrite, "transfer_torrent", "按种子哈希手动转移已下载文件到媒体库。", write,
 		func(ctx context.Context, in mediaTorrentInput) (empty, error) {
 			if strings.TrimSpace(in.Hash) == "" {
 				return empty{}, errors.New("需提供种子哈希")
@@ -211,7 +211,7 @@ func registerDownloadTools(c *catalog, w web.Interface, m magnet.Interface) {
 			return mediaResult(empty{}, w.TransferTorrent(ctx, in.Hash), "转移种子文件失败")
 		})
 
-	addTool(c, mcpoauth.DownloadWrite, "create_magnet_task", "将磁力链接添加到下载器并解析元数据，等待用户确认下载。", write,
+	addTool(c, mcpoauth.LibraryWrite, "create_magnet_task", "将磁力链接添加到下载器并解析元数据，等待用户确认下载。", write,
 		func(ctx context.Context, in createMagnetInput) (publicMagnetTask, error) {
 			if strings.TrimSpace(in.MagnetLink) == "" {
 				return publicMagnetTask{}, errors.New("需提供磁力链接")
@@ -223,7 +223,7 @@ func registerDownloadTools(c *catalog, w web.Interface, m magnet.Interface) {
 			return mediaResult(magnetTaskSummary(task), err, "创建磁力任务失败")
 		})
 
-	addTool(c, mcpoauth.DownloadWrite, "initialize_magnet_task", "解析已有磁力任务的种子文件和媒体元数据，可指定 TMDB ID。", write,
+	addTool(c, mcpoauth.LibraryWrite, "initialize_magnet_task", "解析已有磁力任务的种子文件和媒体元数据，可指定 TMDB ID。", write,
 		func(ctx context.Context, in initializeMagnetInput) (publicMagnetTask, error) {
 			if strings.TrimSpace(in.TaskID) == "" || in.TMDBID < 0 {
 				return publicMagnetTask{}, errors.New("需提供磁力任务 ID，并使用非负的 TMDB ID")
@@ -232,7 +232,7 @@ func registerDownloadTools(c *catalog, w web.Interface, m magnet.Interface) {
 			return mediaResult(magnetTaskSummary(task), err, "初始化磁力任务失败")
 		})
 
-	addTool(c, mcpoauth.DownloadWrite, "update_magnet_task", "确认或更新磁力任务的文件选择和元数据，可选择恢复下载。", write,
+	addTool(c, mcpoauth.LibraryWrite, "update_magnet_task", "确认或更新磁力任务的文件选择和元数据，可选择恢复下载。", write,
 		func(ctx context.Context, in updateMagnetInput) (empty, error) {
 			if strings.TrimSpace(in.TaskID) == "" || strings.TrimSpace(in.Torrent.Hash) == "" || in.TMDBID < 0 {
 				return empty{}, errors.New("需提供磁力任务 ID、种子哈希和非负的 TMDB ID")
@@ -243,7 +243,7 @@ func registerDownloadTools(c *catalog, w web.Interface, m magnet.Interface) {
 			}), "更新磁力任务失败")
 		})
 
-	addTool(c, mcpoauth.DeleteFiles, "delete_torrent", "删除种子对应的已转移媒体文件和转移记录。deleteOriginFiles 为 true 时还会删除下载器任务和原始下载文件。", destructive,
+	addTool(c, mcpoauth.LibraryWrite, "delete_torrent", "删除种子对应的已转移媒体文件和转移记录。deleteOriginFiles 为 true 时还会删除下载器任务和原始下载文件。", destructive,
 		func(ctx context.Context, in deleteTorrentInput) (empty, error) {
 			if strings.TrimSpace(in.Hash) == "" {
 				return empty{}, errors.New("需提供种子哈希")
@@ -253,7 +253,7 @@ func registerDownloadTools(c *catalog, w web.Interface, m magnet.Interface) {
 			}), "删除种子文件失败")
 		})
 
-	addTool(c, mcpoauth.DeleteFiles, "delete_magnet_task", "删除磁力任务和相应记录。deleteFiles 为 true 时还会删除下载器任务、原始下载文件及已转移文件。", destructive,
+	addTool(c, mcpoauth.LibraryWrite, "delete_magnet_task", "删除磁力任务和相应记录。deleteFiles 为 true 时还会删除下载器任务、原始下载文件及已转移文件。", destructive,
 		func(ctx context.Context, in deleteMagnetInput) (empty, error) {
 			if strings.TrimSpace(in.TaskID) == "" {
 				return empty{}, errors.New("需提供磁力任务 ID")

@@ -140,7 +140,7 @@ type libraryTorrent struct {
 }
 
 func registerLibrarySubscriptionReads(c *catalog, d Dependencies) {
-	const scope = mcpoauth.SubscriptionDetails
+	const scope = mcpoauth.LibraryRead
 	addTool(c, scope, "list_subscription_groups", "按番剧和季分组列出订阅，包含各字幕组的订阅 ID、优先级和进度。", readOnly,
 		func(ctx context.Context, in listInput) (libraryItems[web.BangumiBase], error) {
 			items, err := d.Web.ListBangumis(ctx, in.query())

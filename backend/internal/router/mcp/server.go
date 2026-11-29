@@ -46,9 +46,10 @@ func Register(mux *http.ServeMux, origin *url.URL, version string, issuer author
 	registerMedia(c, dep)
 	registerInstance(c, dep)
 	server.AddReceivingMiddleware(c.authorize)
+	scopes := mcpoauth.SupportedScopes()
 	metadata := &oauthex.ProtectedResourceMetadata{
 		Resource: origin.String() + Path, ResourceName: "BangumiBuddy",
-		AuthorizationServers: []string{origin.String()}, ScopesSupported: mcpoauth.SupportedScopes(),
+		AuthorizationServers: []string{origin.String()}, ScopesSupported: scopes,
 		BearerMethodsSupported: []string{"header"},
 	}
 	metadataHandler := auth.ProtectedResourceMetadataHandler(metadata)
@@ -59,12 +60,11 @@ func Register(mux *http.ServeMux, origin *url.URL, version string, issuer author
 		// A reverse proxy can forward the public Host over loopback. Check it against the configured host below.
 		DisableLocalhostProtection: true,
 	})
-	grantScopes := mcpoauth.GrantScopes()
 	protected := auth.RequireBearerToken(issuer.VerifyToken, &auth.RequireBearerTokenOptions{
 		ResourceMetadataURL: origin.String() + resourceMetadataPath,
 	})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		info := auth.TokenInfoFromContext(r.Context())
-		if !slices.ContainsFunc(info.Scopes, func(s string) bool { return slices.Contains(grantScopes, s) }) {
+		if !slices.ContainsFunc(info.Scopes, func(s string) bool { return slices.Contains(scopes, s) }) {
 			w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_scope", resource_metadata="`+origin.String()+resourceMetadataPath+`"`)
 			http.Error(w, "缺少 MCP 权限", http.StatusForbidden)
 			return
