@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/MangataL/BangumiBuddy/internal/events"
 	"github.com/MangataL/BangumiBuddy/internal/meta"
 )
 
@@ -276,15 +277,11 @@ func TestScraper_AddAndListTasks(t *testing.T) {
 		repo:   repo,
 	}
 
-	req := AddMetadataFillTaskReq{
-		TMDBID:      1,
-		FilePath:    "/tmp/episode.mkv",
-		BangumiName: "测试番剧",
-		PosterURL:   "https://example.com/poster.jpg",
-		Season:      1,
-		Episode:     1,
+	file := events.SubscriptionFileProcessed{
+		Outcome: events.FileTransferred, LibraryPath: "/tmp/episode.mkv", Episode: 1,
+		Media: &events.Media{TMDBID: 1, Name: "测试番剧", PosterURL: "https://example.com/poster.jpg", Season: 1},
 	}
-	require.NoError(t, scraper.AddMetadataFillTask(ctx, req))
+	require.NoError(t, scraper.OnSubscriptionFileProcessed(ctx, file))
 
 	tasks, err := scraper.ListTasks(ctx)
 	require.NoError(t, err)
@@ -295,10 +292,8 @@ func TestScraper_AddAndListTasks(t *testing.T) {
 		config: Config{Enable: false},
 		repo:   repo,
 	}
-	require.NoError(t, disabled.AddMetadataFillTask(ctx, AddMetadataFillTaskReq{
-		TMDBID:   2,
-		FilePath: "/tmp/episode2.mkv",
-	}))
+	file.LibraryPath = "/tmp/episode2.mkv"
+	require.NoError(t, disabled.OnSubscriptionFileProcessed(ctx, file))
 
 	tasks, err = scraper.ListTasks(ctx)
 	require.NoError(t, err)

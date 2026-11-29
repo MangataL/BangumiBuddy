@@ -6,6 +6,7 @@ import (
 
 	"github.com/robfig/cron/v3"
 
+	"github.com/MangataL/BangumiBuddy/internal/events"
 	"github.com/MangataL/BangumiBuddy/pkg/cronexpr"
 	"github.com/MangataL/BangumiBuddy/pkg/errs"
 )
@@ -41,7 +42,7 @@ func (c Config) Validate() error {
 	return err
 }
 
-type Mode string
+type Mode = events.WashMode
 
 const (
 	ModePriorityEpisode  Mode = "priority_episode"
@@ -49,7 +50,7 @@ const (
 	ModeSameGroupVersion Mode = "same_group_version"
 )
 
-type Trigger string
+type Trigger = events.WashTrigger
 
 const (
 	TriggerAutoTransfer Trigger = "auto_transfer"
@@ -101,13 +102,11 @@ type WashTorrentTarget struct {
 	Reason          string    `json:"reason"`
 }
 
-type WashFailure struct {
-	TargetID string `json:"targetID"`
-	Name     string `json:"name"`
-	Error    string `json:"error"`
-}
+type WashFailure = events.WashFailure
 
 type RunResp struct {
+	deletedItems []events.WashDeletedItem
+
 	Mode                 Mode                     `json:"mode"`
 	DryRun               bool                     `json:"dryRun"`
 	SubscriptionTargets  []WashSubscriptionTarget `json:"subscriptionTargets"`

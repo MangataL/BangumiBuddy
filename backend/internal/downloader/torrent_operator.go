@@ -102,7 +102,14 @@ func (t *torrentOperator) SetTorrentStatus(ctx context.Context, hash string, sta
 	if opts != nil && len(opts.FileNames) > 0 {
 		updates["file_names"] = strings.Join(opts.FileNames, fileNamesSeparator)
 	}
-	return t.db.WithContext(ctx).Model(&torrentSchema{}).Where("hash = ?", hash).Updates(updates).Error
+	write := t.db.WithContext(ctx).Model(&torrentSchema{}).Where("hash = ?", hash).Updates(updates)
+	if write.Error != nil {
+		return write.Error
+	}
+	if write.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
 }
 
 // Save 保存种子文件信息

@@ -100,9 +100,8 @@ type stubWasher struct {
 	err    error
 }
 
-func (s *stubWasher) AfterTorrentTransfer(context.Context, string, bool) {}
-func (s *stubWasher) Reload(interface{}) error                           { return nil }
-func (s *stubWasher) Close()                                             {}
+func (s *stubWasher) Reload(interface{}) error { return nil }
+func (s *stubWasher) Close()                   {}
 func (s *stubWasher) RunManual(_ context.Context, req washer.RunReq) (washer.RunResp, error) {
 	s.gotReq = req
 	return s.resp, s.err
