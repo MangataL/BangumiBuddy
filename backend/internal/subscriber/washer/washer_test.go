@@ -1126,8 +1126,8 @@ func TestRegression_ReviewFixes(t *testing.T) {
 			env.addTransferred(subA, tA, "[ANi] Frieren - 01.mkv", 1)
 
 			env.addTorrent(downloader.Torrent{
-				Hash: "hb-downloading", SubscriptionID: subB.SubscriptionID, Name: "[LoliHouse] Frieren - 01",
-				FileNames: nil, Status: downloader.TorrentStatusDownloading,
+				Hash: "hb-processed", SubscriptionID: subB.SubscriptionID, Name: "[LoliHouse] Frieren - 01",
+				FileNames: nil, Status: downloader.TorrentStatusTransferredError,
 			}, t1)
 
 			resp, err := env.svc.RunManual(t.Context(), RunReq{
@@ -1151,7 +1151,7 @@ func TestRegression_ReviewFixes(t *testing.T) {
 
 			tB := env.addTorrent(downloader.Torrent{
 				Hash: "hb-dl-shared", SubscriptionID: subB.SubscriptionID, Name: "shared",
-				FileNames: []string{"shared.mkv"}, Status: downloader.TorrentStatusDownloaded,
+				FileNames: []string{"shared.mkv"}, Status: downloader.TorrentStatusTransferredError,
 			}, t1)
 
 			resp, err := env.svc.RunManual(t.Context(), RunReq{
@@ -1180,7 +1180,7 @@ func TestRegression_ReviewFixes(t *testing.T) {
 
 			env.addTorrent(downloader.Torrent{
 				Hash: "hb-absent", SubscriptionID: subB.SubscriptionID, Name: "[LoliHouse] Frieren - 01",
-				FileNames: nil, Status: downloader.TorrentStatusDownloading,
+				FileNames: nil, Status: downloader.TorrentStatusTransferredError,
 			}, t1)
 			env.dl.absentHashes["hb-absent"] = true
 
@@ -1203,7 +1203,7 @@ func TestRegression_ReviewFixes(t *testing.T) {
 
 			env.addTorrent(downloader.Torrent{
 				Hash: "hb-offline", SubscriptionID: subB.SubscriptionID, Name: "[LoliHouse] Frieren - 01",
-				FileNames: nil, Status: downloader.TorrentStatusDownloading,
+				FileNames: nil, Status: downloader.TorrentStatusTransferredError,
 			}, t1)
 			env.dl.statusErrHashes["hb-offline"] = errors.New("connection refused")
 
@@ -1614,7 +1614,7 @@ func TestRegression_ReviewRound2Fixes(t *testing.T) {
 			FileNames: []string{"[LoliHouse] Frieren - 01.mkv"}, Status: downloader.TorrentStatusTransferred,
 		}, t1)
 
-		outcome, err := env.svc.deleteTorrentSafely(t.Context(), reassigned.Hash, subLow.SubscriptionID, true)
+		outcome, err := env.svc.deleteTorrentSafely(t.Context(), reassigned.Hash, subLow.SubscriptionID, downloader.TorrentStatusTransferred)
 		require.NoError(t, err)
 		assert.Equal(t, deleteOutcomeSkipped, outcome)
 		_, err = env.torrentOp.Get(t.Context(), reassigned.Hash)
@@ -1819,7 +1819,7 @@ func TestRegression_ReviewRound3Fixes(t *testing.T) {
 			}, t1)
 			env.dl.absentHashes[tClean.Hash] = true
 
-			outcome, err := env.svc.deleteTorrentSafely(t.Context(), tClean.Hash, subLow.SubscriptionID, true)
+			outcome, err := env.svc.deleteTorrentSafely(t.Context(), tClean.Hash, subLow.SubscriptionID, downloader.TorrentStatusTransferred)
 			require.Error(t, err)
 			assert.Equal(t, deleteOutcomeFailed, outcome)
 			assert.FileExists(t, filepath.Join(tClean.Path, "ep1.mkv"))
@@ -1828,7 +1828,7 @@ func TestRegression_ReviewRound3Fixes(t *testing.T) {
 			assert.Equal(t, []string{"ep1.mkv"}, preserved.FileNames)
 
 			require.NoError(t, os.Remove(filepath.Join(tClean.Path, "ep1.mkv")))
-			outcome, err = env.svc.deleteTorrentSafely(t.Context(), tClean.Hash, subLow.SubscriptionID, true)
+			outcome, err = env.svc.deleteTorrentSafely(t.Context(), tClean.Hash, subLow.SubscriptionID, downloader.TorrentStatusTransferred)
 			require.NoError(t, err)
 			assert.Equal(t, deleteOutcomeDeleted, outcome)
 			_, getErr = env.torrentOp.Get(t.Context(), tClean.Hash)
@@ -1999,4 +1999,126 @@ func TestRegression_ReviewRound4Fixes(t *testing.T) {
 			assert.Error(t, err)
 		})
 	})
+}
+
+func TestScheduledGroupTransferAttempts(t *testing.T) {
+	kept := subscriber.Bangumi{SubscriptionID: "library", Name: "Frieren", Season: 1}
+	mixed := subscriber.Bangumi{SubscriptionID: "mixed", Name: "Frieren", Season: 1}
+	ready := subscriber.Bangumi{SubscriptionID: "ready", Name: "Frieren", Season: 1}
+	env := newTestEnv(t, Config{EnableScheduledGroupWash: true}, nil, kept, mixed, ready)
+	ctx := t.Context()
+
+	add := func(id, hash string, status downloader.TorrentStatus) downloader.Torrent {
+		return env.addTorrent(downloader.Torrent{
+			Hash: hash, SubscriptionID: id, Status: status, FileNames: []string{hash + ".mkv"},
+		}, time.Time{})
+	}
+	library := add(kept.SubscriptionID, "library-file", downloader.TorrentStatusTransferred)
+	env.addTransferred(kept, library, library.FileNames[0], 1)
+	add(mixed.SubscriptionID, "done", downloader.TorrentStatusTransferred)
+	add(ready.SubscriptionID, "failed", downloader.TorrentStatusTransferredError)
+	magnet := env.addTorrent(downloader.Torrent{
+		Hash: "magnet", TaskID: "standalone", SubscriptionID: ready.SubscriptionID,
+		Status: downloader.TorrentStatusDownloading, FileNames: []string{"magnet.mkv"},
+	}, time.Time{})
+
+	preview := func() []WashSubscriptionTarget {
+		t.Helper()
+		result, err := env.svc.RunManual(ctx, RunReq{Mode: ModeScheduledGroup, DryRun: true})
+		require.NoError(t, err)
+		return result.SubscriptionTargets
+	}
+	require.Len(t, preview(), 2)
+	pending := add(mixed.SubscriptionID, "pending", downloader.TorrentStatusDownloaded)
+	targets := preview()
+	require.Len(t, targets, 1)
+	assert.Equal(t, ready.SubscriptionID, targets[0].SubscriptionID)
+	assert.Equal(t, []string{"failed"}, targets[0].TorrentNames)
+
+	result, err := env.svc.RunManual(ctx, RunReq{Mode: ModeScheduledGroup, TargetSubscriptionIDs: []string{mixed.SubscriptionID}})
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.SkippedCount)
+	assert.Zero(t, result.DeletedTorrents)
+	assert.True(t, env.sub.has(mixed.SubscriptionID))
+
+	env.svc.runScheduledCronJob(env.svc.getConfig().ScheduledWashCron)
+	assert.False(t, env.sub.has(ready.SubscriptionID))
+	assert.True(t, env.sub.has(mixed.SubscriptionID))
+	assert.Equal(t, []string{"failed"}, env.dl.deletedList)
+	for _, hash := range []string{"done", "pending", magnet.Hash} {
+		_, err := env.torrentOp.Get(ctx, hash)
+		assert.NoError(t, err)
+		assert.FileExists(t, filepath.Join(env.dlDir, hash+".mkv"))
+	}
+
+	require.NoError(t, env.torrentOp.SetTorrentStatus(ctx, pending.Hash, downloader.TorrentStatusTransferred, "", nil))
+	targets = preview()
+	require.Len(t, targets, 1)
+	assert.Equal(t, mixed.SubscriptionID, targets[0].SubscriptionID)
+	assert.Equal(t, 2, targets[0].TorrentCount)
+	assert.Equal(t, []string{"done", "pending"}, targets[0].TorrentNames)
+	env.svc.runScheduledCronJob(env.svc.getConfig().ScheduledWashCron)
+	assert.False(t, env.sub.has(mixed.SubscriptionID))
+	assert.ElementsMatch(t, []string{"failed", "done", "pending"}, env.dl.deletedList)
+}
+
+func TestScheduledGroupRechecksBeforeDeletingSubscription(t *testing.T) {
+	keep := subscriber.Bangumi{SubscriptionID: "keep", Name: "Frieren", Season: 1}
+	old := subscriber.Bangumi{SubscriptionID: "old", Name: "Frieren", Season: 1}
+	env := newTestEnv(t, Config{}, nil, keep, old)
+	library := env.addTorrent(downloader.Torrent{
+		Hash: "library", SubscriptionID: keep.SubscriptionID, FileNames: []string{"library.mkv"}, Status: downloader.TorrentStatusTransferred,
+	}, time.Time{})
+	env.addTransferred(keep, library, library.FileNames[0], 1)
+	env.addTorrent(downloader.Torrent{Hash: "old", SubscriptionID: old.SubscriptionID, Status: downloader.TorrentStatusTransferred}, time.Time{})
+	env.dl.onDelete = func(_ string) {
+		env.addTorrent(downloader.Torrent{Hash: "new", SubscriptionID: old.SubscriptionID, Status: downloader.TorrentStatusDownloaded}, time.Time{})
+	}
+	req := RunReq{Mode: ModeScheduledGroup, TargetSubscriptionIDs: []string{old.SubscriptionID}}
+	result, err := env.svc.RunManual(t.Context(), req)
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.DeletedTorrents)
+	assert.Equal(t, 1, result.SkippedCount)
+	assert.True(t, env.sub.has(old.SubscriptionID))
+	_, err = env.torrentOp.Get(t.Context(), "new")
+	require.NoError(t, err)
+
+	env.dl.onDelete = nil
+	require.NoError(t, env.torrentOp.SetTorrentStatus(t.Context(), "new", downloader.TorrentStatusTransferredError, "", nil))
+	result, err = env.svc.RunManual(t.Context(), req)
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.DeletedSubscriptions)
+	assert.False(t, env.sub.has(old.SubscriptionID))
+}
+
+func TestScheduledGroupRechecksBeforeFirstTorrentDeletion(t *testing.T) {
+	keep := subscriber.Bangumi{SubscriptionID: "library", Name: "Frieren", Season: 1}
+	first := subscriber.Bangumi{SubscriptionID: "first", Name: "Frieren", Season: 1}
+	next := subscriber.Bangumi{SubscriptionID: "next", Name: "Frieren", Season: 1}
+	env := newTestEnv(t, Config{}, nil, keep, first, next)
+	for _, sub := range []subscriber.Bangumi{keep, first, next} {
+		torrent := env.addTorrent(downloader.Torrent{
+			SubscriptionID: sub.SubscriptionID, Hash: sub.SubscriptionID, Status: downloader.TorrentStatusTransferred,
+			FileNames: []string{sub.SubscriptionID + ".mkv"},
+		}, time.Time{})
+		if sub.SubscriptionID == keep.SubscriptionID {
+			env.addTransferred(keep, torrent, torrent.FileNames[0], 1)
+		}
+	}
+	env.dl.onDelete = func(hash string) {
+		if hash == first.SubscriptionID {
+			env.addTorrent(downloader.Torrent{
+				Hash: "new", SubscriptionID: next.SubscriptionID, Status: downloader.TorrentStatusDownloading,
+			}, time.Time{})
+		}
+	}
+	result, err := env.svc.RunManual(t.Context(), RunReq{
+		Mode: ModeScheduledGroup, TargetSubscriptionIDs: []string{first.SubscriptionID, next.SubscriptionID},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.DeletedSubscriptions)
+	assert.Equal(t, 1, result.SkippedCount)
+	assert.True(t, env.sub.has(next.SubscriptionID))
+	assert.Equal(t, []string{first.SubscriptionID}, env.dl.deletedList)
+	assert.FileExists(t, filepath.Join(env.dlDir, "next.mkv"))
 }

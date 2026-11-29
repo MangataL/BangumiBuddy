@@ -87,6 +87,16 @@ const (
 	TorrentStatusTransferredError = types.TorrentStatusTransferredError
 )
 
+type SubscriptionTorrentSummary struct {
+	Count int
+	Names []string
+}
+
+// TransferAttemptedStatuses 返回经过转移处理的种子状态。
+func TransferAttemptedStatuses() []TorrentStatus {
+	return []TorrentStatus{TorrentStatusTransferred, TorrentStatusTransferredError}
+}
+
 // ParseTorrentRsp 解析种子响应
 type ParseTorrentRsp struct {
 	Hash      string

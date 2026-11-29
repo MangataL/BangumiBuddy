@@ -55,13 +55,39 @@ func TestTorrentOperatorListBySubscriptionIDs(t *testing.T) {
 	require.NoError(t, op.Save(ctx, Torrent{
 		Hash: "h2-magnet", SubscriptionID: "sub-2", TaskID: "task-2",
 	}))
-	counts, err := op.CountSubscriptionTorrents(ctx, []string{"sub-2", "sub-3", "missing"})
+	counts, err := op.SummarizeTransferAttemptedSubscriptions(ctx, []string{"sub-2", "sub-3", "missing"}, true)
 	require.NoError(t, err)
-	assert.Equal(t, map[string]int{"sub-2": 1, "sub-3": 1}, counts)
+	assert.Equal(t, map[string]SubscriptionTorrentSummary{"sub-2": {Count: 1, Names: []string{"t2"}}, "sub-3": {Count: 1, Names: []string{"t3"}}, "missing": {}}, counts)
 
-	counts, err = op.CountSubscriptionTorrents(ctx, nil)
+	counts, err = op.SummarizeTransferAttemptedSubscriptions(ctx, nil, true)
 	require.NoError(t, err)
 	assert.Empty(t, counts)
+}
+
+func TestSummarizeTransferAttemptedSubscriptions(t *testing.T) {
+	db, err := gorm.Open(sqlitedriver.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	op := NewTorrentOperator(db)
+	ctx := t.Context()
+	statuses := []TorrentStatus{
+		TorrentStatusDownloading, TorrentStatusDownloadPaused, TorrentStatusDownloadError,
+		TorrentStatusDownloaded, "", "future-status",
+	}
+	ids := []string{"empty", "processed", "legacy"}
+	require.NoError(t, op.Save(ctx, Torrent{Hash: "done", SubscriptionID: "processed", Status: TorrentStatusTransferred}))
+	require.NoError(t, op.Save(ctx, Torrent{Hash: "failed", SubscriptionID: "processed", Status: TorrentStatusTransferredError}))
+	require.NoError(t, op.Save(ctx, Torrent{Hash: "legacy", SubscriptionID: "legacy"}))
+	require.NoError(t, db.Exec("UPDATE torrents SET status = NULL WHERE hash = ?", "legacy").Error)
+	for _, status := range statuses {
+		id := "sub-" + string(status)
+		ids = append(ids, id)
+		require.NoError(t, op.Save(ctx, Torrent{Hash: id, SubscriptionID: id, Status: status}))
+		require.NoError(t, op.Save(ctx, Torrent{Hash: id + "-done", SubscriptionID: id, Status: TorrentStatusTransferred}))
+	}
+
+	counts, err := op.SummarizeTransferAttemptedSubscriptions(ctx, ids, false)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]SubscriptionTorrentSummary{"empty": {}, "processed": {Count: 2}}, counts)
 }
 
 func TestTorrentOperatorRSSPublishedAt(t *testing.T) {

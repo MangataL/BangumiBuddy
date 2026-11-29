@@ -220,15 +220,26 @@ func (t *torrentOperator) List(ctx context.Context, filter TorrentFilter) ([]Tor
 	return torrents, int(total), nil
 }
 
-func (t *torrentOperator) CountSubscriptionTorrents(ctx context.Context, subscriptionIDs []string) (map[string]int, error) {
-	counts := make(map[string]int, len(subscriptionIDs))
+func (t *torrentOperator) SummarizeTransferAttemptedSubscriptions(
+	ctx context.Context, subscriptionIDs []string, includeNames bool,
+) (map[string]SubscriptionTorrentSummary, error) {
+	summaries := make(map[string]SubscriptionTorrentSummary, len(subscriptionIDs))
+	for _, id := range subscriptionIDs {
+		summaries[id] = SubscriptionTorrentSummary{}
+	}
+	columns := "subscription_id, COUNT(*) AS count, COUNT(CASE WHEN status IN ? THEN 1 END) AS attempted"
+	if includeNames {
+		columns += ", json_group_array(COALESCE(NULLIF(name, ''), hash)) AS names"
+	}
 	for ids := range slices.Chunk(subscriptionIDs, 500) {
 		var rows []struct {
 			SubscriptionID string
 			Count          int
+			Attempted      int
+			Names          []string `gorm:"serializer:json"`
 		}
 		err := t.db.WithContext(ctx).Model(&torrentSchema{}).
-			Select("subscription_id, COUNT(*) AS count").
+			Select(columns, TransferAttemptedStatuses()).
 			Where("subscription_id IN ? AND task_id = ''", ids).
 			Group("subscription_id").
 			Scan(&rows).Error
@@ -236,10 +247,15 @@ func (t *torrentOperator) CountSubscriptionTorrents(ctx context.Context, subscri
 			return nil, err
 		}
 		for _, row := range rows {
-			counts[row.SubscriptionID] = row.Count
+			if row.Attempted != row.Count {
+				delete(summaries, row.SubscriptionID)
+				continue
+			}
+			slices.Sort(row.Names)
+			summaries[row.SubscriptionID] = SubscriptionTorrentSummary{Count: row.Count, Names: row.Names}
 		}
 	}
-	return counts, nil
+	return summaries, nil
 }
 
 // Delete 删除种子文件
