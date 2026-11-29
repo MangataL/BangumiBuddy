@@ -21,7 +21,6 @@ const (
 // ZapLogger 封装zap实现的日志组件
 type ZapLogger struct {
 	logger   *zap.Logger
-	level    *zap.AtomicLevel
 	fileName string
 }
 
@@ -29,9 +28,6 @@ type logContext struct {
 	traceID string
 	fields  []zap.Field
 }
-
-// ZapLoggerOptions is the option for initializing zap logger
-type ZapLoggerOptions func(log *ZapLogger)
 
 // NewContext return logger context with random traceID
 func NewContext(fields ...zap.Field) context.Context {
@@ -63,28 +59,17 @@ func WithFields(ctx context.Context, fields ...zap.Field) context.Context {
 }
 
 // NewZapLogger 生成ZapLogger
-func NewZapLogger(core zapcore.Core, level *zap.AtomicLevel, fileName string, opts ...zap.Option) *ZapLogger {
+func NewZapLogger(core zapcore.Core, fileName string, opts ...zap.Option) *ZapLogger {
 	zl := &ZapLogger{
 		logger:   zap.New(core, opts...),
-		level:    level,
 		fileName: fileName,
 	}
 	return zl
 }
 
 func NewDefaultZapLogger() *ZapLogger {
-	lv := zap.NewAtomicLevelAt(zapcore.DebugLevel)
-	core := zapcore.NewCore(zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), zapcore.AddSync(os.Stdout), lv)
-	logger := NewZapLogger(core, &lv, "stdio")
-	return logger
-}
-
-// Debug logs to DEBUG log, Arguments are handled in the manner of fmt.Print
-func (log *ZapLogger) Debug(ctx context.Context, args ...interface{}) {
-	if log.logger.Core().Enabled(zapcore.DebugLevel) {
-		traceField := log.getZapFields(ctx)
-		log.logger.Debug(fmt.Sprint(args...), traceField...)
-	}
+	core := zapcore.NewCore(zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), zapcore.AddSync(os.Stdout), zapcore.DebugLevel)
+	return NewZapLogger(core, "stdio")
 }
 
 func (log *ZapLogger) getZapFields(ctx context.Context) []zap.Field {
@@ -118,14 +103,6 @@ func (log *ZapLogger) Infof(ctx context.Context, format string, args ...interfac
 	if log.logger.Core().Enabled(zapcore.InfoLevel) {
 		traceField := log.getZapFields(ctx)
 		log.logger.Info(fmt.Sprintf(format, args...), traceField...)
-	}
-}
-
-// Warn logs to WARNING log, Arguments are handled in the manner of fmt.Print
-func (log *ZapLogger) Warn(ctx context.Context, args ...interface{}) {
-	if log.logger.Core().Enabled(zapcore.WarnLevel) {
-		traceField := log.getZapFields(ctx)
-		log.logger.Warn(fmt.Sprint(args...), traceField...)
 	}
 }
 
@@ -167,15 +144,6 @@ func (log *ZapLogger) Fatalf(ctx context.Context, format string, args ...interfa
 		traceField := log.getZapFields(ctx)
 		log.logger.Fatal(fmt.Sprintf(format, args...), traceField...)
 	}
-}
-
-func (log *ZapLogger) GetLevel() zapcore.Level {
-	return log.level.Level()
-}
-
-// SetLevel set log level
-func (log *ZapLogger) SetLevel(level zapcore.Level) {
-	log.level.SetLevel(level)
 }
 
 // GetFileName 获取日志文件名
