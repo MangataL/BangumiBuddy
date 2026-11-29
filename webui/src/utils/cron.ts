@@ -207,7 +207,7 @@ export function parseCronExpression(expr: string): CronParseResult {
   };
 }
 
-export function validateScheduledWashCron(
+export function validateCronExpression(
   value: string,
   enabled: boolean
 ): string {

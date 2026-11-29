@@ -12,11 +12,9 @@ import { useToast } from "@/hooks/useToast";
 import {
   configAPI,
   type SubtitleOperatorConfig,
-  type ScraperConfig,
 } from "@/api/config";
 import { extractErrorMessage } from "@/utils/error";
 import { SubtitleConfig } from "./subtitle-config";
-import { ScraperConfigComponent } from "./scraper-config";
 
 interface ToolsSettingsProps {
   onFontStatsUpdate?: () => void;
@@ -31,10 +29,6 @@ export function ToolsSettings({ onFontStatsUpdate }: ToolsSettingsProps = {}) {
     coverExistSubFont: false,
     generateNewFile: false,
     checkGlyphs: false,
-  });
-  const [scraperConfig, setScraperConfig] = useState<ScraperConfig>({
-    enable: false,
-    checkInterval: 24,
   });
   const [loading, setLoading] = useState(false);
 
@@ -56,29 +50,11 @@ export function ToolsSettings({ onFontStatsUpdate }: ToolsSettingsProps = {}) {
     }
   };
 
-  // 加载刮削器配置
-  const loadScraperConfig = async () => {
-    try {
-      const config = await configAPI.getScraperConfig();
-      setScraperConfig(config);
-    } catch (error) {
-      const description = extractErrorMessage(error);
-      toast({
-        title: "加载刮削配置失败",
-        description,
-        variant: "destructive",
-      });
-    }
-  };
-
   // 保存所有配置
   const saveAllConfigs = async () => {
     try {
       setLoading(true);
-      await Promise.all([
-        configAPI.setSubtitleOperatorConfig(subtitleConfig),
-        configAPI.setScraperConfig(scraperConfig),
-      ]);
+      await configAPI.setSubtitleOperatorConfig(subtitleConfig);
       toast({
         title: "保存成功",
         description: "工具配置已保存",
@@ -98,16 +74,13 @@ export function ToolsSettings({ onFontStatsUpdate }: ToolsSettingsProps = {}) {
 
   useEffect(() => {
     loadSubtitleConfig();
-    loadScraperConfig();
   }, []);
 
   return (
     <Card className="border-primary/10 rounded-xl overflow-hidden">
       <CardHeader className="bg-gradient-to-r from-primary/5 to-blue-500/5">
         <CardTitle className="text-xl anime-gradient-text">工具设置</CardTitle>
-        <CardDescription>
-          配置字幕子集化、字体库管理和媒体库刮削
-        </CardDescription>
+        <CardDescription>配置字幕子集化和字体库管理</CardDescription>
       </CardHeader>
       <CardContent className="space-y-6 p-6">
         {/* 字幕子集化配置 */}
@@ -116,13 +89,6 @@ export function ToolsSettings({ onFontStatsUpdate }: ToolsSettingsProps = {}) {
           setSubtitleConfig={setSubtitleConfig}
           loading={loading}
           onFontStatsUpdate={onFontStatsUpdate}
-        />
-
-        {/* 媒体库刮削配置 */}
-        <ScraperConfigComponent
-          scraperConfig={scraperConfig}
-          setScraperConfig={setScraperConfig}
-          loading={loading}
         />
 
         {/* 保存按钮 */}

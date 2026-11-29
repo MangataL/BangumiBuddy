@@ -1,5 +1,9 @@
 # Changelog
 
+## 维护应用内更新说明
+
+发布前，在 `backend/internal/upgrade/releases.json` 顶部添加新版本，保留旧条目。用 `version` 填写完整标签（如 `v1.2.6`），用 `features`、`fixes` 和 `breakingChanges` 分别列出新的功能、缺陷修复和破坏性变更。没有内容的分组可以省略。发布脚本将传入的标签写入二进制文件，本地构建默认使用清单首项。
+
 
 ### [1.1.5](https://github.com/MangataL/BangumiBuddy/compare/v1.1.4...v1.1.5) (2025-11-15)
 

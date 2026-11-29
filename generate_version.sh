@@ -16,7 +16,7 @@ LATEST_TAG="latest"
 
 # 执行多平台构建并推送
 echo "🔨 执行Docker多平台构建..."
-docker buildx build --platform linux/amd64,linux/arm64 \
+docker buildx build --platform linux/amd64,linux/arm64 --build-arg "TAG=$TAG" \
   -t $IMAGE_NAME:$LATEST_TAG \
   -t $IMAGE_NAME:$TAG \
   --push .

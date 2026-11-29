@@ -11,11 +11,13 @@ import (
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber/washer"
 	"github.com/MangataL/BangumiBuddy/internal/transfer"
+	"github.com/MangataL/BangumiBuddy/internal/upgrade"
 	"github.com/MangataL/BangumiBuddy/internal/web"
 	"github.com/MangataL/BangumiBuddy/pkg/subtitle"
 )
 
 type Dependency struct {
+	Upgrade          *upgrade.Service
 	Authenticator    auth.Authenticator
 	TorrentOperator  downloader.TorrentOperator
 	ConfigRepo       *viper.Repo
@@ -32,6 +34,7 @@ type Dependency struct {
 
 func New(dep Dependency) *Router {
 	return &Router{
+		upgrade:           dep.Upgrade,
 		authenticator:     dep.Authenticator,
 		torrentOperator:   dep.TorrentOperator,
 		repo:              dep.ConfigRepo,
@@ -48,6 +51,7 @@ func New(dep Dependency) *Router {
 }
 
 type Router struct {
+	upgrade           *upgrade.Service
 	authenticator     auth.Authenticator
 	torrentOperator   downloader.TorrentOperator
 	repo              *viper.Repo

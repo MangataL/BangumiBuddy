@@ -6,12 +6,11 @@ import (
 
 	"github.com/robfig/cron/v3"
 
+	"github.com/MangataL/BangumiBuddy/pkg/cronexpr"
 	"github.com/MangataL/BangumiBuddy/pkg/errs"
 )
 
 const DefaultScheduledWashCron = "0 4 * * *"
-
-var washCronParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
 
 type Config struct {
 	EnablePriorityEpisodeWash  bool   `mapstructure:"enable_priority_episode_wash" json:"enablePriorityEpisodeWash"`
@@ -30,7 +29,7 @@ func NormalizeWashCron(value string) string {
 
 func ParseWashCron(value string) (cron.Schedule, error) {
 	spec := NormalizeWashCron(value)
-	sched, err := washCronParser.Parse(spec)
+	sched, err := cronexpr.Parse(spec)
 	if err != nil {
 		return nil, errs.NewBadRequest("定时洗版 Cron 表达式格式错误，应为标准 5 段格式（分 时 日 月 周，如 0 4 * * *）")
 	}

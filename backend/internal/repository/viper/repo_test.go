@@ -138,11 +138,23 @@ notice:
   notice_points:
     transferred: true
     error: true
+scraper:
+  check_interval: 6
+  enable: true
 `
 	require.NoError(t, os.WriteFile(tmpFile, []byte(legacyYAML), 0644))
 
 	repo, err := NewRepo(tmpFile)
 	require.NoError(t, err)
+
+	scraperCfg, err := repo.GetScraperConfig()
+	require.NoError(t, err)
+	assert.True(t, scraperCfg.Enable)
+	assert.Equal(t, "0 1 * * *", scraperCfg.CheckCron)
+
+	configOnDisk, err := os.ReadFile(tmpFile)
+	require.NoError(t, err)
+	assert.Equal(t, legacyYAML, string(configOnDisk))
 
 	washCfg, err := repo.GetWashConfig()
 	require.NoError(t, err)
@@ -155,4 +167,55 @@ notice:
 	require.NoError(t, err)
 	require.NotNil(t, noticeCfg.NoticePoints.Washed)
 	assert.True(t, *noticeCfg.NoticePoints.Washed)
+}
+
+func TestRepo_ScraperCheckCron(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		config string
+		want   string
+	}{
+		{name: "new config", config: "{}", want: "0 1 * * *"},
+		{name: "blank Cron", config: "scraper:\n  check_cron: '  '\n", want: "0 1 * * *"},
+		{name: "configured Cron", config: "scraper:\n  check_cron: '30 5 * * *'\n", want: "30 5 * * *"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tc.config), 0644))
+			repo, err := NewRepo(path)
+			require.NoError(t, err)
+
+			cfg, err := repo.GetScraperConfig()
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, cfg.CheckCron)
+		})
+	}
+}
+
+func TestLegacyScraperIntervalHoursDoesNotWriteConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		config string
+		want   int
+	}{
+		{"missing", "{}", 0},
+		{"legacy", "scraper: {enable: true, check_interval: 12}", 12},
+		{"disabled", "scraper: {enable: false, check_interval: 12}", 0},
+		{"zero", "scraper: {enable: true, check_interval: 0}", 0},
+		{"negative", "scraper: {enable: true, check_interval: -3}", 0},
+		{"no interval", "scraper: {enable: true}", 0},
+		{"blank cron", "scraper: {enable: true, check_interval: 24, check_cron: '  '}", 24},
+		{"saved cron", "scraper: {enable: true, check_interval: 12, check_cron: '0 1 * * *'}", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tc.config), 0600))
+			repo, err := NewRepo(path)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, repo.LegacyScraperIntervalHours())
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, tc.config, string(data))
+		})
+	}
 }

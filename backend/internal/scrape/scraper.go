@@ -17,6 +17,7 @@ import (
 
 	"github.com/beevik/etree"
 	"github.com/pkg/errors"
+	"github.com/robfig/cron/v3"
 
 	"github.com/MangataL/BangumiBuddy/internal/meta"
 	"github.com/MangataL/BangumiBuddy/internal/network"
@@ -43,41 +44,35 @@ type Repository interface {
 }
 
 type Scraper struct {
-	mu         sync.Mutex
-	config     Config
-	repo       Repository
-	metaParser meta.Parser
-	network    network.HTTPClientProvider
-	ticker     *time.Ticker
-	stop       func()
+	mu          sync.Mutex
+	config      Config
+	repo        Repository
+	metaParser  meta.Parser
+	network     network.HTTPClientProvider
+	cron        *cron.Cron
+	cronEntryID cron.EntryID
 }
 
 func NewScraper(dep Dependency) *Scraper {
-	ctx, cancel := context.WithCancel(context.Background())
-
 	scraper := &Scraper{
 		config:     dep.Config,
 		repo:       dep.Repository,
 		metaParser: dep.MetaParser,
 		network:    dep.Network,
-		stop:       cancel,
+		cron:       cron.New(),
 	}
 
-	go scraper.run(ctx)
+	if sched, err := dep.Config.schedule(); err != nil {
+		log.Errorf(context.Background(), "解析元数据补全 Cron 表达式失败(%s): %v", dep.Config.CheckCron, err)
+	} else {
+		scraper.cronEntryID = scraper.cron.Schedule(sched, cron.FuncJob(scraper.runScheduledCheck))
+	}
+	scraper.cron.Start()
 	return scraper
 }
 
-func (s *Scraper) run(ctx context.Context) {
-	s.ticker = time.NewTicker(time.Duration(s.config.CheckInterval) * time.Hour)
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-s.ticker.C:
-			s.checkMetadata(ctx)
-		}
-	}
+func (s *Scraper) runScheduledCheck() {
+	s.checkMetadata(log.NewContext())
 }
 
 func (s *Scraper) AddMetadataFillTask(ctx context.Context, req AddMetadataFillTaskReq) error {
@@ -514,13 +509,12 @@ func fileExists(path string) bool {
 }
 
 func (s *Scraper) Close() {
-	if s.ticker != nil {
-		s.ticker.Stop()
-	}
-	s.stop()
+	<-s.cron.Stop().Done()
 }
 
 func (s *Scraper) Enable() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.config.Enable
 }
 
@@ -529,11 +523,18 @@ func (s *Scraper) Reload(config interface{}) error {
 	if !ok {
 		return errors.New("配置类型错误")
 	}
-	if s.ticker != nil {
-		s.ticker.Reset(time.Duration(cfg.CheckInterval) * time.Hour)
+	sched, err := cfg.schedule()
+	if err != nil {
+		return err
 	}
+
+	s.mu.Lock()
 	s.config = *cfg
-	if !s.config.Enable {
+	s.cron.Remove(s.cronEntryID)
+	s.cronEntryID = s.cron.Schedule(sched, cron.FuncJob(s.runScheduledCheck))
+	s.mu.Unlock()
+
+	if !cfg.Enable {
 		if err := s.repo.Clean(context.Background()); err != nil {
 			log.Warnf(context.Background(), "清空任务失败: %v", err)
 		}

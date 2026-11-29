@@ -10,6 +10,9 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { toast as sonnerToast } from "sonner";
+import { MemoryRouter } from "react-router-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { upgradeAPI, type UpgradeStatus } from "@/api/upgrade";
 
 import {
   configAPI,
@@ -21,11 +24,10 @@ import {
   type WashRunResponse,
 } from "@/api/config";
 import { TouchProvider } from "@/components/common/tooltip";
+import { UpgradeDialog } from "@/components/layouts/version-updates";
 import SettingsCenter from "./settings-center";
-import {
-  WashSettingsSection,
-  validateScheduledWashCron,
-} from "./wash-settings-section";
+import { WashSettingsSection } from "./wash-settings-section";
+import { validateCronExpression } from "@/utils/cron";
 import { formatDate } from "@/utils/time";
 
 beforeAll(() => {
@@ -129,6 +131,13 @@ function mockSettingsAPI(overrides?: {
     tmdbToken: "token",
     alternateURL: false,
   });
+  const getScraperSpy = vi
+    .spyOn(configAPI, "getScraperConfig")
+    .mockResolvedValue({ enable: false, checkCron: "" });
+  const setScraperSpy = vi
+    .spyOn(configAPI, "setScraperConfig")
+    .mockResolvedValue();
+  vi.spyOn(configAPI, "setTMDBConfig").mockResolvedValue();
   const getSubscriptionSpy = vi
     .spyOn(configAPI, "getSubscriptionConfig")
     .mockResolvedValue(subResp);
@@ -180,6 +189,8 @@ function mockSettingsAPI(overrides?: {
   });
 
   return {
+    getScraperSpy,
+    setScraperSpy,
     getSubscriptionSpy,
     setSubscriptionSpy,
     getWashSpy,
@@ -189,24 +200,114 @@ function mockSettingsAPI(overrides?: {
   };
 }
 
+function renderSettings(path = "/settings") {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <MemoryRouter initialEntries={[path]}>
+      <QueryClientProvider client={client}><SettingsCenter /></QueryClientProvider>
+    </MemoryRouter>
+  );
+}
+
 function activateTab(tabName: string) {
   const trigger = screen.getByRole("tab", { name: tabName });
   fireEvent.mouseDown(trigger, { button: 0 });
   fireEvent.click(trigger);
 }
 
-describe("validateScheduledWashCron", () => {
+describe("validateCronExpression", () => {
   it("校验标准 5 段 Cron 表达式并在开启时要求非空", () => {
-    expect(validateScheduledWashCron("0 4 * * *", true)).toBe("");
-    expect(validateScheduledWashCron("30 5 * * 0", true)).toBe("");
-    expect(validateScheduledWashCron("0 */6 * * *", false)).toBe("");
-    expect(validateScheduledWashCron("", false)).toBe("");
-    expect(validateScheduledWashCron("", true)).not.toBe("");
-    expect(validateScheduledWashCron("04:00", true)).not.toBe("");
-    expect(validateScheduledWashCron("60 4 * * *", true)).not.toBe("");
-    expect(validateScheduledWashCron("0 24 * * *", true)).not.toBe("");
-    expect(validateScheduledWashCron("bad", false)).not.toBe("");
+    expect(validateCronExpression("0 4 * * *", true)).toBe("");
+    expect(validateCronExpression("30 5 * * 0", true)).toBe("");
+    expect(validateCronExpression("0 */6 * * *", false)).toBe("");
+    expect(validateCronExpression("", false)).toBe("");
+    expect(validateCronExpression("", true)).not.toBe("");
+    expect(validateCronExpression("04:00", true)).not.toBe("");
+    expect(validateCronExpression("60 4 * * *", true)).not.toBe("");
+    expect(validateCronExpression("0 24 * * *", true)).not.toBe("");
+    expect(validateCronExpression("bad", false)).not.toBe("");
   });
+});
+
+describe("元数据设置中的媒体库元数据补全", () => {
+  it("开启后展示 Cron 检查时间，非法值禁用保存，合法值与 TMDB 配置一起保存", async () => {
+    const { getScraperSpy, setScraperSpy } = mockSettingsAPI();
+
+    renderSettings();
+    await waitFor(() => expect(getScraperSpy).toHaveBeenCalledTimes(1));
+
+    activateTab("元数据设置");
+
+    const enableSwitch = await screen.findByRole("switch", {
+      name: "缺失元数据补全",
+    });
+    expect(screen.queryByLabelText("检查时间")).toBeNull();
+
+    fireEvent.click(enableSwitch);
+    const cronInput = screen.getByLabelText("检查时间") as HTMLInputElement;
+    expect(cronInput.value).toBe("0 1 * * *");
+    expect(
+      screen.getByRole("button", { name: "待补全任务" })
+    ).toBeTruthy();
+
+    const saveButton = screen.getByRole("button", {
+      name: "保存元数据设置",
+    }) as HTMLButtonElement;
+    fireEvent.change(cronInput, { target: { value: "04:00" } });
+    expect(saveButton.disabled).toBe(true);
+
+    fireEvent.change(cronInput, { target: { value: "30 3 * * *" } });
+    expect(saveButton.disabled).toBe(false);
+
+    getScraperSpy.mockResolvedValueOnce({ enable: true, checkCron: "30 3 * * *" });
+    await act(async () => {
+      fireEvent.click(saveButton);
+    });
+
+    expect(setScraperSpy).toHaveBeenCalledWith({
+      enable: true,
+      checkCron: "30 3 * * *",
+    });
+    expect(configAPI.setTMDBConfig).toHaveBeenCalledWith({
+      tmdbToken: "token",
+      alternateURL: false,
+    });
+  });
+});
+
+it("说明已读后仍可从顶部更新弹窗定位旧检查时间，保存后刷新待办", async () => {
+  const { getScraperSpy, setScraperSpy } = mockSettingsAPI();
+  getScraperSpy.mockResolvedValue({ enable: true, checkCron: "0 1 * * *" });
+  const data: UpgradeStatus = {
+    currentVersion: "v1.2.6",
+    releases: [{ version: "v1.2.6", features: ["支持 Cron 检查时间"], unread: false }],
+    pendingActions: [{ kind: "scraper-check-cron", previousIntervalHours: 8, checkCron: "0 1 * * *" }],
+  };
+  vi.spyOn(upgradeAPI, "get").mockResolvedValue(data);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <MemoryRouter initialEntries={["/settings"]}>
+      <QueryClientProvider client={client}>
+        <header><UpgradeDialog /></header>
+        <SettingsCenter />
+      </QueryClientProvider>
+    </MemoryRouter>
+  );
+  expect(screen.queryByRole("tab", { name: "版本与更新" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "版本与更新" }));
+  expect(await screen.findByText("支持 Cron 检查时间")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "标记为已读" })).toBeNull();
+  fireEvent.click(screen.getByRole("link", { name: "设置检查时间" }));
+  const input = await screen.findByLabelText("检查时间");
+  await waitFor(() => expect(document.activeElement).toBe(input));
+  fireEvent.change(input, { target: { value: "0 7 * * *" } });
+  vi.mocked(upgradeAPI.get).mockResolvedValue({ ...data, pendingActions: [] });
+  fireEvent.click(screen.getByRole("button", { name: "保存元数据设置" }));
+  await waitFor(() => expect(setScraperSpy).toHaveBeenCalledWith({ enable: true, checkCron: "0 7 * * *" }));
+  fireEvent.click(screen.getByRole("button", { name: "版本与更新" }));
+  await screen.findByRole("dialog", { name: "版本更新" });
+  await waitFor(() => expect(screen.queryByRole("link", { name: "设置检查时间" })).toBeNull());
+  expect(screen.getByText("支持 Cron 检查时间")).toBeTruthy();
 });
 
 describe("自动洗版设置与手动洗版弹窗", () => {
@@ -226,7 +327,7 @@ describe("自动洗版设置与手动洗版弹窗", () => {
       wash: {},
     });
 
-    render(<SettingsCenter />);
+    renderSettings();
     await waitFor(() => expect(getSubscriptionSpy).toHaveBeenCalledTimes(1));
 
     activateTab("订阅设置");
@@ -352,7 +453,7 @@ describe("自动洗版设置与手动洗版弹窗", () => {
         failures: [],
       });
 
-    render(<SettingsCenter />);
+    renderSettings();
     await waitFor(() => expect(getSubscriptionSpy).toHaveBeenCalledTimes(1));
 
     activateTab("订阅设置");
@@ -476,7 +577,7 @@ describe("自动洗版设置与手动洗版弹窗", () => {
         ],
       });
 
-    render(<SettingsCenter />);
+    renderSettings();
     await waitFor(() => expect(getSubscriptionSpy).toHaveBeenCalledTimes(1));
 
     activateTab("订阅设置");
@@ -552,7 +653,7 @@ describe("自动洗版设置与手动洗版弹窗", () => {
       failures: [],
     });
 
-    render(<SettingsCenter />);
+    renderSettings();
     await waitFor(() => expect(getSubscriptionSpy).toHaveBeenCalledTimes(1));
 
     activateTab("订阅设置");
@@ -662,7 +763,7 @@ describe("自动洗版设置与手动洗版弹窗", () => {
       },
     });
 
-    render(<SettingsCenter />);
+    renderSettings();
     await waitFor(() => expect(getNoticeSpy).toHaveBeenCalledTimes(1));
 
     activateTab("通知设置");
@@ -780,7 +881,7 @@ describe("自动洗版设置与手动洗版弹窗", () => {
       },
     });
 
-    render(<SettingsCenter />);
+    renderSettings();
     await waitFor(() => expect(getNoticeSpy).toHaveBeenCalledTimes(1));
 
     activateTab("通知设置");
