@@ -30,3 +30,7 @@ func (e *Empty) NoticeSubscriptionTransferred(ctx context.Context, req NoticeSub
 func (e *Empty) NoticeTaskTransferred(ctx context.Context, req NoticeTaskTransferredReq) error {
 	return ErrNofierNotSet
 }
+
+func (e *Empty) NoticeWashed(ctx context.Context, req NoticeWashedReq) error {
+	return ErrNofierNotSet
+}

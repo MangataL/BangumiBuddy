@@ -46,6 +46,9 @@ type TorrentOperator interface {
 	// filter 可以指定过滤条件，如状态、番剧名等
 	List(ctx context.Context, filter TorrentFilter) ([]Torrent, int, error)
 
+	// CountSubscriptionTorrents 统计指定订阅的种子数量，排除磁力任务。
+	CountSubscriptionTorrents(ctx context.Context, subscriptionIDs []string) (map[string]int, error)
+
 	// Delete 删除种子文件
 	Delete(ctx context.Context, hash string) error
 

@@ -45,6 +45,7 @@ type NoticePoints struct {
 	SubscriptionUpdated *bool `mapstructure:"subscription_updated" json:"subscriptionUpdated"`
 	Downloaded          *bool `mapstructure:"downloaded" json:"downloaded"`
 	Transferred         *bool `mapstructure:"transferred" json:"transferred" default:"true"`
+	Washed              *bool `mapstructure:"washed" json:"washed" default:"true"`
 	Error               *bool `mapstructure:"error" json:"error" default:"true"`
 }
 
@@ -127,6 +128,26 @@ func (a *Adapter) NoticeTaskTransferred(ctx context.Context, req notice.NoticeTa
 		return nil
 	}
 	return notifier.NoticeTaskTransferred(ctx, req)
+}
+
+func shouldNotifyWashed(points NoticePoints, req notice.NoticeWashedReq) bool {
+	washedEnabled := points.Washed == nil || *points.Washed
+	errorEnabled := points.Error != nil && *points.Error
+	if req.Error == nil {
+		return washedEnabled
+	}
+	if len(req.Deleted) == 0 {
+		return errorEnabled
+	}
+	return washedEnabled || errorEnabled
+}
+
+func (a *Adapter) NoticeWashed(ctx context.Context, req notice.NoticeWashedReq) error {
+	config, notifier := a.snapshot()
+	if !config.Enabled || !shouldNotifyWashed(config.NoticePoints, req) {
+		return nil
+	}
+	return notifier.NoticeWashed(ctx, req)
 }
 
 func (a *Adapter) snapshot() (Config, notice.Notifier) {

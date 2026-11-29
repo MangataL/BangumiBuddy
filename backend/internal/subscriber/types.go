@@ -90,6 +90,7 @@ type ListBangumiReq struct {
 	Name            string   `json:"name" form:"name,omitempty"`                        // 番剧名称，精确搜索
 	Season          int      `json:"season" form:"season,omitempty"`                    // 季数
 	SubscriptionIDs []string `json:"subscriptionIDs" form:"subscription_ids,omitempty"` // 订阅ID
+	SummaryOnly     bool     `json:"-" form:"-"`                                        // 只返回订阅 ID、番名、季、启用状态、字幕组和优先级
 }
 
 // UpdateSubscribeReq 更新订阅请求

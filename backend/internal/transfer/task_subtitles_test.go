@@ -133,7 +133,7 @@ func TestMagnetTaskMissingFonts(t *testing.T) {
 				fontSubsetter: ass.NewSubsetter(global, ass.FontSubsetterConfig{GenerateNewFile: true}),
 				magnetManager: taskManagerStub{task: task}, notifier: captured, transferFiles: registry, torrentOperator: operator,
 			}
-			err = tr.transferTorrent(ctx, torrent)
+			err = tr.transferTorrent(ctx, torrent, true)
 			contents, readErr := os.ReadDir(library)
 			require.NoError(t, readErr)
 			if mode == "strict" {

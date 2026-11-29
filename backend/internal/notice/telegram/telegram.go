@@ -266,3 +266,33 @@ func (t *notifier) NoticeTaskTransferred(ctx context.Context, req notice.NoticeT
 	}
 	return nil
 }
+
+func washHeaderEmoji(req notice.NoticeWashedReq) string {
+	switch {
+	case len(req.Deleted) == 0 && req.Error != nil:
+		return "❌"
+	case len(req.Deleted) > 0 && req.Error != nil:
+		return "⚠️"
+	default:
+		return "🧹"
+	}
+}
+
+func formatWashedMessage(req notice.NoticeWashedReq) string {
+	header := fmt.Sprintf("%s %s", washHeaderEmoji(req), notice.FormatWashTitle(req))
+	body := notice.FormatWashPlainText(req, "第%d季", "⚠️ 错误详情:\n")
+	return fmt.Sprintf("%s\n\n%s", header, body)
+}
+
+func (t *notifier) NoticeWashed(ctx context.Context, req notice.NoticeWashedReq) error {
+	if err := t.init(); err != nil {
+		return err
+	}
+	text := formatWashedMessage(req)
+	for _, part := range notice.SplitMessage(text, 4096, utf16.RuneLen) {
+		if _, err := t.bot.Send(tgbotapi.NewMessage(t.cfg.ChatID, part)); err != nil {
+			return fmt.Errorf("发送洗版通知失败: %w", err)
+		}
+	}
+	return nil
+}

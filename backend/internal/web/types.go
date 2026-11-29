@@ -8,15 +8,16 @@ import (
 )
 
 type BangumiBase struct {
-	BangumiName   string                    `json:"bangumiName"`
-	Season        int                       `json:"season"`
-	PosterURL     string                    `json:"posterURL"`
-	BackdropURL   string                    `json:"backdropURL"`
-	Overview      string                    `json:"overview"`
-	Genres        string                    `json:"genres"`
-	AirWeekday    time.Weekday              `json:"airWeekday"`
-	ReleaseGroups []ReleaseGroupSubsription `json:"releaseGroups"`
-	CreatedAt     time.Time                 `json:"-"`
+	BangumiName          string                    `json:"bangumiName"`
+	Season               int                       `json:"season"`
+	PosterURL            string                    `json:"posterURL"`
+	BackdropURL          string                    `json:"backdropURL"`
+	Overview             string                    `json:"overview"`
+	Genres               string                    `json:"genres"`
+	AirWeekday           time.Weekday              `json:"airWeekday"`
+	ReleaseGroups        []ReleaseGroupSubsription `json:"releaseGroups"`
+	HasDuplicateEpisodes bool                      `json:"hasDuplicateEpisodes"`
+	CreatedAt            time.Time                 `json:"-"`
 }
 
 type ReleaseGroupSubsription struct {
@@ -24,22 +25,77 @@ type ReleaseGroupSubsription struct {
 	ReleaseGroup    string `json:"releaseGroup"`
 	EpisodeTotalNum int    `json:"episodeTotalNum"`
 	LastAirEpisode  int    `json:"lastAirEpisode"`
+	EpisodeOffset   int    `json:"episodeOffset,omitempty"`
 	Priority        int    `json:"priority"`
 	Active          bool   `json:"active"`
 }
 
+type TorrentEffectiveStatus string
+
+const (
+	TorrentEffectiveStatusActive     TorrentEffectiveStatus = "active"
+	TorrentEffectiveStatusPartial    TorrentEffectiveStatus = "partial"
+	TorrentEffectiveStatusSuperseded TorrentEffectiveStatus = "superseded"
+	TorrentEffectiveStatusNone       TorrentEffectiveStatus = "none"
+)
+
 type Torrent struct {
-	Name          string                   `json:"name"`
-	Hash          string                   `json:"hash"`
-	Status        downloader.TorrentStatus `json:"status"`
-	StatusDetail  string                   `json:"statusDetail"`
-	DownloadSpeed int64                    `json:"downloadSpeed"`
-	Progress      float64                  `json:"progress"`
-	RSSGUID       string                   `json:"rssGUID"`
-	CreatedAt     time.Time                `json:"createdAt"`
-	Collection    bool                     `json:"collection"`
-	Season        int                      `json:"season"`
-	Episode       int                      `json:"episode"`
+	Name               string                   `json:"name"`
+	Hash               string                   `json:"hash"`
+	Status             downloader.TorrentStatus `json:"status"`
+	StatusDetail       string                   `json:"statusDetail"`
+	DownloadSpeed      int64                    `json:"downloadSpeed"`
+	Progress           float64                  `json:"progress"`
+	RSSGUID            string                   `json:"rssGUID"`
+	CreatedAt          time.Time                `json:"createdAt"`
+	Collection         bool                     `json:"collection"`
+	Season             int                      `json:"season"`
+	Episode            int                      `json:"episode"`
+	EffectiveStatus    TorrentEffectiveStatus   `json:"effectiveStatus,omitempty"`
+	ActiveReleaseGroup string                   `json:"activeReleaseGroup,omitempty"`
+	Duplicated         bool                     `json:"duplicated,omitempty"`
+}
+
+type EpisodeFileStatus string
+
+const (
+	EpisodeFileStatusActive        EpisodeFileStatus = "active"
+	EpisodeFileStatusSuperseded    EpisodeFileStatus = "superseded"
+	EpisodeFileStatusUntransferred EpisodeFileStatus = "untransferred"
+	EpisodeFileStatusDownloading   EpisodeFileStatus = "downloading"
+	EpisodeFileStatusDownloaded    EpisodeFileStatus = "downloaded"
+	EpisodeFileStatusError         EpisodeFileStatus = "error"
+)
+
+type EpisodeFile struct {
+	SubscriptionID  string                   `json:"subscriptionID"`
+	ReleaseGroup    string                   `json:"releaseGroup"`
+	Priority        int                      `json:"priority"`
+	TorrentHash     string                   `json:"torrentHash"`
+	TorrentName     string                   `json:"torrentName"`
+	RSSGUID         string                   `json:"rssGUID"`
+	Collection      bool                     `json:"collection"`
+	FileName        string                   `json:"fileName"`
+	LinkName        string                   `json:"linkName,omitempty"`
+	TorrentStatus   downloader.TorrentStatus `json:"torrentStatus"`
+	EffectiveStatus EpisodeFileStatus        `json:"effectiveStatus"`
+	CreatedAt       time.Time                `json:"createdAt"`
+}
+
+type BangumiEpisode struct {
+	Episode            int           `json:"episode"`
+	Season             int           `json:"season"`
+	Duplicated         bool          `json:"duplicated"`
+	ActiveReleaseGroup string        `json:"activeReleaseGroup,omitempty"`
+	Files              []EpisodeFile `json:"files"`
+}
+
+type BangumiEpisodesResp struct {
+	BangumiName           string                    `json:"bangumiName"`
+	Season                int                       `json:"season"`
+	ReleaseGroups         []ReleaseGroupSubsription `json:"releaseGroups"`
+	DuplicateEpisodeCount int                       `json:"duplicateEpisodeCount"`
+	Episodes              []BangumiEpisode          `json:"episodes"`
 }
 
 type File struct {

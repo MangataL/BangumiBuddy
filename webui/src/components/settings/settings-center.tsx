@@ -39,21 +39,30 @@ import {
 import { useToast } from "@/hooks/useToast";
 import {
   configAPI,
+  DEFAULT_SCHEDULED_WASH_CRON,
+  DEFAULT_WASH_CONFIG,
+  normalizeNoticeConfig,
+  normalizeSubscriptionConfig,
+  normalizeWashConfig,
   type DownloaderConfig,
   type DownloadManagerConfig,
   type TMDBConfig,
   type SubscriptionConfig,
+  type WashConfig,
   type DiscoveryConfig,
   type NetworkConfig,
   type TransferConfig,
   type NoticeConfig,
-  type SubtitleOperatorConfig,
   type FontMetaSetStats,
 } from "@/api/config";
 import { MatchInput } from "@/components/common/match-input";
 import { Switch } from "@/components/ui/switch";
 import { PasswordInput } from "../common/password-input";
 import { ToolsSettings } from "./tools-settings";
+import {
+  WashSettingsSection,
+  validateScheduledWashCron,
+} from "./wash-settings-section";
 import { extractErrorMessage } from "@/utils/error";
 
 const mikanHostOptions = [
@@ -138,6 +147,9 @@ export default function SettingsCenter() {
       excludeRegs: [],
       autoStop: false,
     });
+  const [washConfig, setWashConfig] = useState<WashConfig>({
+    ...DEFAULT_WASH_CONFIG,
+  });
   const [discoveryConfig, setDiscoveryConfig] = useState<DiscoveryConfig>({
     mikanHost: "mikanani.me",
   });
@@ -155,6 +167,7 @@ export default function SettingsCenter() {
   // 订阅设置表单验证
   const [subscriptionErrors, setSubscriptionErrors] = useState({
     rssCheckInterval: "",
+    scheduledWashCron: "",
   });
 
   // 网络设置表单验证
@@ -216,9 +229,10 @@ export default function SettingsCenter() {
       autoSave: true,
     },
     noticePoints: {
-      subscriptionUpdated: true,
-      downloaded: true,
+      subscriptionUpdated: false,
+      downloaded: false,
       transferred: true,
+      washed: true,
       error: true,
     },
   });
@@ -333,6 +347,29 @@ export default function SettingsCenter() {
       ...prev,
       [field]: value,
     }));
+  };
+
+  const updateWashConfig = <K extends keyof WashConfig>(
+    field: K,
+    value: WashConfig[K]
+  ) => {
+    const nextWash: WashConfig = {
+      ...washConfig,
+      [field]: value,
+    };
+    if (
+      field === "scheduledWashCron" ||
+      field === "enableScheduledGroupWash"
+    ) {
+      setSubscriptionErrors((prev) => ({
+        ...prev,
+        scheduledWashCron: validateScheduledWashCron(
+          nextWash.scheduledWashCron,
+          nextWash.enableScheduledGroupWash
+        ),
+      }));
+    }
+    setWashConfig(nextWash);
   };
 
   const updateDiscoveryConfig = (
@@ -629,6 +666,7 @@ export default function SettingsCenter() {
         manager,
         tmdb,
         subscription,
+        wash,
         discovery,
         network,
         transfer,
@@ -638,32 +676,39 @@ export default function SettingsCenter() {
           configAPI.getDownloadManagerConfig(),
           configAPI.getTMDBConfig(),
           configAPI.getSubscriptionConfig(),
+          configAPI.getWashConfig(),
           configAPI.getDiscoveryConfig(),
           configAPI.getNetworkConfig(),
           configAPI.getTransferConfig(),
           configAPI.getNoticeConfig(),
         ]);
 
+      const normalizedSubscription = normalizeSubscriptionConfig(subscription);
+      const normalizedWash = normalizeWashConfig(wash);
+      const normalizedNotice = normalizeNoticeConfig(notice);
+
       setDownloaderConfig(downloader);
       setDownloadManagerConfig(manager);
       setTmdbConfig(tmdb);
-      setSubscriptionConfig(subscription);
+      setSubscriptionConfig(normalizedSubscription);
+      setWashConfig(normalizedWash);
       setDiscoveryConfig(discovery);
       setMikanHostSelection(getMikanHostSelection(discovery.mikanHost));
       setNetworkConfig(network);
       setTransferConfig(transfer);
-      setNoticeConfig(notice);
+      setNoticeConfig(normalizedNotice);
 
       // 初始验证所有表单字段
       validateInitialFields(
         downloader,
         manager,
         tmdb,
-        subscription,
+        normalizedSubscription,
+        normalizedWash,
         discovery,
         network,
         transfer,
-        notice
+        normalizedNotice
       );
     } catch (error) {
       const desc = extractErrorMessage(error);
@@ -681,6 +726,7 @@ export default function SettingsCenter() {
     manager: DownloadManagerConfig,
     tmdb: TMDBConfig,
     subscription: SubscriptionConfig,
+    wash: WashConfig,
     discovery: DiscoveryConfig,
     network: NetworkConfig,
     transfer: TransferConfig,
@@ -701,6 +747,13 @@ export default function SettingsCenter() {
       "rssCheckInterval",
       subscription.rssCheckInterval
     );
+    setSubscriptionErrors((prev) => ({
+      ...prev,
+      scheduledWashCron: validateScheduledWashCron(
+        wash.scheduledWashCron,
+        wash.enableScheduledGroupWash
+      ),
+    }));
     validateMikanHost(discovery.mikanHost);
     validateNetworkConfig(network);
 
@@ -813,11 +866,39 @@ export default function SettingsCenter() {
           const newTmdbConfig = await configAPI.getTMDBConfig();
           setTmdbConfig(newTmdbConfig);
           break;
-        case "subscription":
+        case "subscription": {
+          const intervalOK = validateSubscriptionField(
+            "rssCheckInterval",
+            subscriptionConfig.rssCheckInterval
+          );
+          const washCronError = validateScheduledWashCron(
+            washConfig.scheduledWashCron,
+            washConfig.enableScheduledGroupWash
+          );
+          setSubscriptionErrors((prev) => ({
+            ...prev,
+            scheduledWashCron: washCronError,
+          }));
+          if (!intervalOK || washCronError) return;
+
+          const washPayload: WashConfig = {
+            ...washConfig,
+            scheduledWashCron:
+              washConfig.scheduledWashCron.trim() ||
+              DEFAULT_SCHEDULED_WASH_CRON,
+          };
           await configAPI.setSubscriptionConfig(subscriptionConfig);
-          const newSubscriptionConfig = await configAPI.getSubscriptionConfig();
-          setSubscriptionConfig(newSubscriptionConfig);
+          await configAPI.setWashConfig(washPayload);
+          const [newSubscriptionConfig, newWashConfig] = await Promise.all([
+            configAPI.getSubscriptionConfig(),
+            configAPI.getWashConfig(),
+          ]);
+          setSubscriptionConfig(
+            normalizeSubscriptionConfig(newSubscriptionConfig)
+          );
+          setWashConfig(normalizeWashConfig(newWashConfig));
           break;
+        }
         case "network":
           if (!validateMikanHost(discoveryConfig.mikanHost)) return;
           if (!validateNetworkConfig()) return;
@@ -839,7 +920,7 @@ export default function SettingsCenter() {
         case "notice":
           await configAPI.setNoticeConfig(noticeConfig);
           const newNoticeConfig = await configAPI.getNoticeConfig();
-          setNoticeConfig(newNoticeConfig);
+          setNoticeConfig(normalizeNoticeConfig(newNoticeConfig));
           break;
       }
 
@@ -1337,6 +1418,12 @@ export default function SettingsCenter() {
                     excludeRegs: items,
                   }))
                 }
+              />
+
+              <WashSettingsSection
+                washConfig={washConfig}
+                scheduledWashCronError={subscriptionErrors.scheduledWashCron}
+                onUpdateWashConfig={updateWashConfig}
               />
 
               <Button
@@ -2454,6 +2541,7 @@ export default function SettingsCenter() {
                             <p>番剧更新: 当发现新剧集时通知</p>
                             <p>下载完成: 当下载任务完成时通知</p>
                             <p>转移媒体库: 当文件成功转移到媒体库时通知</p>
+                            <p>自动洗版: 当自动洗版执行清理或出错时通知</p>
                             <p>异常通知: 当系统发生错误时通知</p>
                           </HybridTooltipContent>
                         </HybridTooltip>
@@ -2497,6 +2585,19 @@ export default function SettingsCenter() {
                           checked={noticeConfig.noticePoints.transferred}
                           onCheckedChange={(checked) =>
                             updateNoticePoints("transferred", checked)
+                          }
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between">
+                        <Label htmlFor="notice-washed" className="flex-1">
+                          自动洗版
+                        </Label>
+                        <Switch
+                          id="notice-washed"
+                          checked={noticeConfig.noticePoints.washed}
+                          onCheckedChange={(checked) =>
+                            updateNoticePoints("washed", checked)
                           }
                         />
                       </div>

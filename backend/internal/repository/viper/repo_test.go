@@ -126,3 +126,33 @@ func TestRepo_SetComponentConfig_ConcurrentAccess(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestRepo_LegacyConfigDefaults(t *testing.T) {
+	tmpFile := filepath.Join(t.TempDir(), "config.yaml")
+	legacyYAML := `subscriber:
+  rss_check_interval: 15
+  auto_stop: true
+notice:
+  enabled: true
+  type: bark
+  notice_points:
+    transferred: true
+    error: true
+`
+	require.NoError(t, os.WriteFile(tmpFile, []byte(legacyYAML), 0644))
+
+	repo, err := NewRepo(tmpFile)
+	require.NoError(t, err)
+
+	washCfg, err := repo.GetWashConfig()
+	require.NoError(t, err)
+	assert.Equal(t, "0 4 * * *", washCfg.ScheduledWashCron)
+	assert.False(t, washCfg.EnablePriorityEpisodeWash)
+	assert.False(t, washCfg.EnableScheduledGroupWash)
+	assert.False(t, washCfg.EnableSameGroupVersionWash)
+
+	noticeCfg, err := repo.GetNoticeConfig()
+	require.NoError(t, err)
+	require.NotNil(t, noticeCfg.NoticePoints.Washed)
+	assert.True(t, *noticeCfg.NoticePoints.Washed)
+}

@@ -20,6 +20,7 @@ import {
   CircleX,
   CircleArrowRight,
   Sparkles,
+  LayoutGrid,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -41,12 +42,14 @@ import { cn } from "@/lib/utils";
 import subscriptionAPI, {
   type Bangumi,
   type BangumiBase,
+  type BangumiEpisodesResp,
   type RSSMatch,
   type TorrentFile,
   ReleaseGroupSubscription,
   type Torrent,
   TorrentStatusSet,
 } from "@/api/subscription";
+import { EpisodeOverviewPanel } from "./episode-overview-panel";
 import { MatchInput } from "../common/match-input";
 import { EpisodePositionInput } from "./episode-position-input";
 import { extractErrorMessage } from "@/utils/error";
@@ -120,7 +123,20 @@ export function SubscriptionDetailDialog({
   const [subscriptionID, setSubscriptionID] = useState(selectedSubscriptionID);
   const [selectedItems, setSelectedItems] = useState<string[]>([]);
   const [configLoaded, setConfigLoaded] = useState(false);
-  const [showDeleteDialog, setShowDeleteDialog] = useState(false);
+  const [viewMode, setViewMode] = useState<"group" | "overview">("group");
+  const [episodesData, setEpisodesData] =
+    useState<BangumiEpisodesResp | null>(null);
+  const [episodesLoading, setEpisodesLoading] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<{
+    subscriptionID: string;
+    releaseGroup: string;
+  } | null>(null);
+  const [deleteFilesChecked, setDeleteFilesChecked] = useState(false);
+  const [collectionDeleteTarget, setCollectionDeleteTarget] = useState<{
+    name: string;
+    hash: string;
+    deleteSourceFile: boolean;
+  } | null>(null);
   const [curReleaseGroups, setCurReleaseGroups] =
     useState(bangumi.releaseGroups);
   const [torrents, setTorrents] = useState<Torrent[]>([]);
@@ -239,6 +255,7 @@ export function SubscriptionDetailDialog({
         // 如果有新的已转移种子，更新番剧信息和字幕组信息
         if (hasNewTransferred) {
           updateReleaseGroups(subscriptionID);
+          fetchEpisodesOverview(subscriptionID);
         }
 
         // 否则，保持现有的 DOM 结构，只更新变化的数据
@@ -253,6 +270,9 @@ export function SubscriptionDetailDialog({
               progress: newTorrent.progress,
               downloadSpeed: newTorrent.downloadSpeed,
               statusDetail: newTorrent.statusDetail,
+              effectiveStatus: newTorrent.effectiveStatus,
+              activeReleaseGroup: newTorrent.activeReleaseGroup,
+              duplicated: newTorrent.duplicated,
             };
           }
           return newTorrent;
@@ -269,9 +289,40 @@ export function SubscriptionDetailDialog({
     }
   };
 
+  const fetchEpisodesOverview = async (
+    targetSubID: string = subscriptionID
+  ) => {
+    if (!targetSubID) return;
+    try {
+      setEpisodesLoading(true);
+      const data = await subscriptionAPI.getBangumiEpisodes(targetSubID);
+      setEpisodesData(data);
+      if (data.releaseGroups && data.releaseGroups.length > 0) {
+        setCurReleaseGroups(data.releaseGroups);
+      }
+      if (data.releaseGroups && data.releaseGroups.length < 2) {
+        setViewMode("group");
+      }
+    } catch (error) {
+      console.error("Failed to fetch episodes overview:", error);
+    } finally {
+      setEpisodesLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (selectedSubscriptionID) {
+      fetchEpisodesOverview(selectedSubscriptionID);
+    }
+  }, [selectedSubscriptionID]);
+
   // 修改定时器相关的 useEffect
   useEffect(() => {
     clearRefreshTimer();
+
+    if (viewMode === "overview") {
+      return () => clearRefreshTimer();
+    }
 
     // 立即加载一次数据
     loadTabData();
@@ -284,19 +335,25 @@ export function SubscriptionDetailDialog({
     }
 
     return () => clearRefreshTimer();
-  }, [activeTab, subscriptionID]);
+  }, [activeTab, subscriptionID, viewMode]);
 
   // 内部处理字幕组选择
   const handleReleaseGroupClick = (
     groupName: string,
-    subscriptionID: string,
+    nextSubscriptionID: string,
     e: React.MouseEvent
   ) => {
     e.stopPropagation();
+    const isSameGroup =
+      nextSubscriptionID === subscriptionID && selectedSubGroup === groupName;
+    setViewMode("group");
+    if (isSameGroup) {
+      return;
+    }
     setRssMatches([]);
     setLoading(true);
     setSelectedSubGroup(groupName);
-    setSubscriptionID(subscriptionID);
+    setSubscriptionID(nextSubscriptionID);
     setConfigLoaded(false);
   };
 
@@ -421,8 +478,12 @@ export function SubscriptionDetailDialog({
         title: "文件转移重试",
         description: "已重新转移文件",
       });
-      // 重新加载文件列表
-      loadTabData();
+      if (viewMode === "overview") {
+        await fetchEpisodesOverview(subscriptionID);
+      } else {
+        loadTabData();
+        fetchEpisodesOverview(subscriptionID);
+      }
     } catch (error) {
       const description = extractErrorMessage(error);
       toast({
@@ -446,8 +507,12 @@ export function SubscriptionDetailDialog({
           deleteSourceFile ? "源文件和媒体文件" : "媒体文件"
         }`,
       });
-      // 重新加载文件列表
-      loadTabData();
+      if (viewMode === "overview") {
+        await fetchEpisodesOverview(subscriptionID);
+      } else {
+        loadTabData();
+        fetchEpisodesOverview(subscriptionID);
+      }
     } catch (error) {
       toast({
         title: "文件删除失败",
@@ -455,6 +520,19 @@ export function SubscriptionDetailDialog({
         variant: "destructive",
       });
     }
+  };
+
+  const requestDeleteFile = (
+    name: string,
+    hash: string,
+    deleteSourceFile: boolean,
+    isCollection: boolean
+  ) => {
+    if (isCollection) {
+      setCollectionDeleteTarget({ name, hash, deleteSourceFile });
+      return;
+    }
+    handleDeleteFile(name, hash, deleteSourceFile);
   };
 
   // 添加格式化下载速度的函数
@@ -539,30 +617,66 @@ export function SubscriptionDetailDialog({
     }
   };
 
+  const openDeleteSubscriptionDialog = (
+    targetID: string,
+    targetGroupName: string
+  ) => {
+    setDeleteFilesChecked(false);
+    setDeleteTarget({
+      subscriptionID: targetID,
+      releaseGroup: targetGroupName,
+    });
+  };
+
   // 处理删除订阅
   const handleDeleteSubscription = async (
-    id: string = subscriptionID,
+    targetID: string,
+    targetGroupName: string,
     shouldDeleteFiles: boolean = false
   ) => {
-    if (!id || !selectedSubGroup || !bangumiDetails || !curReleaseGroups)
-      return;
+    if (!targetID) return;
 
     setLoading(true);
     try {
-      await subscriptionAPI.deleteSubscription(id, shouldDeleteFiles);
+      await subscriptionAPI.deleteSubscription(targetID, shouldDeleteFiles);
 
-      // 显示成功消息
       toast({
         title: "删除成功",
-        description: `已删除 ${bangumiDetails.name} 的 ${selectedSubGroup} 订阅`,
+        description: `已删除 ${
+          bangumiDetails?.name || bangumi.bangumiName
+        } 的 ${targetGroupName} 订阅`,
       });
-      // 关闭删除确认对话框
-      setShowDeleteDialog(false);
+      setDeleteTarget(null);
 
-      updateReleaseGroups(subscriptionID);
-      if (curReleaseGroups.length !== 0) {
-        setSubscriptionID(curReleaseGroups[0].subscriptionID);
+      const bangumiBases = await subscriptionAPI.listBangumisBase({
+        name: bangumiDetails?.name || bangumi.bangumiName,
+        season: bangumiDetails?.season ?? bangumi.season,
+      });
+      if (
+        bangumiBases.length === 0 ||
+        bangumiBases[0].releaseGroups.length === 0
+      ) {
+        onClose();
+        return;
+      }
+
+      const remainingGroups = bangumiBases[0].releaseGroups;
+      setCurReleaseGroups(remainingGroups);
+
+      let nextSubID = subscriptionID;
+      if (targetID === subscriptionID) {
+        const nextGroup = remainingGroups[0];
+        nextSubID = nextGroup.subscriptionID;
+        setSubscriptionID(nextGroup.subscriptionID);
+        setSelectedSubGroup(nextGroup.releaseGroup);
         setConfigLoaded(false);
+      }
+
+      if (remainingGroups.length < 2) {
+        setEpisodesData(null);
+        setViewMode("group");
+      } else {
+        await fetchEpisodesOverview(nextSubID);
       }
     } catch (error) {
       const description = extractErrorMessage(error);
@@ -571,90 +685,10 @@ export function SubscriptionDetailDialog({
         description: description,
         variant: "destructive",
       });
-      setShowDeleteDialog(false);
+      setDeleteTarget(null);
     } finally {
       setLoading(false);
     }
-  };
-
-  // 删除确认对话框
-  const DeleteConfirmDialog = () => {
-    // 使用 ref 替代 state 避免重渲染
-    const deleteFilesRef = useRef(false);
-    // 添加一个状态钩子来强制重新渲染
-    const [, forceUpdate] = useState({});
-
-    // 强制组件更新的辅助函数
-    const forceRender = () => forceUpdate({});
-
-    return (
-      <AlertDialog
-        open={showDeleteDialog}
-        onOpenChange={(open) => {
-          if (!loading) {
-            setShowDeleteDialog(open);
-          }
-        }}
-      >
-        <AlertDialogContent
-          onClick={(e) => e.stopPropagation()}
-          className="w-[95vw] max-w-md p-4 md:p-6"
-        >
-          <AlertDialogHeader>
-            <AlertDialogTitle className="text-lg md:text-xl">
-              确认删除订阅
-            </AlertDialogTitle>
-            <AlertDialogDescription className="text-sm mt-2 break-words">
-              你确定要删除{" "}
-              <strong className="break-all">{selectedSubGroup}</strong>{" "}
-              订阅吗？此操作无法撤销。
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-
-          <div
-            className="flex items-center space-x-2 py-4"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <Checkbox
-              id="delete-files-option"
-              checked={deleteFilesRef.current}
-              onCheckedChange={(checked) => {
-                deleteFilesRef.current = checked as boolean;
-                // 强制重新渲染复选框
-                forceRender();
-              }}
-            />
-            <div
-              className="cursor-pointer select-none text-sm"
-              onClick={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                deleteFilesRef.current = !deleteFilesRef.current;
-                forceRender();
-              }}
-            >
-              同时删除已下载的文件
-            </div>
-          </div>
-
-          <AlertDialogFooter className="flex-col space-y-2 sm:space-y-0 sm:flex-row">
-            <AlertDialogCancel className="mt-2 sm:mt-0" disabled={loading}>
-              取消
-            </AlertDialogCancel>
-            <AlertDialogAction
-              onClick={() =>
-                handleDeleteSubscription(subscriptionID, deleteFilesRef.current)
-              }
-              disabled={loading}
-              className="bg-destructive hover:bg-destructive/90"
-            >
-              {loading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-              确认删除
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-    );
   };
 
   // 文件详情对话框组件
@@ -938,12 +972,17 @@ export function SubscriptionDetailDialog({
                     <Star className="h-4 w-4 text-blue-400" />
                     字幕组
                   </h4>
-                  {selectedSubGroup && (
+                  {viewMode === "group" && selectedSubGroup && (
                     <Button
                       variant="ghost"
                       size="sm"
                       className="text-destructive hover:text-destructive hover:bg-destructive/10 text-xs md:text-sm"
-                      onClick={() => setShowDeleteDialog(true)}
+                      onClick={() =>
+                        openDeleteSubscriptionDialog(
+                          subscriptionID,
+                          selectedSubGroup
+                        )
+                      }
                       disabled={loading}
                     >
                       <Trash2 className="h-3 w-3 md:h-4 md:w-4 mr-1" />
@@ -951,10 +990,10 @@ export function SubscriptionDetailDialog({
                     </Button>
                   )}
                 </div>
-                <div className="flex flex-wrap gap-2 overflow-x-auto pb-2">
-                  {curReleaseGroups.map((group, index) => (
+                <div className="flex flex-wrap items-center gap-2 overflow-x-auto pb-2">
+                  {curReleaseGroups.map((group) => (
                     <button
-                      key={index}
+                      key={group.subscriptionID}
                       onClick={(e) =>
                         handleReleaseGroupClick(
                           group.releaseGroup,
@@ -964,7 +1003,8 @@ export function SubscriptionDetailDialog({
                       }
                       className={cn(
                         "rounded-lg px-3 py-1 text-xs transition-all duration-200",
-                        selectedSubGroup === group.releaseGroup
+                        viewMode === "group" &&
+                          subscriptionID === group.subscriptionID
                           ? group.active
                             ? "bg-primary/20 text-primary border-2 border-primary font-medium shadow-sm"
                             : "bg-white text-gray-700 border-2 border-blue-300 font-medium shadow-sm"
@@ -977,9 +1017,45 @@ export function SubscriptionDetailDialog({
                       {group.episodeTotalNum})
                     </button>
                   ))}
+                  {curReleaseGroups.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => setViewMode("overview")}
+                      className={cn(
+                        "ml-auto inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs transition-all duration-200",
+                        viewMode === "overview"
+                          ? "bg-primary/20 text-primary border-2 border-primary font-medium shadow-sm"
+                          : "bg-muted/50 text-foreground border border-border hover:bg-muted"
+                      )}
+                    >
+                      <LayoutGrid className="h-3.5 w-3.5" />
+                      剧集管理
+                      {(episodesData?.duplicateEpisodeCount ?? 0) > 0 && (
+                        <span
+                          aria-label="存在重复单集"
+                          className="h-2 w-2 rounded-full bg-amber-500"
+                        />
+                      )}
+                    </button>
+                  )}
                 </div>
               </div>
 
+              {viewMode === "overview" ? (
+                <EpisodeOverviewPanel
+                  data={episodesData}
+                  loading={episodesLoading}
+                  releaseGroups={curReleaseGroups}
+                  onDeleteGroup={(group, label) =>
+                    openDeleteSubscriptionDialog(
+                      group.subscriptionID,
+                      label || group.releaseGroup
+                    )
+                  }
+                  onDeleteFile={requestDeleteFile}
+                  onTransferFile={handleRetryTransfer}
+                />
+              ) : (
               <div className="flex w-full">
                 <div className="flex flex-col w-full md:flex-row">
                   <div className="w-full md:w-48 mb-4 md:mb-0 md:mr-6 md:border-r md:pr-6">
@@ -1543,7 +1619,19 @@ export function SubscriptionDetailDialog({
                                       <div className="w-8 h-8 flex items-center justify-center">
                                         <CheckCircle2 className="w-5 h-5 text-green-500" />
                                       </div>
-                                      <span>已处理完成</span>
+                                      <span>已入库生效</span>
+                                    </div>
+                                    <div className="flex items-center gap-3">
+                                      <div className="w-8 h-8 flex items-center justify-center">
+                                        <CheckCircle2 className="w-5 h-5 text-amber-500" />
+                                      </div>
+                                      <span>部分入库（合集部分集数已被覆盖）</span>
+                                    </div>
+                                    <div className="flex items-center gap-3">
+                                      <div className="w-8 h-8 flex items-center justify-center">
+                                        <CircleSlash className="w-5 h-5 text-muted-foreground" />
+                                      </div>
+                                      <span>未生效 / 已被其他字幕组覆盖</span>
                                     </div>
                                     <div className="flex items-center gap-3">
                                       <div className="w-8 h-8 flex items-center justify-center">
@@ -1640,6 +1728,30 @@ export function SubscriptionDetailDialog({
                                                     </Badge>
                                                   )
                                                 )}
+                                                {torrent.duplicated && (
+                                                  <Badge
+                                                    variant="outline"
+                                                    role="button"
+                                                    tabIndex={0}
+                                                    onClick={(e) => {
+                                                      e.stopPropagation();
+                                                      setViewMode("overview");
+                                                    }}
+                                                    onKeyDown={(e) => {
+                                                      if (
+                                                        e.key === "Enter" ||
+                                                        e.key === " "
+                                                      ) {
+                                                        e.preventDefault();
+                                                        e.stopPropagation();
+                                                        setViewMode("overview");
+                                                      }
+                                                    }}
+                                                    className="cursor-pointer bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/30 hover:bg-amber-500/20 px-1.5 py-0 text-xs"
+                                                  >
+                                                    重复
+                                                  </Badge>
+                                                )}
                                               </div>
                                             </div>
                                           </HybridTooltipTrigger>
@@ -1714,18 +1826,61 @@ export function SubscriptionDetailDialog({
                                                 <Button
                                                   variant="ghost"
                                                   size="icon"
+                                                  aria-label={
+                                                    torrent.effectiveStatus ===
+                                                    "superseded"
+                                                      ? torrent.activeReleaseGroup
+                                                        ? `未生效：已由 [${torrent.activeReleaseGroup}] 入库`
+                                                        : "未生效"
+                                                      : torrent.effectiveStatus ===
+                                                        "partial"
+                                                      ? "部分入库"
+                                                      : torrent.effectiveStatus ===
+                                                        "none"
+                                                      ? "未入库"
+                                                      : "已入库"
+                                                  }
                                                   className="w-8 h-8 rounded-full hover:bg-primary/10 group"
                                                   onClick={() => {
                                                     setSelectedTorrent(torrent);
                                                     setShowFileDetails(true);
                                                   }}
                                                 >
-                                                  <CheckCircle2 className="w-5 h-5 text-green-500 group-hover:hidden" />
-                                                  <Eye className="w-5 h-5 text-green-500 hidden group-hover:block" />
+                                                  {torrent.effectiveStatus ===
+                                                    "superseded" ||
+                                                  torrent.effectiveStatus ===
+                                                    "none" ? (
+                                                    <>
+                                                      <CircleSlash className="w-5 h-5 text-muted-foreground group-hover:hidden" />
+                                                      <Eye className="w-5 h-5 text-muted-foreground hidden group-hover:block" />
+                                                    </>
+                                                  ) : torrent.effectiveStatus ===
+                                                    "partial" ? (
+                                                    <>
+                                                      <CheckCircle2 className="w-5 h-5 text-amber-500 group-hover:hidden" />
+                                                      <Eye className="w-5 h-5 text-amber-500 hidden group-hover:block" />
+                                                    </>
+                                                  ) : (
+                                                    <>
+                                                      <CheckCircle2 className="w-5 h-5 text-green-500 group-hover:hidden" />
+                                                      <Eye className="w-5 h-5 text-green-500 hidden group-hover:block" />
+                                                    </>
+                                                  )}
                                                 </Button>
                                               </TooltipTrigger>
                                               <TooltipContent>
-                                                已完成处理，点击查看转移详情
+                                                {torrent.effectiveStatus ===
+                                                "superseded"
+                                                  ? torrent.activeReleaseGroup
+                                                    ? `未生效：已由 [${torrent.activeReleaseGroup}] 入库，点击查看转移详情`
+                                                    : "未生效：已被其他版本覆盖，点击查看转移详情"
+                                                  : torrent.effectiveStatus ===
+                                                    "partial"
+                                                  ? "部分入库（合集），点击查看转移详情"
+                                                  : torrent.effectiveStatus ===
+                                                    "none"
+                                                  ? "未入库（媒体库文件不存在），点击查看转移详情"
+                                                  : "已入库，点击查看转移详情"}
                                               </TooltipContent>
                                             </Tooltip>
                                           </TooltipProvider>
@@ -1793,12 +1948,124 @@ export function SubscriptionDetailDialog({
                   </div>
                 </div>
               </div>
+              )}
             </CardContent>
           </Card>
         </div>
       </div>
 
-      <DeleteConfirmDialog />
+      <AlertDialog
+        open={deleteTarget !== null}
+        onOpenChange={(open) => {
+          if (!loading && !open) {
+            setDeleteTarget(null);
+          }
+        }}
+      >
+        <AlertDialogContent
+          onClick={(e) => e.stopPropagation()}
+          className="w-[95vw] max-w-md p-4 md:p-6"
+        >
+          <AlertDialogHeader>
+            <AlertDialogTitle className="text-lg md:text-xl">
+              确认删除订阅
+            </AlertDialogTitle>
+            <AlertDialogDescription className="text-sm mt-2 break-words">
+              你确定要删除{" "}
+              <strong className="break-all">
+                {deleteTarget?.releaseGroup}
+              </strong>{" "}
+              订阅吗？此操作无法撤销。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+
+          <div
+            className="flex items-center space-x-2 py-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <Checkbox
+              id="delete-files-option"
+              checked={deleteFilesChecked}
+              onCheckedChange={(checked) =>
+                setDeleteFilesChecked(Boolean(checked))
+              }
+            />
+            <div
+              className="cursor-pointer select-none text-sm"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setDeleteFilesChecked((prev) => !prev);
+              }}
+            >
+              同时删除已下载的文件
+            </div>
+          </div>
+
+          <AlertDialogFooter className="flex-col space-y-2 sm:space-y-0 sm:flex-row">
+            <AlertDialogCancel className="mt-2 sm:mt-0" disabled={loading}>
+              取消
+            </AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                if (!deleteTarget) return;
+                handleDeleteSubscription(
+                  deleteTarget.subscriptionID,
+                  deleteTarget.releaseGroup,
+                  deleteFilesChecked
+                );
+              }}
+              disabled={loading}
+              className="bg-destructive hover:bg-destructive/90"
+            >
+              {loading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+              确认删除
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={collectionDeleteTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setCollectionDeleteTarget(null);
+          }
+        }}
+      >
+        <AlertDialogContent
+          onClick={(e) => e.stopPropagation()}
+          className="w-[95vw] max-w-md p-4 md:p-6"
+        >
+          <AlertDialogHeader>
+            <AlertDialogTitle className="text-lg md:text-xl">
+              确认删除合集种子
+            </AlertDialogTitle>
+            <AlertDialogDescription className="text-sm mt-2 break-words">
+              该单集属于合集种子，执行「
+              {collectionDeleteTarget?.deleteSourceFile
+                ? "删除源文件与媒体库文件"
+                : "删除媒体库文件"}
+              」会影响整个合集种子中的所有集数。确定继续吗？
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter className="flex-col space-y-2 sm:space-y-0 sm:flex-row">
+            <AlertDialogCancel className="mt-2 sm:mt-0">取消</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive hover:bg-destructive/90"
+              onClick={() => {
+                if (!collectionDeleteTarget) return;
+                const { name, hash, deleteSourceFile } = collectionDeleteTarget;
+                setCollectionDeleteTarget(null);
+                handleDeleteFile(name, hash, deleteSourceFile);
+              }}
+            >
+              确认删除
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
       <FileDetailsDialog />
     </>
   );

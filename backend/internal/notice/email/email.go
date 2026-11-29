@@ -446,3 +446,86 @@ func (n *notifier) NoticeTaskTransferred(ctx context.Context, req notice.NoticeT
 
 	return n.sendEmail(subject, htmlBody)
 }
+
+func washEmailStatus(req notice.NoticeWashedReq) (subject, statusMsg, statusColor string) {
+	subject = notice.FormatWashTitle(req)
+	switch {
+	case len(req.Deleted) == 0 && req.Error != nil:
+		return subject, "自动洗版失败", "#FF3B30"
+	case len(req.Deleted) > 0 && req.Error != nil:
+		return subject, fmt.Sprintf("已清理 %d 项（存在部分失败）", len(req.Deleted)), "#FF9500"
+	default:
+		return subject, fmt.Sprintf("已清理 %d 项", len(req.Deleted)), "#34C759"
+	}
+}
+
+func buildWashedDetailsHTML(req notice.NoticeWashedReq) string {
+	var details strings.Builder
+	if len(req.Deleted) > 0 {
+		details.WriteString(`<div style="margin-top: 25px; background-color: #F5F9FF; padding: 20px; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.05);">
+			<h3 style="margin-top: 0; margin-bottom: 15px; color: #0A84FF; font-size: 16px;">已清理项目</h3>`)
+		for _, item := range req.Deleted {
+			fmt.Fprintf(&details, `<div style="margin-bottom: 10px; padding: 10px; border-left: 3px solid #34C759; background-color: #ffffff;">
+				<div style="font-size: 13px; color: #333; font-weight: 600;">[%s] %s 第%d季（%s）</div>
+				<code style="display: block; background-color: #f0f0f0; padding: 5px; border-radius: 4px; font-size: 12px; color: #333; word-break: break-all; margin: 6px 0;">%s</code>
+				<div style="font-size: 12px; color: #666;">%s</div>
+			</div>`,
+				html.EscapeString(notice.WashTargetTypeLabel(item.TargetType)),
+				html.EscapeString(item.BangumiName),
+				item.Season,
+				html.EscapeString(item.ReleaseGroup),
+				html.EscapeString(item.TargetName),
+				html.EscapeString(item.Reason),
+			)
+		}
+		details.WriteString(`</div>`)
+	}
+	if req.Error != nil {
+		fmt.Fprintf(&details, `<div style="margin-top: 20px; color: #FF3B30; background-color: #FFEBE9; padding: 15px; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.1);">
+			<strong>错误详情:</strong><div style="white-space: pre-wrap">%s</div>
+		</div>`, html.EscapeString(req.Error.Error()))
+	}
+	return details.String()
+}
+
+func buildWashedEmail(req notice.NoticeWashedReq) (string, string) {
+	subject, statusMsg, statusColor := washEmailStatus(req)
+	htmlBody := fmt.Sprintf(`
+	<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 30px; border-radius: 10px; box-shadow: 0 4px 10px rgba(0,0,0,0.1); background-color: #ffffff;">
+		<div style="text-align: center; margin-bottom: 25px;">
+			<h1 style="color: #0A84FF; margin: 0; font-size: 24px; font-weight: 600;">自动洗版通知</h1>
+			<div style="width: 50px; height: 3px; background-color: #0A84FF; margin: 15px auto;"></div>
+		</div>
+		<table style="width: 100%%; border-collapse: collapse; margin-bottom: 25px;">
+			<tr>
+				<td style="padding: 12px 15px; border-bottom: 1px solid #eaeaea; width: 30%%;"><strong style="color: #555;">洗版模式:</strong></td>
+				<td style="padding: 12px 15px; border-bottom: 1px solid #eaeaea; color: #333;">%s</td>
+			</tr>
+			<tr style="background-color: #f9f9f9;">
+				<td style="padding: 12px 15px; border-bottom: 1px solid #eaeaea;"><strong style="color: #555;">触发方式:</strong></td>
+				<td style="padding: 12px 15px; border-bottom: 1px solid #eaeaea; color: #333;">%s</td>
+			</tr>
+		</table>
+		<div style="margin: 25px 0; text-align: center; background-color: %s; color: white; padding: 15px; border-radius: 8px; box-shadow: 0 2px 5px rgba(0,0,0,0.1);">
+			<strong style="font-size: 16px;">%s</strong>
+		</div>
+		%s
+		<div style="margin-top: 35px; padding-top: 20px; border-top: 1px solid #eaeaea; font-size: 13px; color: #999; text-align: center;">
+			<p>此邮件由 BangumiBuddy 系统自动发送，请勿回复</p>
+			<p style="margin-top: 5px; font-size: 12px;">© %d BangumiBuddy</p>
+		</div>
+	</div>`,
+		html.EscapeString(notice.WashModeLabel(req.Mode)),
+		html.EscapeString(notice.WashTriggerLabel(req.Trigger)),
+		statusColor,
+		html.EscapeString(statusMsg),
+		buildWashedDetailsHTML(req),
+		time.Now().Year(),
+	)
+	return subject, htmlBody
+}
+
+func (n *notifier) NoticeWashed(ctx context.Context, req notice.NoticeWashedReq) error {
+	subject, htmlBody := buildWashedEmail(req)
+	return n.sendEmail(subject, htmlBody)
+}

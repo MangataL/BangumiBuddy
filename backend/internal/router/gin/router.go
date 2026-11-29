@@ -9,6 +9,7 @@ import (
 	"github.com/MangataL/BangumiBuddy/internal/repository/viper"
 	"github.com/MangataL/BangumiBuddy/internal/scrape"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
+	"github.com/MangataL/BangumiBuddy/internal/subscriber/washer"
 	"github.com/MangataL/BangumiBuddy/internal/transfer"
 	"github.com/MangataL/BangumiBuddy/internal/web"
 	"github.com/MangataL/BangumiBuddy/pkg/subtitle"
@@ -26,6 +27,7 @@ type Dependency struct {
 	Parser           meta.Parser
 	SubtitleOperator subtitle.Subsetter
 	Scraper          scrape.Interface
+	Washer           washer.Interface
 }
 
 func New(dep Dependency) *Router {
@@ -41,6 +43,7 @@ func New(dep Dependency) *Router {
 		metaParser:        dep.Parser,
 		subtitleSubsetter: dep.SubtitleOperator,
 		scraper:           dep.Scraper,
+		washer:            dep.Washer,
 	}
 }
 
@@ -56,4 +59,5 @@ type Router struct {
 	metaParser        meta.Parser
 	subtitleSubsetter subtitle.Subsetter
 	scraper           scrape.Interface
+	washer            washer.Interface
 }

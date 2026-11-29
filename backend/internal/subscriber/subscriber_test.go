@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/MangataL/BangumiBuddy/internal/downloader"
 	"github.com/MangataL/BangumiBuddy/internal/meta"
+	"github.com/MangataL/BangumiBuddy/internal/notice"
 )
 
 func TestSubscriber_HandleEpisodeTransferred(t *testing.T) {
@@ -165,4 +169,62 @@ func TestSubscriber_HandleEpisodeTransferred(t *testing.T) {
 			assert.NoError(t, err)
 		})
 	}
+}
+
+type noopNotifier struct {
+	notice.Empty
+}
+
+func (*noopNotifier) NoticeSubscriptionUpdated(context.Context, notice.NoticeSubscriptionUpdatedReq) error {
+	return nil
+}
+
+func TestSubscriber_HandleBangumiSubscriptionPassesRSSPublishedAt(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	rssParser := NewMockRSSParser(ctrl)
+	rssRecord := NewMockRSSRecordRepository(ctrl)
+	dl := downloader.NewMockInterface(ctrl)
+
+	pubTime := time.Date(2026, 4, 10, 18, 30, 0, 0, time.UTC)
+	bangumi := &Bangumi{
+		SubscriptionID: "sub-1",
+		Name:           "Frieren",
+		Season:         1,
+		RSSLink:        "https://example.com/rss",
+		ReleaseGroup:   "ANi",
+	}
+
+	rssParser.EXPECT().Parse(gomock.Any(), bangumi.RSSLink).Return(RSS{
+		Items: []RSSItem{
+			{GUID: "ep01", TorrentLink: "https://example.com/hash1.torrent", PublishedAt: pubTime},
+			{GUID: "ep02", TorrentLink: "https://example.com/hash2.torrent"},
+		},
+	}, nil)
+
+	rssRecord.EXPECT().IsProcessed(gomock.Any(), "sub-1", "ep01").Return(false, nil)
+	rssRecord.EXPECT().IsProcessed(gomock.Any(), "sub-1", "ep02").Return(false, nil)
+
+	var captured []downloader.DownloadReq
+	dl.EXPECT().Download(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req downloader.DownloadReq) error {
+		captured = append(captured, req)
+		return nil
+	}).Times(2)
+
+	rssRecord.EXPECT().MarkProcessed(gomock.Any(), "sub-1", "ep01").Return(nil)
+	rssRecord.EXPECT().MarkProcessed(gomock.Any(), "sub-1", "ep02").Return(nil)
+
+	s := &Subscriber{
+		rssParser:  rssParser,
+		rssRecord:  rssRecord,
+		downloader: dl,
+		notifier:   &noopNotifier{},
+	}
+
+	require.NoError(t, s.handleBangumiSubscription(t.Context(), bangumi))
+	require.Len(t, captured, 2)
+	require.NotNil(t, captured[0].RSSPublishedAt)
+	assert.True(t, captured[0].RSSPublishedAt.Equal(pubTime))
+	assert.Nil(t, captured[1].RSSPublishedAt)
 }
