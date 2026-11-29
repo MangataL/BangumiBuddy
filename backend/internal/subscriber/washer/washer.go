@@ -228,7 +228,7 @@ func (s *Service) runPriorityEpisodeLocked(
 		return resp, nil
 	}
 
-	resp.deletedItems = s.executeTorrentTargets(ctx, targets, true, &resp)
+	resp.deletedItems = s.executeTorrentTargets(ctx, targets, &resp)
 	return resp, nil
 }
 
@@ -405,56 +405,28 @@ func (s *Service) planScheduledGroup(ctx context.Context, confirmedIDs []string,
 		)
 	})
 
-	skipped := 0
-	if confirmedIDs != nil {
-		targets, skipped = selectLockedTargets(targets, confirmedIDs, func(target WashSubscriptionTarget) string {
-			return target.SubscriptionID
-		})
-	}
-	if dryRun {
-		if err := s.fillGroupWashPreviewTorrents(ctx, targets); err != nil {
-			return nil, 0, err
-		}
-		return targets, skipped, nil
-	}
 	ids := lo.Map(targets, func(target WashSubscriptionTarget, _ int) string { return target.SubscriptionID })
-	counts, err := s.torrentOperator.CountSubscriptionTorrents(ctx, ids)
+	summaries, err := s.torrentOperator.SummarizeTransferAttemptedSubscriptions(ctx, ids, dryRun)
 	if err != nil {
 		return nil, 0, err
 	}
-	for i := range targets {
-		targets[i].TorrentCount = counts[targets[i].SubscriptionID]
+	eligible := targets[:0]
+	for _, target := range targets {
+		summary, ok := summaries[target.SubscriptionID]
+		if !ok {
+			continue
+		}
+		target.TorrentCount = summary.Count
+		target.TorrentNames = summary.Names
+		eligible = append(eligible, target)
 	}
-	return targets, skipped, nil
-}
-
-func (s *Service) fillGroupWashPreviewTorrents(ctx context.Context, targets []WashSubscriptionTarget) error {
-	magnetTask := false
-	for batch := range slices.Chunk(targets, 500) {
-		ids := lo.Map(batch, func(target WashSubscriptionTarget, _ int) string { return target.SubscriptionID })
-		torrents, _, err := s.torrentOperator.List(ctx, downloader.TorrentFilter{
-			SubscriptionIDs: ids,
-			MagnetTask:      &magnetTask,
+	skipped := 0
+	if confirmedIDs != nil {
+		eligible, skipped = selectLockedTargets(eligible, confirmedIDs, func(target WashSubscriptionTarget) string {
+			return target.SubscriptionID
 		})
-		if err != nil {
-			return fmt.Errorf("查询洗版预览种子失败: %w", err)
-		}
-		namesByID := make(map[string][]string, len(batch))
-		for _, torrent := range torrents {
-			name := torrent.Name
-			if name == "" {
-				name = torrent.Hash
-			}
-			namesByID[torrent.SubscriptionID] = append(namesByID[torrent.SubscriptionID], name)
-		}
-		for i := range batch {
-			names := namesByID[batch[i].SubscriptionID]
-			slices.Sort(names)
-			batch[i].TorrentNames = names
-			batch[i].TorrentCount = len(names)
-		}
 	}
-	return nil
+	return eligible, skipped, nil
 }
 
 func hasStoppedTargetSub(freshSubs []subscriber.Bangumi, targetSubID string) bool {
@@ -502,8 +474,9 @@ func (s *Service) hasOtherAccessibleSub(
 
 func (s *Service) verifySubscriptionWashable(ctx context.Context, target WashSubscriptionTarget) (bool, error) {
 	freshSubs, err := s.subscriber.List(ctx, subscriber.ListBangumiReq{
-		Name:   target.BangumiName,
-		Season: target.Season,
+		Name:        target.BangumiName,
+		Season:      target.Season,
+		SummaryOnly: true,
 	})
 	if err != nil {
 		return false, fmt.Errorf("重新校验订阅列表失败: %w", err)
@@ -529,8 +502,10 @@ func (s *Service) deleteSubTorrents(
 ) ([]events.WashDeletedItem, error) {
 	deletedTorrents := make([]events.WashDeletedItem, 0, len(subTorrents))
 	for _, t := range subTorrents {
-		outcome, delErr := s.deleteTorrentSafely(ctx, t.Hash, target.SubscriptionID, false)
+		outcome, delErr := s.deleteTorrentSafely(ctx, t.Hash, target.SubscriptionID, downloader.TransferAttemptedStatuses()...)
 		switch outcome {
+		case deleteOutcomeSkipped:
+			return deletedTorrents, nil
 		case deleteOutcomeFailed:
 			return deletedTorrents, fmt.Errorf("删除种子(%s)失败: %w", t.Name, delErr)
 		case deleteOutcomeDeleted:
@@ -559,6 +534,13 @@ func (s *Service) finalizeSubscriptionDeletion(ctx context.Context, target WashS
 	if err != nil || !washable {
 		return false, err
 	}
+	summaries, err := s.torrentOperator.SummarizeTransferAttemptedSubscriptions(ctx, []string{target.SubscriptionID}, false)
+	if err != nil {
+		return false, err
+	}
+	if remaining, eligible := summaries[target.SubscriptionID]; !eligible || remaining.Count != 0 {
+		return false, nil
+	}
 	if err := s.transferFiles.Del(ctx, transfer.DeleteFileTransferredReq{
 		SubscriptionID: target.SubscriptionID,
 	}); err != nil {
@@ -582,9 +564,16 @@ func (s *Service) deleteSubscriptionTarget(
 
 	subTorrents, _, err := s.torrentOperator.List(ctx, downloader.TorrentFilter{
 		SubscriptionID: target.SubscriptionID,
+		MagnetTask:     lo.ToPtr(false),
 	})
 	if err != nil {
 		return false, false, nil, fmt.Errorf("查询订阅种子失败: %w", err)
+	}
+
+	for _, torrent := range subTorrents {
+		if !slices.Contains(downloader.TransferAttemptedStatuses(), torrent.Status) {
+			return false, true, nil, nil
+		}
 	}
 
 	deletedTorrents, err := s.deleteSubTorrents(ctx, target, subTorrents, resp)
@@ -654,19 +643,18 @@ func (s *Service) runVersionWashLocked(
 		return resp, nil
 	}
 
-	resp.deletedItems = s.executeTorrentTargets(ctx, selected, true, &resp)
+	resp.deletedItems = s.executeTorrentTargets(ctx, selected, &resp)
 	return resp, nil
 }
 
 func (s *Service) executeTorrentTargets(
 	ctx context.Context,
 	targets []WashTorrentTarget,
-	requireTransferred bool,
 	resp *RunResp,
 ) []events.WashDeletedItem {
 	deletedItems := make([]events.WashDeletedItem, 0, len(targets))
 	for _, target := range targets {
-		outcome, err := s.deleteTorrentSafely(ctx, target.Hash, target.SubscriptionID, requireTransferred)
+		outcome, err := s.deleteTorrentSafely(ctx, target.Hash, target.SubscriptionID, downloader.TorrentStatusTransferred)
 		switch outcome {
 		case deleteOutcomeDeleted:
 			resp.DeletedTorrents++
@@ -704,21 +692,21 @@ const (
 func matchesDeletableTorrent(
 	torrent downloader.Torrent,
 	expectedSubscriptionID string,
-	requireTransferred bool,
+	allowedStatuses []downloader.TorrentStatus,
 ) bool {
-	if torrent.SubscriptionID == "" {
+	if torrent.SubscriptionID == "" || torrent.TaskID != "" {
 		return false
 	}
 	if expectedSubscriptionID != "" && torrent.SubscriptionID != expectedSubscriptionID {
 		return false
 	}
-	return !requireTransferred || torrent.Status == downloader.TorrentStatusTransferred
+	return slices.Contains(allowedStatuses, torrent.Status)
 }
 
 func (s *Service) loadDeletableTorrent(
 	ctx context.Context,
 	hash, expectedSubscriptionID string,
-	requireTransferred bool,
+	allowedStatuses []downloader.TorrentStatus,
 ) (downloader.Torrent, deleteOutcome, error) {
 	torrent, err := s.torrentOperator.Get(ctx, hash)
 	if err != nil {
@@ -727,14 +715,14 @@ func (s *Service) loadDeletableTorrent(
 		}
 		return downloader.Torrent{}, deleteOutcomeFailed, fmt.Errorf("查询种子失败: %w", err)
 	}
-	if !matchesDeletableTorrent(torrent, expectedSubscriptionID, requireTransferred) {
+	if !matchesDeletableTorrent(torrent, expectedSubscriptionID, allowedStatuses) {
 		return downloader.Torrent{}, deleteOutcomeSkipped, nil
 	}
 	return torrent, deleteOutcomeDeleted, nil
 }
 
-func (s *Service) deleteTorrentSafely(ctx context.Context, hash, expectedSubscriptionID string, requireTransferred bool) (deleteOutcome, error) {
-	torrent, loadOutcome, err := s.loadDeletableTorrent(ctx, hash, expectedSubscriptionID, requireTransferred)
+func (s *Service) deleteTorrentSafely(ctx context.Context, hash, expectedSubscriptionID string, allowedStatuses ...downloader.TorrentStatus) (deleteOutcome, error) {
+	torrent, loadOutcome, err := s.loadDeletableTorrent(ctx, hash, expectedSubscriptionID, allowedStatuses)
 	if loadOutcome != deleteOutcomeDeleted {
 		return loadOutcome, err
 	}
