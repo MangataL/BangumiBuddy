@@ -51,6 +51,17 @@ func NewQBittorrent(config Config) *QBittorrent {
 	}
 }
 
+func CheckConnection(config Config) error {
+	return NewQBittorrent(config).login()
+}
+
+func (q *QBittorrent) login() error {
+	if err := q.client.Login(); err != nil {
+		return fmt.Errorf("qbittorrent 登录失败，请检查配置的账号密码是否正确: %w", err)
+	}
+	return nil
+}
+
 func (q *QBittorrent) init() error {
 	q.initMu.Lock()
 	defer q.initMu.Unlock()
@@ -58,8 +69,8 @@ func (q *QBittorrent) init() error {
 	if q.initialized {
 		return nil
 	}
-	if err := q.client.Login(); err != nil {
-		return fmt.Errorf("qbittorrent 登录失败，请检查配置的账号密码是否正确: %w", err)
+	if err := q.login(); err != nil {
+		return err
 	}
 	tags, err := q.client.GetTags()
 	if err != nil {

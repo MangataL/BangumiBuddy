@@ -3,10 +3,13 @@ package web
 import (
 	"context"
 
+	"github.com/MangataL/BangumiBuddy/internal/discovery"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
 )
 
 type Interface interface {
+	ParseDiscoveryCandidateRSS(ctx context.Context, req discovery.CandidateRSSReq) (subscriber.ParseRSSRsp, error)
+	TransferTorrent(ctx context.Context, hash string) error
 	ListBangumis(ctx context.Context, req subscriber.ListBangumiReq) ([]BangumiBase, error)
 	GetBangumiTorrents(ctx context.Context, subscriptionID string) ([]Torrent, error)
 	GetBangumiEpisodes(ctx context.Context, subscriptionID string) (BangumiEpisodesResp, error)

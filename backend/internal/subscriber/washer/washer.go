@@ -204,16 +204,18 @@ func (s *Service) OnSubscriptionTorrentTransferred(ctx context.Context, event ev
 }
 
 func (s *Service) RunManual(ctx context.Context, req RunReq) (resp RunResp, err error) {
-	switch req.Mode {
-	case ModeScheduledGroup:
-		return s.runScheduledGroup(ctx, TriggerManual, req.DryRun, req.TargetSubscriptionIDs, "")
-	case ModeSameGroupVersion:
-		s.execMu.Lock()
-		defer s.unlockAndPublish(ctx, TriggerManual, &resp)
-		return s.runVersionWashLocked(ctx, TriggerManual, req.DryRun, req.TargetHashes, nil)
-	default:
+	if req.Mode != ModeScheduledGroup && req.Mode != ModeSameGroupVersion {
 		return RunResp{}, errs.NewBadRequest("不支持的洗版模式")
 	}
+	if s == nil {
+		return RunResp{}, errors.New("洗版服务未初始化")
+	}
+	if req.Mode == ModeScheduledGroup {
+		return s.runScheduledGroup(ctx, TriggerManual, req.DryRun, req.TargetSubscriptionIDs, "")
+	}
+	s.execMu.Lock()
+	defer s.unlockAndPublish(ctx, TriggerManual, &resp)
+	return s.runVersionWashLocked(ctx, TriggerManual, req.DryRun, req.TargetHashes, nil)
 }
 
 func (s *Service) runPriorityEpisodeLocked(

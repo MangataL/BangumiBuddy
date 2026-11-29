@@ -345,6 +345,7 @@ func main() {
 	transferService.Start(ctx)
 
 	webService := web.New(web.Dependency{
+		Discovery:         discoveryService,
 		Subscriber:        subscriberService,
 		Downloader:        downloadManager,
 		TorrentOperator:   torrentOperator,
@@ -356,12 +357,10 @@ func main() {
 	router := ginrouter.New(ginrouter.Dependency{
 		Authenticator:    authenticator,
 		Upgrade:          upgrades,
-		TorrentOperator:  torrentOperator,
 		ConfigRepo:       conf,
 		Subscriber:       subscriberService,
 		Discovery:        discoveryService,
 		Web:              webService,
-		Transfer:         transferService,
 		Magnet:           magnetService,
 		Parser:           metaParser,
 		SubtitleOperator: subtitleOperator,

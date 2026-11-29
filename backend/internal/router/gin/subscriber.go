@@ -1,14 +1,12 @@
 package gin
 
 import (
-	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber/washer"
-	"github.com/MangataL/BangumiBuddy/pkg/errs"
 )
 
 const (
@@ -240,14 +238,6 @@ func (r *Router) WashBangumis(c *gin.Context) {
 	var req washer.RunReq
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeError(c, err)
-		return
-	}
-	if req.Mode != washer.ModeScheduledGroup && req.Mode != washer.ModeSameGroupVersion {
-		writeError(c, errs.NewBadRequest("不支持的洗版模式"))
-		return
-	}
-	if r.washer == nil {
-		writeError(c, errors.New("洗版服务未初始化"))
 		return
 	}
 	resp, err := r.washer.RunManual(c.Request.Context(), req)
