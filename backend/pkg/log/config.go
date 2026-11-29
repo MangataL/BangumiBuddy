@@ -24,7 +24,7 @@ func (c *Config) Build() (*ZapLogger, error) {
 		MaxBackups: 1,
 		LocalTime:  true,
 	}
-	return NewZapLogger(
+	return newZapLogger(
 		zapcore.NewCore(encoder, zapcore.AddSync(file), c.Level),
 		c.Filename,
 		opts...,

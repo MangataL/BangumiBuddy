@@ -58,18 +58,16 @@ func WithFields(ctx context.Context, fields ...zap.Field) context.Context {
 	}
 }
 
-// NewZapLogger 生成ZapLogger
-func NewZapLogger(core zapcore.Core, fileName string, opts ...zap.Option) *ZapLogger {
-	zl := &ZapLogger{
+func newZapLogger(core zapcore.Core, fileName string, opts ...zap.Option) *ZapLogger {
+	return &ZapLogger{
 		logger:   zap.New(core, opts...),
 		fileName: fileName,
 	}
-	return zl
 }
 
 func NewDefaultZapLogger() *ZapLogger {
 	core := zapcore.NewCore(zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), zapcore.AddSync(os.Stdout), zapcore.DebugLevel)
-	return NewZapLogger(core, "stdio")
+	return newZapLogger(core, "stdio")
 }
 
 func (log *ZapLogger) getZapFields(ctx context.Context) []zap.Field {
@@ -144,9 +142,4 @@ func (log *ZapLogger) Fatalf(ctx context.Context, format string, args ...interfa
 		traceField := log.getZapFields(ctx)
 		log.logger.Fatal(fmt.Sprintf(format, args...), traceField...)
 	}
-}
-
-// GetFileName 获取日志文件名
-func (log *ZapLogger) GetFileName() string {
-	return log.fileName
 }

@@ -30,7 +30,7 @@ type Entry struct {
 
 // ReadEntries 查询当前日志文件，从文件尾部取一页匹配结果后按时间戳排序。
 func ReadEntries(q Query) ([]Entry, error) {
-	fileName := GetFileName()
+	fileName := defaultLogger.fileName
 	if fileName == "" {
 		return nil, ErrNoFileName
 	}
