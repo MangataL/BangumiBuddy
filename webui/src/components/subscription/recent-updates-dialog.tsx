@@ -28,7 +28,6 @@ import { useToast } from "@/hooks/useToast";
 import subscriptionAPI, {
   ListRecentUpdatedTorrentsReq,
   RecentUpdatedTorrent,
-  TorrentStatusSet,
 } from "@/api/subscription";
 import { toZonedTime, format } from "date-fns-tz";
 import { TruncatedText } from "@/components/common/truncate-rss-item";

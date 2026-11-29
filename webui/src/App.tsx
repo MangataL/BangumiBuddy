@@ -1,5 +1,5 @@
 import { ThemeProvider } from "./components/theme-provider";
-import { Toaster } from "@/components/ui/toaster";
+import { Toaster } from "@/components/ui/sonner";
 import { useNavigate } from "react-router-dom";
 import { useEffect } from "react";
 import NavigationService from "@/utils/navigation";

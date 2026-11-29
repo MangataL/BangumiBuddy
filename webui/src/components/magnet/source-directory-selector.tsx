@@ -2,7 +2,6 @@ import { useState, useEffect, useMemo } from "react";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Input } from "@/components/ui/input";
-import { Checkbox } from "@/components/ui/checkbox";
 import {
   Folder,
   FolderOpen,
@@ -10,7 +9,6 @@ import {
   Home,
   Loader2,
   Search,
-  FileText,
   Subtitles,
 } from "lucide-react";
 import magnetAPI, { type DirInfo, type FileInfo } from "@/api/magnet";
@@ -85,28 +83,6 @@ export function SourceDirectorySelector({
     setShowRoots(false);
     setCurrentPath(dirPath);
     await loadDirectories(dirPath);
-  };
-
-  const getParentPath = (path: string): string => {
-    const sep = filePathSplit || "/";
-    const roots = fileRoots.length ? fileRoots : [sep];
-    const matchedRoot = roots.find((r) => path.startsWith(r)) || roots[0];
-
-    if (path === matchedRoot) return matchedRoot;
-
-    let stripped = path;
-    if (stripped !== matchedRoot) {
-      while (stripped.endsWith(sep)) stripped = stripped.slice(0, -sep.length);
-    }
-    const idx = stripped.lastIndexOf(sep);
-    if (idx < matchedRoot.length) return matchedRoot;
-    return stripped.slice(0, idx);
-  };
-
-  const handleGoBack = async () => {
-    const parentPath = getParentPath(currentPath);
-    setCurrentPath(parentPath);
-    await loadDirectories(parentPath);
   };
 
   const handleGoHome = async () => {

@@ -15,7 +15,6 @@ import { FileVideo, Calendar, Hash, ArrowRight, Loader2 } from "lucide-react";
 import { TorrentFile } from "@/api/magnet";
 import magnetAPI from "@/api/magnet";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { cn } from "@/lib/utils";
 
 interface BatchEpisodeEditDialogProps {
   open: boolean;

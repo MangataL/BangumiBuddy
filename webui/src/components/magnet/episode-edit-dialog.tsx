@@ -13,7 +13,6 @@ import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { FileVideo, Calendar, Hash } from "lucide-react";
 import { TorrentFile } from "@/api/magnet";
-import { cn } from "@/lib/utils";
 
 interface EpisodeEditDialogProps {
   open: boolean;

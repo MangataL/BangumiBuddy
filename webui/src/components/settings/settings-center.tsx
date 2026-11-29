@@ -37,7 +37,6 @@ import {
   Bell,
   Settings,
   Network,
-  AlertCircle,
 } from "lucide-react";
 import { useToast } from "@/hooks/useToast";
 import {
