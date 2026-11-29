@@ -68,24 +68,27 @@ func (r *Repo) setComponentConfigLocked(name ComponentName, newConfig interface{
 		if err := mapstructure.Decode(newConfig, &configMap); err != nil {
 			return fmt.Errorf("convert config to map failed: %w", err)
 		}
-		oldValue, oldExists := r.file.Get(string(name)), r.file.IsSet(string(name))
-		r.file.Set(string(name), configMap)
-		if err := r.file.WriteConfig(); err != nil {
-			_ = r.reloadFileLocked()
+		return r.writeComponentLocked(name, newConfig, configMap)
+	}
+	return nil
+}
+
+func (r *Repo) writeComponentLocked(name ComponentName, config any, values map[string]any) error {
+	oldValue, oldExists := r.file.Get(string(name)), r.file.IsSet(string(name))
+	r.file.Set(string(name), values)
+	if err := r.file.WriteConfig(); err != nil {
+		_ = r.reloadFileLocked()
+		return err
+	}
+	if reloadable, ok := r.reloadables[name]; ok {
+		if err := reloadable.Reload(config); err != nil {
+			if rollbackErr := r.rollbackComponentLocked(name, oldValue, oldExists); rollbackErr != nil {
+				return fmt.Errorf("reload config failed: %w, rollback failed: %v", err, rollbackErr)
+			}
 			return err
 		}
-		reloadable, ok := r.reloadables[name]
-		if ok {
-			// 配置发生变化，触发重载
-			if err := reloadable.Reload(newConfig); err != nil {
-				if rollbackErr := r.rollbackComponentLocked(name, oldValue, oldExists); rollbackErr != nil {
-					return fmt.Errorf("reload config failed: %w, rollback failed: %v", err, rollbackErr)
-				}
-				return err
-			}
-		}
-		r.lastConfigs[name] = newConfig
 	}
+	r.lastConfigs[name] = config
 	return nil
 }
 
