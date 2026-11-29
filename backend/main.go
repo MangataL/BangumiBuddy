@@ -17,6 +17,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"embed"
 	"io/fs"
@@ -38,12 +39,14 @@ import (
 	"github.com/MangataL/BangumiBuddy/internal/events"
 	"github.com/MangataL/BangumiBuddy/internal/magnet"
 	magnetrepo "github.com/MangataL/BangumiBuddy/internal/magnet/repository"
+	"github.com/MangataL/BangumiBuddy/internal/mcpoauth"
 	"github.com/MangataL/BangumiBuddy/internal/meta/tmdb"
 	"github.com/MangataL/BangumiBuddy/internal/network"
 	"github.com/MangataL/BangumiBuddy/internal/notice"
 	noticeadapter "github.com/MangataL/BangumiBuddy/internal/notice/adapter"
 	"github.com/MangataL/BangumiBuddy/internal/repository/viper"
 	ginrouter "github.com/MangataL/BangumiBuddy/internal/router/gin"
+	mcprouter "github.com/MangataL/BangumiBuddy/internal/router/mcp"
 	"github.com/MangataL/BangumiBuddy/internal/scrape"
 	scraperepo "github.com/MangataL/BangumiBuddy/internal/scrape/repository"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
@@ -369,10 +372,35 @@ func main() {
 	})
 	registerRoutes(r, router)
 
+	handler := r.Handler()
+	if raw := os.Getenv("MCP_PUBLIC_URL"); raw != "" {
+		origin, err := mcprouter.PublicOrigin(raw)
+		if err != nil {
+			log.Fatal(ctx, err)
+		}
+		oauth := mustLoad(ctx, "init MCP OAuth", func() (*mcpoauth.Server, error) {
+			return mcpoauth.New(ctx, origin.String(), getDBPath(), authenticator)
+		})
+		defer oauth.Close()
+		mux := http.NewServeMux()
+		oauth.Register(mux)
+		mcprouter.Register(mux, origin, cmp.Or(upgrade.BuildVersion, "dev"), oauth, subscriberService)
+		mux.HandleFunc("GET /mcp-consent", func(w http.ResponseWriter, req *http.Request) {
+			w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+			w.Header().Set("Cache-Control", "no-store")
+			http.ServeFileFS(w, req, html, "/web/index.html")
+		})
+		mux.Handle("/", handler)
+		handler = mux
+	} else {
+		r.Any(mcprouter.Path, gin.WrapH(http.NotFoundHandler()))
+	}
+
 	if err := upgrades.RecordStartup(); err != nil {
 		log.Fatalf(ctx, "record running version failed %s", err)
 	}
-	if err := r.RunListener(listener); err != nil {
+	if err := http.Serve(listener, handler); err != nil {
 		log.Fatalf(ctx, "run server failed %s", err)
 	}
 }

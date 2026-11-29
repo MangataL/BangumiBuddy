@@ -80,7 +80,7 @@ export default function MCPConsent() {
               </dl>
               <div className="rounded-lg bg-muted p-3 text-sm">
                 <p className="font-medium">读取订阅</p>
-                <p className="mt-1 text-muted-foreground">允许客户端查看你的番剧订阅及更新进度。</p>
+                <p className="mt-1 text-muted-foreground">允许客户端查看订阅的番名、季数、启用状态、字幕组及优先级。</p>
               </div>
               {decision.isError && (
                 <p role="alert" className="text-sm text-destructive">
