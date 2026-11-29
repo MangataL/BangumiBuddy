@@ -14,20 +14,18 @@ type Config struct {
 
 // Build new logger from Config
 func (c *Config) Build() (*ZapLogger, error) {
-	lv := zap.NewAtomicLevelAt(c.Level)
 	var opts []zap.Option
 
 	opts = append(opts, zap.AddCaller(), zap.AddCallerSkip(2))
 	encoder := zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig())
 	file := &lumberjack.Logger{
 		Filename:   c.Filename,
-		MaxSize:    100, 
-		MaxBackups: 1,   
+		MaxSize:    100,
+		MaxBackups: 1,
 		LocalTime:  true,
 	}
 	return NewZapLogger(
-		zapcore.NewCore(encoder, zapcore.AddSync(file), lv),
-		&lv,
+		zapcore.NewCore(encoder, zapcore.AddSync(file), c.Level),
 		c.Filename,
 		opts...,
 	), nil
