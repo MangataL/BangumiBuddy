@@ -175,7 +175,7 @@ func TestRepository_UpdateEpisodeTotalNum(t *testing.T) {
 
 func TestRepository_RSSRecord(t *testing.T) {
 	db := setupTestDB(t)
-	repo := NewRepository(db)
+	repo := New(db)
 	ctx := context.Background()
 
 	subscriptionID := "test-subscription-id"
