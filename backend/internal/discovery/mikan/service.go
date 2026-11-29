@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/PuerkitoBio/goquery"
 	"github.com/hashicorp/golang-lru/v2/expirable"
 	"golang.org/x/sync/singleflight"
 
@@ -23,6 +24,13 @@ import (
 type subscriptionLister interface {
 	List(ctx context.Context, req subscriber.ListBangumiReq) ([]subscriber.Bangumi, error)
 }
+
+type detailScope string
+
+const (
+	initialPage  detailScope = "initial"
+	allResources detailScope = "all"
+)
 
 const (
 	defaultSearchPageSize       = 20
@@ -143,6 +151,7 @@ func (s *Service) enrichSearchBangumiMetadata(
 					ctx,
 					baseURL,
 					enriched[index].MikanBangumiID,
+					initialPage,
 				)
 				if loadErr != nil {
 					continue
@@ -199,7 +208,7 @@ func (s *Service) BatchReleaseGroups(
 			defer workers.Done()
 			for index := range jobs {
 				id := ids[index]
-				detail, loadErr := s.getCachedBangumiDetail(ctx, baseURL, id)
+				detail, loadErr := s.getCachedBangumiDetail(ctx, baseURL, id, initialPage)
 				if loadErr != nil {
 					results[index].failure = &discovery.ReleaseGroupSummaryFailure{
 						MikanBangumiID: id,
@@ -241,7 +250,7 @@ func (s *Service) GetBangumiDetail(ctx context.Context, id string) (discovery.Ba
 		return discovery.BangumiDetail{}, errs.NewBadRequest("蜜柑番剧ID不能为空")
 	}
 	baseURL := s.currentBaseURL()
-	detail, err := s.getCachedBangumiDetail(ctx, baseURL, id)
+	detail, err := s.getCachedBangumiDetail(ctx, baseURL, id, allResources)
 	if err != nil {
 		return discovery.BangumiDetail{}, err
 	}
@@ -252,25 +261,36 @@ func (s *Service) fetchBangumiDetail(
 	ctx context.Context,
 	baseURL string,
 	id string,
+	scope detailScope,
 ) (discovery.BangumiDetail, error) {
 	body, err := s.get(ctx, baseURL, "/Home/Bangumi/"+id, nil)
 	if err != nil {
 		return discovery.BangumiDetail{}, err
 	}
 	defer body.Close()
-	detail, err := parseDetailDocument(body, id, baseURL)
+	if scope == initialPage {
+		return parseDetailDocument(body, id, baseURL)
+	}
+	doc, err := goquery.NewDocumentFromReader(body)
 	if err != nil {
 		return discovery.BangumiDetail{}, err
 	}
-	return detail, nil
+	links := doc.Find(".js-expand-episode")
+	for i := range links.Length() {
+		if err := s.expandEpisodeTable(ctx, baseURL, id, links.Eq(i)); err != nil {
+			return discovery.BangumiDetail{}, err
+		}
+	}
+	return detailFromDocument(doc, id, baseURL), nil
 }
 
 func (s *Service) getCachedBangumiDetail(
 	ctx context.Context,
 	baseURL string,
 	id string,
+	scope detailScope,
 ) (discovery.BangumiDetail, error) {
-	cacheKey := baseURL + "\x00" + id
+	cacheKey := string(scope) + "\x00" + baseURL + "\x00" + id
 	if detail, ok := s.detailCache.Get(cacheKey); ok {
 		return detail, nil
 	}
@@ -285,7 +305,7 @@ func (s *Service) getCachedBangumiDetail(
 		case <-ctx.Done():
 			return discovery.BangumiDetail{}, ctx.Err()
 		}
-		detail, fetchErr := s.fetchBangumiDetail(ctx, baseURL, id)
+		detail, fetchErr := s.fetchBangumiDetail(ctx, baseURL, id, scope)
 		if fetchErr != nil {
 			return discovery.BangumiDetail{}, fetchErr
 		}
