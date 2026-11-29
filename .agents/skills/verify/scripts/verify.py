@@ -108,10 +108,10 @@ def start(scratch, evidence, peers, stack, *, downloader=None, tmdb_token=None):
     url = f"http://127.0.0.1:{port}"
     main = backend / "main.go"
     code = main.read_text()
-    literal = 'r.Run("[::]:6937")'
+    literal = 'net.Listen("tcp", "[::]:6937")'
     checked(code.count(literal) == 1, "监听入口已变化，请核对启动方式")
     patched = scratch / "listen.go"
-    patched.write_text(code.replace(literal, f'r.Run("127.0.0.1:{port}")'))
+    patched.write_text(code.replace(literal, f'net.Listen("tcp", "127.0.0.1:{port}")'))
     overlay = scratch / "overlay.json"
     write_json(overlay, {"Replace": {str(main): str(patched)}})
     build = ["go", "build", "-overlay", str(overlay)]

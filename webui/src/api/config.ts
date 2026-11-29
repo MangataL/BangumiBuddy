@@ -147,10 +147,12 @@ export interface SubtitleOperatorConfig {
   checkGlyphs: boolean; // 检查字形
 }
 
-// 媒体库刮削配置类型
+// 媒体库元数据补全配置类型
+export const DEFAULT_SCRAPER_CHECK_CRON = "0 1 * * *";
+
 export interface ScraperConfig {
-  enable: boolean; // 是否启用缺失元数据填充
-  checkInterval: number; // 检查时间间隔（小时）
+  enable: boolean; // 是否启用缺失元数据补全
+  checkCron: string; // 检查时间（标准 5 段 Cron 表达式）
 }
 
 // 刮削状态

@@ -1,7 +1,7 @@
 import type React from "react";
 
-import { useEffect, useState } from "react";
-import { configAPI } from "@/api/config";
+import { useState } from "react";
+import { UpgradeDialog } from "./version-updates";
 import { useLocation, Link } from "react-router-dom";
 import {
   Rss,
@@ -47,27 +47,6 @@ export default function MainLayout({ children }: MainLayoutProps) {
   const [fadeOut, setFadeOut] = useState(false);
   const { theme, setTheme } = useTheme();
   const { toast } = useToast();
-  useEffect(() => {
-    const key = "font-name-index-rebuild-notice-v1";
-    let active = true;
-    async function checkFontLibrary() {
-      if (localStorage.getItem(key)) return;
-      const stats = await configAPI.getSubtitleFontMetaSetStats();
-      if (active && stats.needsRebuild && !localStorage.getItem(key)) {
-        toast({
-          title: "字体库需要重建",
-          description: "请到设置中心的工具设置中点「初始化」，以支持日文等多语言字体名称。",
-          duration: 15000,
-          closeButton: true,
-        });
-        localStorage.setItem(key, "1");
-      }
-    }
-    void checkFontLibrary().catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [toast]);
 
   const navigation = [
     { name: "订阅管理", href: "/", icon: Rss },
@@ -163,6 +142,7 @@ export default function MainLayout({ children }: MainLayoutProps) {
 
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:ml-64">
           <header className="sticky top-0 z-10 flex h-16 flex-none items-center justify-end border-b bg-background/80 px-6 backdrop-blur-md">
+            <UpgradeDialog />
             <Button
               variant="ghost"
               size="icon"

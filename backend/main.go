@@ -20,6 +20,7 @@ import (
 	"context"
 	"embed"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 
@@ -51,6 +52,7 @@ import (
 	_ "github.com/MangataL/BangumiBuddy/internal/transfer/hadrlink"
 	transferrepo "github.com/MangataL/BangumiBuddy/internal/transfer/repository"
 	_ "github.com/MangataL/BangumiBuddy/internal/transfer/softlink"
+	"github.com/MangataL/BangumiBuddy/internal/upgrade"
 	"github.com/MangataL/BangumiBuddy/internal/web"
 	"github.com/MangataL/BangumiBuddy/pkg/bangumifile/anito"
 	"github.com/MangataL/BangumiBuddy/pkg/log"
@@ -101,6 +103,8 @@ func registerRoutes(r *gin.Engine, router *ginrouter.Router) {
 	r.POST("/apis/v1/token", router.Token)
 	apisRouter := r.Group("/apis/v1", router.CheckToken)
 	apisRouter.PUT("/user", router.UpdateUser)
+	apisRouter.GET("/system/upgrade", router.GetUpgrade)
+	apisRouter.PUT("/system/upgrade/acknowledgement", router.AcknowledgeUpgrade)
 
 	// 注册配置相关路由
 	apisRouter.GET("/config/tmdb", router.GetTMDBConfig)
@@ -203,10 +207,19 @@ func main() {
 	initLogger(ctx)
 	r := newGinEngine(os.Getenv("DEV") == "true")
 
+	listener := mustLoad(ctx, "listen", func() (net.Listener, error) {
+		return net.Listen("tcp", "[::]:6937")
+	})
+	defer listener.Close()
+
 	db := mustLoad(ctx, "open db", func() (*gorm.DB, error) {
 		return gorm.Open(sqlitedriver.Open(getDBPath()), &gorm.Config{
 			SkipDefaultTransaction: true,
 		})
+	})
+
+	upgrades := mustLoad(ctx, "prepare upgrade state", func() (*upgrade.Service, error) {
+		return upgrade.Prepare(db)
 	})
 
 	configPath := getConfigPath()
@@ -333,6 +346,7 @@ func main() {
 
 	router := ginrouter.New(ginrouter.Dependency{
 		Authenticator:    authenticator,
+		Upgrade:          upgrades,
 		TorrentOperator:  torrentOperator,
 		ConfigRepo:       conf,
 		Subscriber:       subscriberService,
@@ -347,7 +361,10 @@ func main() {
 	})
 	registerRoutes(r, router)
 
-	if err := r.Run("[::]:6937"); err != nil {
+	if err := upgrades.RecordStartup(); err != nil {
+		log.Fatalf(ctx, "record running version failed %s", err)
+	}
+	if err := r.RunListener(listener); err != nil {
 		log.Fatalf(ctx, "run server failed %s", err)
 	}
 }

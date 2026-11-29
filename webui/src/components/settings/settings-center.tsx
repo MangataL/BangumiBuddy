@@ -1,4 +1,7 @@
 import { useEffect, useState } from "react";
+import { useLocation, useSearchParams } from "react-router-dom";
+import { useQueryClient } from "@tanstack/react-query";
+import { upgradeQuery } from "@/api/upgrade";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   Card,
@@ -40,6 +43,7 @@ import { useToast } from "@/hooks/useToast";
 import {
   configAPI,
   DEFAULT_SCHEDULED_WASH_CRON,
+  DEFAULT_SCRAPER_CHECK_CRON,
   DEFAULT_WASH_CONFIG,
   normalizeNoticeConfig,
   normalizeSubscriptionConfig,
@@ -47,6 +51,7 @@ import {
   type DownloaderConfig,
   type DownloadManagerConfig,
   type TMDBConfig,
+  type ScraperConfig,
   type SubscriptionConfig,
   type WashConfig,
   type DiscoveryConfig,
@@ -59,10 +64,9 @@ import { MatchInput } from "@/components/common/match-input";
 import { Switch } from "@/components/ui/switch";
 import { PasswordInput } from "../common/password-input";
 import { ToolsSettings } from "./tools-settings";
-import {
-  WashSettingsSection,
-  validateScheduledWashCron,
-} from "./wash-settings-section";
+import { WashSettingsSection } from "./wash-settings-section";
+import { ScraperConfigSection } from "./scraper-config";
+import { validateCronExpression } from "@/utils/cron";
 import { extractErrorMessage } from "@/utils/error";
 
 const mikanHostOptions = [
@@ -93,9 +97,15 @@ const hasProxyPortInHost = (host: string) => {
   return normalized.includes(":") && !/^[0-9a-fA-F:]+$/.test(normalized);
 };
 
+const settingsTabs = ["download", "metadata", "subscription", "network", "transfer", "notice", "tools"];
+
 export default function SettingsCenter() {
   const { toast } = useToast();
-  const [activeTab, setActiveTab] = useState("download");
+  const queryClient = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const { hash } = useLocation();
+  const tab = searchParams.get("tab") ?? "";
+  const activeTab = settingsTabs.includes(tab) ? tab : "download";
 
   // 下载配置状态
   const [downloaderConfig, setDownloaderConfig] = useState<DownloaderConfig>({
@@ -137,6 +147,13 @@ export default function SettingsCenter() {
   // 元数据设置表单验证
   const [metadataErrors, setMetadataErrors] = useState({
     tmdbToken: "",
+    scraperCheckCron: "",
+  });
+
+  // 媒体库元数据补全配置状态
+  const [scraperConfig, setScraperConfig] = useState<ScraperConfig>({
+    enable: false,
+    checkCron: DEFAULT_SCRAPER_CHECK_CRON,
   });
 
   // 订阅配置状态
@@ -363,7 +380,7 @@ export default function SettingsCenter() {
     ) {
       setSubscriptionErrors((prev) => ({
         ...prev,
-        scheduledWashCron: validateScheduledWashCron(
+        scheduledWashCron: validateCronExpression(
           nextWash.scheduledWashCron,
           nextWash.enableScheduledGroupWash
         ),
@@ -458,6 +475,18 @@ export default function SettingsCenter() {
       ...prev,
       [field]: value,
     }));
+  };
+
+  const updateScraperConfig = <K extends keyof ScraperConfig>(
+    field: K,
+    value: ScraperConfig[K]
+  ) => {
+    const next: ScraperConfig = { ...scraperConfig, [field]: value };
+    setMetadataErrors((prev) => ({
+      ...prev,
+      scraperCheckCron: validateCronExpression(next.checkCron, next.enable),
+    }));
+    setScraperConfig(next);
   };
 
   // 验证文件转移设置表单字段
@@ -665,6 +694,7 @@ export default function SettingsCenter() {
         downloader,
         manager,
         tmdb,
+        scraper,
         subscription,
         wash,
         discovery,
@@ -675,6 +705,7 @@ export default function SettingsCenter() {
           configAPI.getDownloaderConfig(),
           configAPI.getDownloadManagerConfig(),
           configAPI.getTMDBConfig(),
+          configAPI.getScraperConfig(),
           configAPI.getSubscriptionConfig(),
           configAPI.getWashConfig(),
           configAPI.getDiscoveryConfig(),
@@ -686,10 +717,15 @@ export default function SettingsCenter() {
       const normalizedSubscription = normalizeSubscriptionConfig(subscription);
       const normalizedWash = normalizeWashConfig(wash);
       const normalizedNotice = normalizeNoticeConfig(notice);
+      const normalizedScraper: ScraperConfig = {
+        enable: scraper.enable,
+        checkCron: scraper.checkCron?.trim() || DEFAULT_SCRAPER_CHECK_CRON,
+      };
 
       setDownloaderConfig(downloader);
       setDownloadManagerConfig(manager);
       setTmdbConfig(tmdb);
+      setScraperConfig(normalizedScraper);
       setSubscriptionConfig(normalizedSubscription);
       setWashConfig(normalizedWash);
       setDiscoveryConfig(discovery);
@@ -749,7 +785,7 @@ export default function SettingsCenter() {
     );
     setSubscriptionErrors((prev) => ({
       ...prev,
-      scheduledWashCron: validateScheduledWashCron(
+      scheduledWashCron: validateCronExpression(
         wash.scheduledWashCron,
         wash.enableScheduledGroupWash
       ),
@@ -795,8 +831,11 @@ export default function SettingsCenter() {
   // 加载配置
   useEffect(() => {
     loadConfigs();
-    loadFontStats();
   }, []);
+
+  useEffect(() => {
+    if (activeTab === "transfer") void loadFontStats();
+  }, [activeTab]);
 
   // 检查qBittorrent连通性
   const checkQBittorrentConnection = async () => {
@@ -861,17 +900,38 @@ export default function SettingsCenter() {
             setDownloadManagerConfigChanged(false);
           }
           break;
-        case "metadata":
+        case "metadata": {
+          const scraperCronError = validateCronExpression(
+            scraperConfig.checkCron,
+            scraperConfig.enable
+          );
+          setMetadataErrors((prev) => ({
+            ...prev,
+            scraperCheckCron: scraperCronError,
+          }));
+          if (scraperCronError) return;
+
           await configAPI.setTMDBConfig(tmdbConfig);
-          const newTmdbConfig = await configAPI.getTMDBConfig();
+          await configAPI.setScraperConfig({
+            ...scraperConfig,
+            checkCron:
+              scraperConfig.checkCron.trim() || DEFAULT_SCRAPER_CHECK_CRON,
+          });
+          void queryClient.invalidateQueries({ queryKey: upgradeQuery.queryKey });
+          const [newTmdbConfig, newScraperConfig] = await Promise.all([
+            configAPI.getTMDBConfig(),
+            configAPI.getScraperConfig(),
+          ]);
           setTmdbConfig(newTmdbConfig);
+          setScraperConfig(newScraperConfig);
           break;
+        }
         case "subscription": {
           const intervalOK = validateSubscriptionField(
             "rssCheckInterval",
             subscriptionConfig.rssCheckInterval
           );
-          const washCronError = validateScheduledWashCron(
+          const washCronError = validateCronExpression(
             washConfig.scheduledWashCron,
             washConfig.enableScheduledGroupWash
           );
@@ -1002,10 +1062,10 @@ export default function SettingsCenter() {
 
       <Tabs
         value={activeTab}
-        onValueChange={setActiveTab}
+        onValueChange={(tab) => setSearchParams({ tab }, { replace: true })}
         className="space-y-4"
       >
-        <TabsList className="grid w-full grid-cols-7 rounded-xl p-1">
+        <TabsList className="grid h-auto w-full grid-cols-4 rounded-xl p-1 xl:grid-cols-7">
           <TabsTrigger
             value="download"
             className="flex items-center gap-2 rounded-xl"
@@ -1249,7 +1309,7 @@ export default function SettingsCenter() {
               <CardTitle className="text-xl anime-gradient-text">
                 元数据设置
               </CardTitle>
-              <CardDescription>配置元数据获取方式</CardDescription>
+              <CardDescription>配置元数据获取方式和媒体库元数据补全</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4 p-6">
               <div className="space-y-2">
@@ -1313,6 +1373,13 @@ export default function SettingsCenter() {
                   </SelectContent>
                 </Select>
               </div>
+
+              <ScraperConfigSection
+                scraperConfig={scraperConfig}
+                focusCheckCron={hash === "#scraper-check-cron"}
+                checkCronError={metadataErrors.scraperCheckCron}
+                onUpdateScraperConfig={updateScraperConfig}
+              />
 
               <Button
                 className="w-full rounded-xl bg-gradient-to-r from-primary to-blue-500 anime-button"

@@ -24,10 +24,11 @@ COPY backend/ ./
 COPY --from=frontend-builder /app/dist/ ./web/
 
 # 设置CGO环境变量并构建
+ARG TAG
 ENV CGO_ENABLED=1
 ENV GOOS=linux
 RUN go version && \
-    go build -o BangumiBuddy && \
+    go build -ldflags "-X github.com/MangataL/BangumiBuddy/internal/upgrade.BuildVersion=${TAG}" -o BangumiBuddy && \
     chmod +x BangumiBuddy && \
     ls -la BangumiBuddy
 

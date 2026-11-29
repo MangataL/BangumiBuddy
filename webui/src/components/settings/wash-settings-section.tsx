@@ -1,15 +1,9 @@
 import { useRef, useState } from "react";
-import { Info, Play } from "lucide-react";
-import { Label } from "@/components/ui/label";
+import { Play } from "lucide-react";
 import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
-import { TooltipProvider } from "@/components/ui/tooltip";
 import { CronInput } from "@/components/common/cron-input";
-import {
-  HybridTooltip,
-  HybridTooltipContent,
-  HybridTooltipTrigger,
-} from "@/components/common/tooltip";
+import { SettingLabel } from "@/components/common/setting-label";
 import {
   configAPI,
   type WashConfig,
@@ -19,10 +13,7 @@ import {
 } from "@/api/config";
 import { useToast } from "@/hooks/useToast";
 import { extractErrorMessage } from "@/utils/error";
-import { validateScheduledWashCron } from "@/utils/cron";
 import { WashPreviewDialog } from "./wash-preview-dialog";
-
-export { validateScheduledWashCron };
 
 export interface WashSettingsSectionProps {
   washConfig: WashConfig;
@@ -31,42 +22,6 @@ export interface WashSettingsSectionProps {
     field: K,
     value: WashConfig[K]
   ) => void;
-}
-
-function WashSettingLabel({
-  htmlFor,
-  label,
-  description,
-}: {
-  htmlFor: string;
-  label: string;
-  description: string;
-}) {
-  return (
-    <div className="flex items-center gap-1.5 sm:w-48 shrink-0">
-      <Label htmlFor={htmlFor} className="text-sm font-medium">
-        {label}
-      </Label>
-      <TooltipProvider>
-        <HybridTooltip>
-          <HybridTooltipTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              className="h-5 w-5 shrink-0 rounded-full"
-              aria-label={`${label}说明`}
-            >
-              <Info className="h-3.5 w-3.5 text-muted-foreground" />
-            </Button>
-          </HybridTooltipTrigger>
-          <HybridTooltipContent className="max-w-xs">
-            <p>{description}</p>
-          </HybridTooltipContent>
-        </HybridTooltip>
-      </TooltipProvider>
-    </div>
-  );
 }
 
 export function WashSettingsSection({
@@ -198,7 +153,7 @@ export function WashSettingsSection({
 
       <div className="space-y-4 pl-4 border-l-2 border-primary/10">
         <div className="flex flex-wrap items-center gap-3">
-          <WashSettingLabel
+          <SettingLabel
             htmlFor="wash-priority-episode"
             label="单集优先级清理"
             description="高优先级单集入库时会删除低优先级种子与文件"
@@ -214,7 +169,7 @@ export function WashSettingsSection({
 
         <div className="space-y-3">
           <div className="flex flex-wrap items-center gap-3">
-            <WashSettingLabel
+            <SettingLabel
               htmlFor="wash-scheduled-group"
               label="完结时清理无用订阅"
               description="同季所有订阅均已停止时，清理掉所有单集都不在媒体库中的订阅，建议同时开启「自动停止订阅」"
@@ -258,7 +213,7 @@ export function WashSettingsSection({
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <WashSettingLabel
+          <SettingLabel
             htmlFor="wash-same-group-version"
             label="同订阅重复资源清理"
             description="同一个订阅中的同一集只保留最后发布的一个版本（不区分简中繁中等语言）"
