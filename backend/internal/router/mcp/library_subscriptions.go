@@ -29,11 +29,6 @@ func (in librarySubscriptionID) validate() error {
 	return nil
 }
 
-type librarySubscriptionGroupsInput struct {
-	Name   string `json:"name,omitempty" jsonschema:"按番剧名模糊搜索"`
-	Active *bool  `json:"active,omitempty" jsonschema:"true 仅列出启用的字幕组订阅，false 仅列出停用的订阅，省略则查看全部"`
-}
-
 type librarySubscription struct {
 	SubscriptionID  string       `json:"subscriptionID"`
 	Name            string       `json:"name"`
@@ -147,8 +142,8 @@ type libraryTorrent struct {
 func registerLibrarySubscriptionReads(c *catalog, d Dependencies) {
 	const scope = mcpoauth.SubscriptionDetails
 	addTool(c, scope, "list_subscription_groups", "按番剧和季分组列出订阅，包含各字幕组的订阅 ID、优先级和进度。", readOnly,
-		func(ctx context.Context, in librarySubscriptionGroupsInput) (libraryItems[web.BangumiBase], error) {
-			items, err := d.Web.ListBangumis(ctx, subscriber.ListBangumiReq{FuzzName: in.Name, Active: in.Active})
+		func(ctx context.Context, in listInput) (libraryItems[web.BangumiBase], error) {
+			items, err := d.Web.ListBangumis(ctx, in.query())
 			items = append([]web.BangumiBase{}, items...)
 			for i := range items {
 				items[i].PosterURL = libraryImageURL(items[i].PosterURL)

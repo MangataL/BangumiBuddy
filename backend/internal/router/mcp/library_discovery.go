@@ -53,12 +53,12 @@ type libraryReleaseGroupsInput struct {
 
 type libraryTMDBSearchInput struct {
 	Query string `json:"query" jsonschema:"番剧或电影名称"`
-	Kind  string `json:"kind,omitempty" jsonschema:"tv 搜索剧集，movie 搜索电影。省略时使用 tv"`
+	Kind  string `json:"type,omitempty" jsonschema:"tv 搜索剧集，movie 搜索电影。省略时使用 tv"`
 }
 
 type libraryTMDBDetailsInput struct {
 	ID   int    `json:"tmdbID" jsonschema:"TMDB ID"`
-	Kind string `json:"kind,omitempty" jsonschema:"tv 查询剧集，movie 查询电影。省略时使用 tv"`
+	Kind string `json:"type,omitempty" jsonschema:"tv 查询剧集，movie 查询电影。省略时使用 tv"`
 }
 
 type libraryMikanResource struct {

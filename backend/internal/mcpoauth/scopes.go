@@ -24,7 +24,7 @@ type permission struct {
 
 var permissions = []permission{
 	{Scope, "查看订阅摘要", "查看订阅的番名、季数、启用状态、字幕组和优先级。"},
-	{DiscoveryRead, "查找番剧", "查询蜜柑、字幕组和 TMDB 元数据。"},
+	{DiscoveryRead, "查找番剧", "查询蜜柑番剧、字幕组及已有订阅标记，搜索 TMDB 元数据。"},
 	{SubscriptionDetails, "查看订阅详情", "读取剧集、种子、匹配记录和订阅规则，解析并预览 RSS。"},
 	{SubscriptionWrite, "管理订阅", "创建或修改订阅，更改 RSS 条目的处理状态。启用订阅后可自动下载。"},
 	{DownloadRead, "查看下载", "查看种子、磁力任务、文件名和路径。"},
