@@ -19,6 +19,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/robfig/cron/v3"
 
+	"github.com/MangataL/BangumiBuddy/internal/events"
 	"github.com/MangataL/BangumiBuddy/internal/meta"
 	"github.com/MangataL/BangumiBuddy/internal/network"
 	"github.com/MangataL/BangumiBuddy/pkg/log"
@@ -75,7 +76,10 @@ func (s *Scraper) runScheduledCheck() {
 	s.checkMetadata(log.NewContext())
 }
 
-func (s *Scraper) AddMetadataFillTask(ctx context.Context, req AddMetadataFillTaskReq) error {
+func (s *Scraper) OnSubscriptionFileProcessed(ctx context.Context, file events.SubscriptionFileProcessed) error {
+	if file.Outcome != events.FileTransferred {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -84,12 +88,12 @@ func (s *Scraper) AddMetadataFillTask(ctx context.Context, req AddMetadataFillTa
 	}
 
 	task := MetadataCheckTask{
-		TMDBID:      req.TMDBID,
-		FilePath:    req.FilePath,
-		BangumiName: req.BangumiName,
-		PosterURL:   req.PosterURL,
-		Season:      req.Season,
-		Episode:     req.Episode,
+		TMDBID:      file.Media.TMDBID,
+		FilePath:    file.LibraryPath,
+		BangumiName: file.Media.Name,
+		PosterURL:   file.Media.PosterURL,
+		Season:      file.Media.Season,
+		Episode:     file.Episode,
 		Statuses:    []ScrapeStatus{ScrapeStatusPending},
 	}
 

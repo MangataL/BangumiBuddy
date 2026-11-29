@@ -14,7 +14,7 @@ import (
 
 	"github.com/MangataL/BangumiBuddy/internal/downloader"
 	"github.com/MangataL/BangumiBuddy/internal/episode"
-	"github.com/MangataL/BangumiBuddy/internal/notice"
+	"github.com/MangataL/BangumiBuddy/internal/events"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
 	"github.com/MangataL/BangumiBuddy/internal/transfer"
 	"github.com/MangataL/BangumiBuddy/pkg/bangumifile"
@@ -35,7 +35,7 @@ type Dependency struct {
 	TorrentOperator   downloader.TorrentOperator
 	TransferFiles     transfer.TransferFilesRepo
 	BangumiFileParser bangumifile.Parser
-	Notifier          notice.Notifier
+	Events            *events.Bus
 	FileAccessible    func(path string) bool
 }
 
@@ -48,7 +48,7 @@ type Service struct {
 	torrentOperator downloader.TorrentOperator
 	transferFiles   transfer.TransferFilesRepo
 	bfParser        bangumifile.Parser
-	notifier        notice.Notifier
+	events          *events.Bus
 	fileAccessible  func(path string) bool
 
 	cron        *cron.Cron
@@ -71,17 +71,16 @@ func New(dep Dependency) *Service {
 		torrentOperator: dep.TorrentOperator,
 		transferFiles:   dep.TransferFiles,
 		bfParser:        dep.BangumiFileParser,
-		notifier:        dep.Notifier,
+		events:          dep.Events,
 		fileAccessible:  fileAccessibleFn,
 		cron:            cron.New(),
 	}
 
-	s.cfgMu.Lock()
 	s.rescheduleLocked(cfg)
-	s.cfgMu.Unlock()
-	s.cron.Start()
 	return s
 }
+
+func (s *Service) Start() { s.cron.Start() }
 
 func (s *Service) Close() {
 	s.closeOnce.Do(func() {
@@ -144,32 +143,15 @@ func (s *Service) hasAutoWashEnabled() bool {
 	return cfg.EnablePriorityEpisodeWash || cfg.EnableSameGroupVersionWash
 }
 
-func (s *Service) loadTransferTrigger(ctx context.Context, torrentHash string) (downloader.Torrent, subscriber.Bangumi, bool) {
-	triggerTorrent, err := s.torrentOperator.Get(ctx, torrentHash)
-	if err != nil {
-		log.Warnf(ctx, "洗版查询触发种子失败(%s): %v", torrentHash, err)
-		return downloader.Torrent{}, subscriber.Bangumi{}, false
-	}
-	if triggerTorrent.SubscriptionID == "" || triggerTorrent.Status != downloader.TorrentStatusTransferred {
-		return downloader.Torrent{}, subscriber.Bangumi{}, false
-	}
-	triggerSub, err := s.subscriber.Get(ctx, triggerTorrent.SubscriptionID)
-	if err != nil {
-		log.Warnf(ctx, "洗版查询触发订阅失败(%s): %v", triggerTorrent.SubscriptionID, err)
-		return downloader.Torrent{}, subscriber.Bangumi{}, false
-	}
-	return triggerTorrent, triggerSub, true
-}
-
 func (s *Service) runAutoVersionWashLocked(
 	ctx context.Context,
 	triggerTorrent downloader.Torrent,
 	triggerSub subscriber.Bangumi,
 	auto bool,
-) {
+) (RunResp, error) {
 	triggerEpSet := extractTorrentEpisodeSet(ctx, s.bfParser, triggerSub, triggerTorrent)
 	if len(triggerEpSet) == 0 {
-		return
+		return RunResp{}, nil
 	}
 	scope := &versionWashScope{
 		subscription:    triggerSub,
@@ -178,44 +160,50 @@ func (s *Service) runAutoVersionWashLocked(
 	if !auto {
 		scope.excludeHash = triggerTorrent.Hash
 	}
-	if _, err := s.runVersionWashLocked(ctx, TriggerAutoTransfer, false, nil, scope); err != nil {
-		log.Errorf(ctx, "同订阅版本洗版执行失败(%s): %v", triggerTorrent.Hash, err)
-	}
+	return s.runVersionWashLocked(ctx, TriggerAutoTransfer, false, nil, scope)
 }
 
-func (s *Service) AfterTorrentTransfer(ctx context.Context, torrentHash string, auto bool) {
+func (s *Service) OnSubscriptionTorrentTransferred(ctx context.Context, event events.SubscriptionTorrentTransferred) error {
 	if !s.hasAutoWashEnabled() {
-		return
+		return nil
 	}
 
+	var priorityRun, versionRun RunResp
 	s.execMu.Lock()
-	defer s.execMu.Unlock()
+	defer s.unlockAndPublish(ctx, TriggerAutoTransfer, &priorityRun, &versionRun)
 
 	if !s.hasAutoWashEnabled() {
-		return
+		return nil
 	}
-	triggerTorrent, triggerSub, ok := s.loadTransferTrigger(ctx, torrentHash)
-	if !ok {
-		return
+	torrent, err := s.torrentOperator.Get(ctx, event.Hash)
+	if err != nil {
+		return fmt.Errorf("洗版查询触发种子失败: %w", err)
+	}
+	if torrent.SubscriptionID == "" || torrent.Status != downloader.TorrentStatusTransferred {
+		return nil
+	}
+	sub, err := s.subscriber.Get(ctx, torrent.SubscriptionID)
+	if err != nil {
+		return fmt.Errorf("洗版查询触发订阅(%s)失败: %w", torrent.SubscriptionID, err)
 	}
 
+	var priorityErr, versionErr error
 	if s.getConfig().EnablePriorityEpisodeWash {
-		if _, err := s.runPriorityEpisodeLocked(ctx, triggerTorrent, triggerSub, auto); err != nil {
-			log.Errorf(ctx, "优先级单集洗版执行失败(%s): %v", torrentHash, err)
-		}
+		priorityRun, priorityErr = s.runPriorityEpisodeLocked(ctx, torrent, sub, event.Auto)
 	}
 	if s.getConfig().EnableSameGroupVersionWash {
-		s.runAutoVersionWashLocked(ctx, triggerTorrent, triggerSub, auto)
+		versionRun, versionErr = s.runAutoVersionWashLocked(ctx, torrent, sub, event.Auto)
 	}
+	return errors.Join(priorityErr, versionErr)
 }
 
-func (s *Service) RunManual(ctx context.Context, req RunReq) (RunResp, error) {
+func (s *Service) RunManual(ctx context.Context, req RunReq) (resp RunResp, err error) {
 	switch req.Mode {
 	case ModeScheduledGroup:
 		return s.runScheduledGroup(ctx, TriggerManual, req.DryRun, req.TargetSubscriptionIDs, "")
 	case ModeSameGroupVersion:
 		s.execMu.Lock()
-		defer s.execMu.Unlock()
+		defer s.unlockAndPublish(ctx, TriggerManual, &resp)
 		return s.runVersionWashLocked(ctx, TriggerManual, req.DryRun, req.TargetHashes, nil)
 	default:
 		return RunResp{}, errs.NewBadRequest("不支持的洗版模式")
@@ -240,8 +228,7 @@ func (s *Service) runPriorityEpisodeLocked(
 		return resp, nil
 	}
 
-	deletedItems := s.executeTorrentTargets(ctx, targets, true, &resp)
-	s.notifyResult(ctx, ModePriorityEpisode, TriggerAutoTransfer, false, deletedItems, resp)
+	resp.deletedItems = s.executeTorrentTargets(ctx, targets, true, &resp)
 	return resp, nil
 }
 
@@ -287,11 +274,11 @@ func (s *Service) executeSubscriptionTargets(
 	ctx context.Context,
 	selected []WashSubscriptionTarget,
 	resp *RunResp,
-) []notice.WashDeletedItem {
-	deletedItems := make([]notice.WashDeletedItem, 0, len(selected))
+) []events.WashDeletedItem {
+	deletedItems := make([]events.WashDeletedItem, 0, len(selected))
 	for _, target := range selected {
-		deleted, skipped, partialDeleted, failErr := s.deleteSubscriptionTarget(ctx, target, resp)
-		deletedItems = append(deletedItems, partialDeleted...)
+		deleted, skipped, deletedItemsForTarget, failErr := s.deleteSubscriptionTarget(ctx, target, resp)
+		deletedItems = append(deletedItems, deletedItemsForTarget...)
 		if skipped {
 			resp.SkippedCount++
 			continue
@@ -306,13 +293,15 @@ func (s *Service) executeSubscriptionTargets(
 		}
 		if deleted {
 			resp.DeletedSubscriptions++
-			deletedItems = append(deletedItems, notice.WashDeletedItem{
-				BangumiName:  target.BangumiName,
-				Season:       target.Season,
-				ReleaseGroup: target.ReleaseGroup,
-				TargetName:   subscriptionTargetDisplayName(target),
-				TargetType:   "subscription",
-				Reason:       target.Reason,
+			deletedItems = append(deletedItems, events.WashDeletedItem{
+				BangumiName:    target.BangumiName,
+				Season:         target.Season,
+				ReleaseGroup:   target.ReleaseGroup,
+				SubscriptionID: target.SubscriptionID,
+				TargetID:       target.SubscriptionID,
+				TargetName:     subscriptionTargetDisplayName(target),
+				TargetType:     events.WashTargetSubscription,
+				Reason:         target.Reason,
 			})
 		}
 	}
@@ -325,11 +314,11 @@ func (s *Service) runScheduledGroup(
 	dryRun bool,
 	lockedSubIDs []string,
 	expectedScheduleTime string,
-) (RunResp, error) {
+) (resp RunResp, err error) {
 	s.execMu.Lock()
-	defer s.execMu.Unlock()
+	defer s.unlockAndPublish(ctx, trigger, &resp)
 
-	resp := newRunResp(ModeScheduledGroup, dryRun)
+	resp = newRunResp(ModeScheduledGroup, dryRun)
 	if !s.shouldRunScheduledGroup(trigger, dryRun, lockedSubIDs, expectedScheduleTime) {
 		return resp, nil
 	}
@@ -347,8 +336,7 @@ func (s *Service) runScheduledGroup(
 		return resp, nil
 	}
 
-	deletedItems := s.executeSubscriptionTargets(ctx, selected, &resp)
-	s.notifyResult(ctx, ModeScheduledGroup, trigger, dryRun, deletedItems, resp)
+	resp.deletedItems = s.executeSubscriptionTargets(ctx, selected, &resp)
 	return resp, nil
 }
 
@@ -538,8 +526,8 @@ func (s *Service) deleteSubTorrents(
 	target WashSubscriptionTarget,
 	subTorrents []downloader.Torrent,
 	resp *RunResp,
-) ([]notice.WashDeletedItem, error) {
-	deletedTorrents := make([]notice.WashDeletedItem, 0, len(subTorrents))
+) ([]events.WashDeletedItem, error) {
+	deletedTorrents := make([]events.WashDeletedItem, 0, len(subTorrents))
 	for _, t := range subTorrents {
 		outcome, delErr := s.deleteTorrentSafely(ctx, t.Hash, target.SubscriptionID, false)
 		switch outcome {
@@ -551,13 +539,15 @@ func (s *Service) deleteSubTorrents(
 			if targetName == "" {
 				targetName = t.Hash
 			}
-			deletedTorrents = append(deletedTorrents, notice.WashDeletedItem{
-				BangumiName:  target.BangumiName,
-				Season:       target.Season,
-				ReleaseGroup: target.ReleaseGroup,
-				TargetName:   targetName,
-				TargetType:   "torrent",
-				Reason:       target.Reason,
+			deletedTorrents = append(deletedTorrents, events.WashDeletedItem{
+				BangumiName:    target.BangumiName,
+				Season:         target.Season,
+				ReleaseGroup:   target.ReleaseGroup,
+				SubscriptionID: target.SubscriptionID,
+				TargetID:       t.Hash,
+				TargetName:     targetName,
+				TargetType:     events.WashTargetTorrent,
+				Reason:         target.Reason,
 			})
 		}
 	}
@@ -584,7 +574,7 @@ func (s *Service) deleteSubscriptionTarget(
 	ctx context.Context,
 	target WashSubscriptionTarget,
 	resp *RunResp,
-) (deleted bool, skipped bool, partialDeleted []notice.WashDeletedItem, err error) {
+) (deleted bool, skipped bool, deletedItemsForTarget []events.WashDeletedItem, err error) {
 	washable, err := s.verifySubscriptionWashable(ctx, target)
 	if err != nil || !washable {
 		return false, err == nil, nil, err
@@ -606,7 +596,7 @@ func (s *Service) deleteSubscriptionTarget(
 	if err != nil || !deleted {
 		return false, err == nil, deletedTorrents, err
 	}
-	return true, false, nil, nil
+	return true, false, deletedTorrents, nil
 }
 
 func (s *Service) loadVersionWashSnapshot(
@@ -664,8 +654,7 @@ func (s *Service) runVersionWashLocked(
 		return resp, nil
 	}
 
-	deletedItems := s.executeTorrentTargets(ctx, selected, true, &resp)
-	s.notifyResult(ctx, ModeSameGroupVersion, trigger, dryRun, deletedItems, resp)
+	resp.deletedItems = s.executeTorrentTargets(ctx, selected, true, &resp)
 	return resp, nil
 }
 
@@ -674,20 +663,22 @@ func (s *Service) executeTorrentTargets(
 	targets []WashTorrentTarget,
 	requireTransferred bool,
 	resp *RunResp,
-) []notice.WashDeletedItem {
-	deletedItems := make([]notice.WashDeletedItem, 0, len(targets))
+) []events.WashDeletedItem {
+	deletedItems := make([]events.WashDeletedItem, 0, len(targets))
 	for _, target := range targets {
 		outcome, err := s.deleteTorrentSafely(ctx, target.Hash, target.SubscriptionID, requireTransferred)
 		switch outcome {
 		case deleteOutcomeDeleted:
 			resp.DeletedTorrents++
-			deletedItems = append(deletedItems, notice.WashDeletedItem{
-				BangumiName:  target.BangumiName,
-				Season:       target.Season,
-				ReleaseGroup: target.ReleaseGroup,
-				TargetName:   target.TorrentName,
-				TargetType:   "torrent",
-				Reason:       target.Reason,
+			deletedItems = append(deletedItems, events.WashDeletedItem{
+				BangumiName:    target.BangumiName,
+				Season:         target.Season,
+				ReleaseGroup:   target.ReleaseGroup,
+				SubscriptionID: target.SubscriptionID,
+				TargetID:       target.Hash,
+				TargetName:     target.TorrentName,
+				TargetType:     events.WashTargetTorrent,
+				Reason:         target.Reason,
 			})
 		case deleteOutcomeSkipped:
 			resp.SkippedCount++
@@ -810,36 +801,16 @@ func (s *Service) loadGlobalSnapshot(ctx context.Context) ([]subscriber.Bangumi,
 	return subs, torrents, files, nil
 }
 
-func (s *Service) notifyResult(
-	ctx context.Context,
-	mode Mode,
-	trigger Trigger,
-	dryRun bool,
-	deletedItems []notice.WashDeletedItem,
-	resp RunResp,
-) {
-	if dryRun || s.notifier == nil {
-		return
-	}
-	deletedTotal := resp.DeletedSubscriptions + resp.DeletedTorrents
-	if deletedTotal == 0 && len(resp.Failures) == 0 {
-		return
-	}
-	var washErr error
-	if len(resp.Failures) > 0 {
-		lines := make([]string, 0, len(resp.Failures))
-		for _, f := range resp.Failures {
-			lines = append(lines, fmt.Sprintf("%s: %s", f.Name, f.Error))
+// 洗版结果的订阅者可以同步查询剩余清理目标，因此分发前先释放执行锁。
+func (s *Service) unlockAndPublish(ctx context.Context, trigger Trigger, runs ...*RunResp) {
+	s.execMu.Unlock()
+	for _, run := range runs {
+		if run.DryRun || (len(run.deletedItems) == 0 && len(run.Failures) == 0) {
+			continue
 		}
-		washErr = errors.New(strings.Join(lines, "\n"))
-	}
-	if err := s.notifier.NoticeWashed(ctx, notice.NoticeWashedReq{
-		Mode:    string(mode),
-		Trigger: string(trigger),
-		Deleted: deletedItems,
-		Error:   washErr,
-	}); err != nil {
-		log.Warnf(ctx, "发送洗版通知失败: %v", err)
+		s.events.WashRunFinished.Publish(ctx, events.WashRunFinished{
+			Mode: run.Mode, Trigger: trigger, Deleted: run.deletedItems, Failures: run.Failures,
+		})
 	}
 }
 

@@ -9,40 +9,33 @@ import (
 	"sync"
 	"time"
 
-	"github.com/MangataL/BangumiBuddy/internal/notice"
+	"github.com/MangataL/BangumiBuddy/internal/events"
 	"github.com/MangataL/BangumiBuddy/pkg/log"
 )
 
 var _ Interface = (*Manager)(nil)
 
 func NewManager(dep Dependency) *Manager {
-	ctx, cancel := context.WithCancel(context.Background())
-	m := &Manager{
+	return &Manager{
 		downloader: dep.Downloader,
 		torrentOp:  dep.TorrentOperator,
-		stop:       cancel,
 		config:     dep.Config,
-		notifier:   dep.Notifier,
+		events:     dep.Events,
 	}
-
-	go m.runMonitor(ctx)
-	return m
 }
 
 type Manager struct {
 	downloader Downloader
 	torrentOp  TorrentOperator
-	notifier   notice.Notifier
+	events     *events.Bus
 	config     Config
-
-	stop func()
 }
 
 type Dependency struct {
 	Downloader
 	TorrentOperator
 	Config
-	notice.Notifier
+	Events *events.Bus
 }
 
 type Config struct {
@@ -181,6 +174,10 @@ func (m *Manager) GetDownloadStatuses(ctx context.Context, hashes []string) ([]D
 	return m.downloader.GetDownloadStatuses(ctx, hashes)
 }
 
+func (m *Manager) Start(ctx context.Context) {
+	go m.runMonitor(ctx)
+}
+
 // runMonitor 启动监控任务
 func (m *Manager) runMonitor(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
@@ -196,23 +193,12 @@ func (m *Manager) runMonitor(ctx context.Context) {
 	}
 }
 
-// Close 关闭监控任务
-func (m *Manager) Close() {
-	m.stop()
+var downloadStatusTranslate = map[TorrentStatus]struct{}{
+	TorrentStatusDownloading:    {},
+	TorrentStatusDownloadError:  {},
+	TorrentStatusDownloaded:     {},
+	TorrentStatusDownloadPaused: {},
 }
-
-var (
-	downloadStatusTranslate = map[TorrentStatus]struct{}{
-		TorrentStatusDownloading:    {},
-		TorrentStatusDownloadError:  {},
-		TorrentStatusDownloaded:     {},
-		TorrentStatusDownloadPaused: {},
-	}
-	needNoticeStatus = map[TorrentStatus]struct{}{
-		TorrentStatusDownloadError: {},
-		TorrentStatusDownloaded:    {},
-	}
-)
 
 // checkDownloadStatus 检查下载状态并更新数据库
 func (m *Manager) checkDownloadStatus() {
@@ -265,19 +251,14 @@ func (m *Manager) checkDownloadStatus() {
 					FileNames: fileNames,
 				}); err != nil {
 					log.Errorf(ctx, "更新种子状态失败 [%s]: %v", status.Hash, err)
+					return
 				}
-				if _, ok := needNoticeStatus[currentStatus]; ok {
-					if err := m.notifier.NoticeDownloaded(ctx, notice.NoticeDownloadedReq{
-						RSSGUID:     torrent.RSSGUID,
-						TorrentName: torrent.Name,
-						Failed:      currentStatus == TorrentStatusDownloadError,
-						FailDetail:  statusDetail,
-						Cost:        status.Cost,
-						Size:        status.Size,
-					}); err != nil {
-						log.Errorf(ctx, "通知种子状态失败 [%s-%s]: %v", status.Hash, torrent.Name, err)
-					}
-				}
+				m.events.TorrentDownloadStatusChanged.Publish(ctx, events.TorrentDownloadStatusChanged{
+					Hash: torrent.Hash, TorrentName: torrent.Name, RSSGUID: torrent.RSSGUID,
+					PreviousStatus: torrent.Status, Status: currentStatus,
+					PreviousDetail: torrent.StatusDetail, Detail: statusDetail,
+					Cost: status.Cost, Size: status.Size,
+				})
 			}
 		}(status)
 	}

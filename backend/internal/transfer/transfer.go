@@ -16,9 +16,8 @@ import (
 	"github.com/samber/lo"
 
 	"github.com/MangataL/BangumiBuddy/internal/downloader"
+	"github.com/MangataL/BangumiBuddy/internal/events"
 	"github.com/MangataL/BangumiBuddy/internal/magnet"
-	"github.com/MangataL/BangumiBuddy/internal/notice"
-	"github.com/MangataL/BangumiBuddy/internal/scrape"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
 	"github.com/MangataL/BangumiBuddy/pkg/bangumifile"
 	"github.com/MangataL/BangumiBuddy/pkg/log"
@@ -31,43 +30,41 @@ import (
 var _ Interface = (*Transfer)(nil)
 
 func NewTransfer(dep Dependency) *Transfer {
-	ctx, cancel := context.WithCancel(context.Background())
-
-	transfer := &Transfer{
-		stop:            cancel,
+	return &Transfer{
 		config:          dep.Config,
 		torrentOperator: dep.TorrentOperator,
-		downloader:      dep.Downloader,
 		subscriber:      dep.Subscriber,
 		bfParser:        dep.BangumiFileParser,
 		transferFiles:   dep.TransferFiles,
-		notifier:        dep.Notifier,
+		events:          dep.Events,
 		magnetManager:   dep.MagnetManager,
 		fontSubsetter:   dep.FontOperator,
-		scraper:         dep.Scraper,
-		washer:          dep.Washer,
 	}
-
-	go transfer.run(ctx)
-	return transfer
 }
 
-type AfterTransferWasher interface {
-	AfterTorrentTransfer(ctx context.Context, torrentHash string, auto bool)
+type subscriptionLookup interface {
+	Get(context.Context, string) (subscriber.Bangumi, error)
+}
+
+type taskLookup interface {
+	GetTask(context.Context, string) (magnet.Task, error)
+}
+
+type torrentStore interface {
+	Get(context.Context, string) (downloader.Torrent, error)
+	List(context.Context, downloader.TorrentFilter) ([]downloader.Torrent, int, error)
+	SetTorrentStatus(context.Context, string, downloader.TorrentStatus, string, *downloader.SetTorrentStatusOptions) error
 }
 
 type Dependency struct {
 	Config
-	downloader.TorrentOperator
+	TorrentOperator   torrentStore
 	BangumiFileParser bangumifile.Parser
-	Downloader        downloader.Interface
-	Subscriber        subscriber.Interface
+	Subscriber        subscriptionLookup
 	TransferFiles     TransferFilesRepo
-	Notifier          notice.Notifier
-	MagnetManager     magnet.Interface
+	Events            *events.Bus
+	MagnetManager     taskLookup
 	FontOperator      subtitle.Subsetter
-	Scraper           scrape.Interface
-	Washer            AfterTransferWasher
 }
 
 type EpisodeParser interface {
@@ -109,23 +106,23 @@ type SubtitleRenameConfig struct {
 
 type Transfer struct {
 	ticker          *time.Ticker
-	stop            func()
 	config          Config
-	torrentOperator downloader.TorrentOperator
-	downloader      downloader.Interface
-	magnetManager   magnet.Interface
-	subscriber      subscriber.Interface
+	torrentOperator torrentStore
+	magnetManager   taskLookup
+	subscriber      subscriptionLookup
 	bfParser        bangumifile.Parser
 	transferFiles   TransferFilesRepo
-	notifier        notice.Notifier
+	events          *events.Bus
 	fontSubsetter   subtitle.Subsetter
-	scraper         scrape.Interface
-	washer          AfterTransferWasher
+}
+
+func (t *Transfer) Start(ctx context.Context) {
+	t.ticker = time.NewTicker(time.Duration(t.config.Interval) * time.Minute)
+	go t.run(ctx)
 }
 
 func (t *Transfer) run(ctx context.Context) {
-	interval := t.config.Interval
-	t.ticker = time.NewTicker(time.Duration(interval) * time.Minute)
+	defer t.ticker.Stop()
 
 	for {
 		select {
@@ -211,7 +208,9 @@ func (t *Transfer) transferTorrent(ctx context.Context, torrent downloader.Torre
 	if torrent.SubscriptionID != "" {
 		err = t.transferTorrentForSubscribe(ctx, torrent, fontSubsetter)
 	} else {
-		warning, err = t.transferTorrentForTask(ctx, torrent, fontSubsetter)
+		result := t.transferTorrentForTask(ctx, torrent, fontSubsetter)
+		t.events.MagnetTaskTransferProcessed.Publish(ctx, result)
+		warning, err = result.Warning, result.Err
 	}
 	transferState, transferDetail := resolveTorrentTransferStatus(warning, err)
 	if setErr := t.torrentOperator.SetTorrentStatus(ctx, torrent.Hash, transferState, transferDetail, &downloader.SetTorrentStatusOptions{
@@ -219,8 +218,8 @@ func (t *Transfer) transferTorrent(ctx context.Context, torrent downloader.Torre
 	}); setErr != nil {
 		return errors.WithMessagef(setErr, "设置种子(%s)转移状态失败", torrent.Hash)
 	}
-	if torrent.SubscriptionID != "" && err == nil && t.washer != nil {
-		t.washer.AfterTorrentTransfer(ctx, torrent.Hash, auto)
+	if torrent.SubscriptionID != "" && err == nil {
+		t.events.SubscriptionTorrentTransferred.Publish(ctx, events.SubscriptionTorrentTransferred{Hash: torrent.Hash, Auto: auto})
 	}
 	return err
 }
@@ -233,7 +232,9 @@ func (t *Transfer) transferTorrentForSubscribe(ctx context.Context, torrent down
 		if !utils.IsMediaFile(path) {
 			continue
 		}
-		if err := t.transferFileForSubscribe(ctx, torrent, path, fileName, fontSubsetter); err != nil {
+		result := t.transferFileForSubscribe(ctx, torrent, path, fileName, fontSubsetter)
+		t.events.SubscriptionFileProcessed.Publish(ctx, result)
+		if err := result.Err; err != nil {
 			log.Errorf(ctx, "文件 %s 转移失败： %v", fileName, err)
 			transferErr.Append(err, fileName)
 		}
@@ -241,64 +242,18 @@ func (t *Transfer) transferTorrentForSubscribe(ctx context.Context, torrent down
 	return transferErr.ErrorOrNil()
 }
 
-func (t *Transfer) notifySubscriptionTransfer(
-	ctx context.Context,
-	torrent downloader.Torrent,
-	bangumi subscriber.Bangumi,
-	fileName, newFilePath string,
-	transferred bool,
-	transferErr error,
-) {
-	if !transferred && (torrent.Status == downloader.TorrentStatusTransferredError || transferErr == nil) {
-		return
+func (t *Transfer) transferFileForSubscribe(ctx context.Context, torrent downloader.Torrent, path, fileName string, fontSubsetter subtitle.Subsetter) events.SubscriptionFileProcessed {
+	result := events.SubscriptionFileProcessed{
+		SubscriptionID: torrent.SubscriptionID, Hash: torrent.Hash, RSSGUID: torrent.RSSGUID,
+		FileName: fileName, PreviousStatus: torrent.Status, Outcome: events.FileFailed,
 	}
-	if err := t.notifier.NoticeSubscriptionTransferred(ctx, notice.NoticeSubscriptionTransferredReq{
-		RSSGUID:       torrent.RSSGUID,
-		FileName:      fileName,
-		BangumiName:   bangumi.Name,
-		Season:        bangumi.Season,
-		ReleaseGroup:  bangumi.ReleaseGroup,
-		Poster:        bangumi.PosterURL,
-		MediaFilePath: newFilePath,
-		Error:         transferErr,
-	}); err != nil {
-		log.Warnf(ctx, "通知转移失败: %v", err)
-	}
-}
-
-func (t *Transfer) finishSubscribeFileTransfer(
-	ctx context.Context,
-	subscriptionID string,
-	bangumi subscriber.Bangumi,
-	episode int,
-	newFilePath string,
-	transferred bool,
-) {
-	if episode > 0 {
-		if err := t.subscriber.HandleEpisodeTransferred(ctx, subscriptionID, episode); err != nil {
-			log.Warnf(ctx, "更新订阅信息失败: %v", err)
-		}
-	}
-	if !transferred || !t.scraper.Enable() {
-		return
-	}
-	if err := t.scraper.AddMetadataFillTask(ctx, scrape.AddMetadataFillTaskReq{
-		FilePath:    newFilePath,
-		TMDBID:      bangumi.TMDBID,
-		BangumiName: bangumi.Name,
-		PosterURL:   bangumi.PosterURL,
-		Season:      bangumi.Season,
-		Episode:     episode,
-	}); err != nil {
-		log.Warnf(ctx, "添加元数据填充任务失败: %v", err)
-	}
-}
-
-func (t *Transfer) transferFileForSubscribe(ctx context.Context, torrent downloader.Torrent, path, fileName string, fontSubsetter subtitle.Subsetter) error {
 	bangumi, err := t.subscriber.Get(ctx, torrent.SubscriptionID)
 	if err != nil {
-		return errors.WithMessage(err, "文件转移时获取番剧信息失败")
+		result.Err = errors.WithMessage(err, "文件转移时获取番剧信息失败")
+		return result
 	}
+	media := bangumi.EventMedia()
+	result.Media = &media
 	meta := Meta{
 		ChineseName:     bangumi.Name,
 		Year:            bangumi.Year,
@@ -311,21 +266,36 @@ func (t *Transfer) transferFileForSubscribe(ctx context.Context, torrent downloa
 		ReleaseGroup:    bangumi.ReleaseGroup,
 		FontSubsetter:   fontSubsetter,
 	}
-	checkPriority := func(ctx context.Context, newFileID string) (bool, error) {
-		return t.checkPriority(ctx, newFilePriority{
-			newFileID: newFileID,
-			fileName:  fileName,
-			priority:  bangumi.Priority,
-		})
+	log.Infof(ctx, "开始转移文件 %s", meta.FileName)
+	bf, err := t.bfParser.Parse(ctx, meta.FileName,
+		bangumifile.WithEpisodeLocation(meta.EpisodeLocation),
+		bangumifile.WithEpisodeOffset(meta.EpisodeOffset),
+	)
+	if err != nil {
+		result.Err = err
+		return result
+	}
+	result.Episode = bf.Episode
+
+	newFileID := fmt.Sprintf("%s/%d/%d", meta.ChineseName, meta.Season, result.Episode)
+
+	shouldTransfer, err := t.checkPriority(ctx, newFilePriority{newFileID: newFileID, fileName: meta.FileName, priority: bangumi.Priority})
+	if err != nil {
+		result.Err = errors.WithMessage(err, "检查优先级失败")
+		return result
+	}
+	if !shouldTransfer {
+		result.Outcome = events.FileSkippedByPriority
+		return result
 	}
 
-	episode, newFilePath, transferred, err := t.transferFileWithCheckers(ctx, meta, checkPriority)
-	t.notifySubscriptionTransfer(ctx, torrent, bangumi, fileName, newFilePath, transferred, err)
+	_, newFilePath, err := t.transferFileForTV(ctx, meta, result.Episode, newFileID)
 	if err != nil {
-		return err
+		result.Err = errors.WithMessage(err, "转移文件失败")
+		return result
 	}
-	t.finishSubscribeFileTransfer(ctx, torrent.SubscriptionID, bangumi, episode, newFilePath, transferred)
-	return nil
+	result.Outcome, result.LibraryPath = events.FileTransferred, newFilePath
+	return result
 }
 
 type newFilePriority struct {
@@ -394,38 +364,6 @@ func (t *Transfer) checkPriority(ctx context.Context, newFilePriority newFilePri
 		}),
 	)
 	return true, nil
-}
-
-type transferChecker func(ctx context.Context, newFileID string) (bool, error)
-
-func (t *Transfer) transferFileWithCheckers(ctx context.Context, meta Meta, checkers ...transferChecker) (int, string, bool, error) {
-	log.Infof(ctx, "开始转移文件 %s", meta.FileName)
-	bf, err := t.bfParser.Parse(ctx, meta.FileName,
-		bangumifile.WithEpisodeLocation(meta.EpisodeLocation),
-		bangumifile.WithEpisodeOffset(meta.EpisodeOffset),
-	)
-	if err != nil {
-		return 0, "", false, err
-	}
-	episode := bf.Episode
-
-	newFileID := fmt.Sprintf("%s/%s/%s", meta.ChineseName, strconv.Itoa(meta.Season), strconv.Itoa(episode))
-
-	for _, checker := range checkers {
-		shouldTransfer, err := checker(ctx, newFileID)
-		if err != nil {
-			return 0, "", false, errors.WithMessage(err, "检查优先级失败")
-		}
-		if !shouldTransfer {
-			return episode, "", false, nil
-		}
-	}
-
-	_, newFilePath, err := t.transferFileForTV(ctx, meta, episode, newFileID)
-	if err != nil {
-		return 0, "", false, errors.WithMessage(err, "转移文件失败")
-	}
-	return episode, newFilePath, true, nil
 }
 
 func (t *Transfer) transferFileForTV(ctx context.Context, meta Meta, episode int, newFileID string) (originFile string, newFilePath string, err error) {
@@ -629,11 +567,16 @@ type taskMedia struct {
 	meta Meta
 }
 
-func (t *Transfer) transferTorrentForTask(ctx context.Context, torrent downloader.Torrent, fontSubsetter subtitle.Subsetter) (string, error) {
+func (t *Transfer) transferTorrentForTask(ctx context.Context, torrent downloader.Torrent, fontSubsetter subtitle.Subsetter) events.MagnetTaskTransferProcessed {
+	result := events.MagnetTaskTransferProcessed{
+		Hash: torrent.Hash, TaskID: torrent.TaskID, TorrentName: torrent.Name, PreviousStatus: torrent.Status,
+	}
 	task, err := t.magnetManager.GetTask(ctx, torrent.TaskID)
 	if err != nil {
-		return "", errors.WithMessage(err, "获取任务失败")
+		result.Err = errors.WithMessage(err, "获取任务失败")
+		return result
 	}
+	result.Media = &events.Media{Name: task.Meta.ChineseName, TMDBID: task.Meta.TMDBID, ReleaseGroup: task.Meta.ReleaseGroup}
 	if fontSubsetter == nil {
 		fontSubsetter = t.fontSubsetter
 	}
@@ -667,18 +610,17 @@ func (t *Transfer) transferTorrentForTask(ctx context.Context, torrent downloade
 		}
 	}
 
-	var warning string
 	if t.config.EnableSubtitleSubset {
 		missing := prepareTaskSubtitles(ctx, torrent.Path, media, fontSubsetter)
 		if len(missing) > 0 {
 			if t.config.IgnoreSubsetError {
-				warning = "字幕子集化警告：" + missing.Error()
+				result.Warning = "字幕子集化警告：" + missing.Error()
 			} else {
 				err = missing
 			}
 		}
 	}
-	successFilePaths := make(map[string]string)
+	result.Transferred = make(map[string]string)
 	if err == nil {
 		transferErr := &transferError{fileNum: len(media)}
 		for _, m := range media {
@@ -694,23 +636,13 @@ func (t *Transfer) transferTorrentForTask(ctx context.Context, torrent downloade
 				log.Errorf(ctx, "文件 %s 转移失败：%v", m.file.FileName, fileErr)
 				transferErr.Append(fileErr, m.file.FileName)
 			} else {
-				successFilePaths[origin] = dest
+				result.Transferred[origin] = dest
 			}
 		}
 		err = transferErr.ErrorOrNil()
 	}
-	if torrent.Status != downloader.TorrentStatusTransferredError || err == nil {
-		if notifyErr := t.notifier.NoticeTaskTransferred(ctx, notice.NoticeTaskTransferredReq{
-			BangumiName:    task.Meta.ChineseName,
-			TorrentName:    torrent.Name,
-			Error:          err,
-			Warning:        warning,
-			MediaFilePaths: successFilePaths,
-		}); notifyErr != nil {
-			log.Warnf(ctx, "通知任务转移结果失败: %v", notifyErr)
-		}
-	}
-	return warning, err
+	result.Err = err
+	return result
 }
 
 // isFontArchive 判断文件名是否为包含 "fonts" 的压缩包
@@ -1022,10 +954,6 @@ func (t *Transfer) transferForTaskMovie(ctx context.Context, meta Meta, newFileI
 	newPath := filepath.Join(t.config.MoviePath, t.replaceCommonVar(t.config.MovieFormat, meta))
 	originFile, newFilePath, err := t.transferFile(ctx, newPath, meta, newFileID)
 	return originFile, newFilePath, err
-}
-
-func (t *Transfer) Close() {
-	t.stop()
 }
 
 func (t *Transfer) Reload(config interface{}) error {

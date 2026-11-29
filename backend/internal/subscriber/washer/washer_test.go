@@ -19,8 +19,8 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/MangataL/BangumiBuddy/internal/downloader"
+	"github.com/MangataL/BangumiBuddy/internal/events"
 	"github.com/MangataL/BangumiBuddy/internal/notice"
-	"github.com/MangataL/BangumiBuddy/internal/scrape"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
 	"github.com/MangataL/BangumiBuddy/internal/transfer"
 	transferrepo "github.com/MangataL/BangumiBuddy/internal/transfer/repository"
@@ -78,10 +78,6 @@ func (m *memSubscriber) DeleteSubscription(_ context.Context, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.subs, id)
-	return nil
-}
-
-func (m *memSubscriber) HandleEpisodeTransferred(_ context.Context, _ string, _ int) error {
 	return nil
 }
 
@@ -194,6 +190,7 @@ type testEnv struct {
 	manager   *downloader.Manager
 	tfRepo    transfer.TransferFilesRepo
 	notifier  *spyNotifier
+	bus       *events.Bus
 	svc       *Service
 	dlDir     string
 	mediaDir  string
@@ -215,11 +212,12 @@ func newTestEnv(t *testing.T, cfg Config, nowFn func() time.Time, subs ...subscr
 		statusErrHashes: make(map[string]error),
 	}
 	notifier := &spyNotifier{}
+	bus := &events.Bus{}
+	notice.Subscribe(bus, notifier)
 	manager := downloader.NewManager(downloader.Dependency{
 		Downloader:      dl,
 		TorrentOperator: torrentOp,
 	})
-	t.Cleanup(manager.Close)
 
 	svc := New(Dependency{
 		Config:            cfg,
@@ -228,8 +226,10 @@ func newTestEnv(t *testing.T, cfg Config, nowFn func() time.Time, subs ...subscr
 		TorrentOperator:   torrentOp,
 		TransferFiles:     tfRepo,
 		BangumiFileParser: anito.NewParser(),
-		Notifier:          notifier,
+		Events:            bus,
 	})
+	bus.SubscriptionTorrentTransferred.Subscribe(svc.OnSubscriptionTorrentTransferred)
+	svc.Start()
 	t.Cleanup(svc.Close)
 
 	return &testEnv{
@@ -241,6 +241,7 @@ func newTestEnv(t *testing.T, cfg Config, nowFn func() time.Time, subs ...subscr
 		manager:   manager,
 		tfRepo:    tfRepo,
 		notifier:  notifier,
+		bus:       bus,
 		svc:       svc,
 		dlDir:     t.TempDir(),
 		mediaDir:  t.TempDir(),
@@ -335,7 +336,23 @@ func TestMode1_PriorityEpisodeWash(t *testing.T) {
 		}, t2)
 		mediaPath := env.addTransferred(subHigh, highT, "[ANi] Frieren - 01.mkv", 1)
 
-		env.svc.AfterTorrentTransfer(t.Context(), highT.Hash, true)
+		previewed := false
+		env.bus.WashRunFinished.Subscribe(func(ctx context.Context, _ events.WashRunFinished) error {
+			_, err := env.svc.RunManual(ctx, RunReq{Mode: ModeSameGroupVersion, DryRun: true})
+			previewed = err == nil
+			return err
+		})
+		done := make(chan struct{})
+		go func() {
+			env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: highT.Hash, Auto: true})
+			close(done)
+		}()
+		select {
+		case <-done:
+			require.True(t, previewed, "洗版结果的订阅者应能预览剩余目标")
+		case <-time.After(3 * time.Second):
+			t.Fatal("结果分发未完成，检查预览是否在等待洗版执行锁")
+		}
 
 		_, err := env.torrentOp.Get(t.Context(), lowT.Hash)
 		assert.Error(t, err, "low-priority torrent should be deleted")
@@ -362,7 +379,7 @@ func TestMode1_PriorityEpisodeWash(t *testing.T) {
 		}, t2)
 		env.addTransferred(subHigh, highT, "[ANi] Frieren - 01.mkv", 1)
 
-		env.svc.AfterTorrentTransfer(t.Context(), lowT.Hash, true)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: lowT.Hash, Auto: true})
 
 		_, err := env.torrentOp.Get(t.Context(), lowT.Hash)
 		assert.Error(t, err)
@@ -382,7 +399,7 @@ func TestMode1_PriorityEpisodeWash(t *testing.T) {
 		}, t2)
 		env.addTransferred(subHigh, highT, "[ANi] Frieren - 01.mkv", 1)
 
-		env.svc.AfterTorrentTransfer(t.Context(), lowT.Hash, false)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: lowT.Hash, Auto: false})
 
 		_, err := env.torrentOp.Get(t.Context(), lowT.Hash)
 		assert.NoError(t, err, "manual trigger must never delete trigger torrent")
@@ -401,7 +418,7 @@ func TestMode1_PriorityEpisodeWash(t *testing.T) {
 		}, t2)
 		env.addTransferred(subHigh, highT, "[ANi] Frieren - 01.mkv", 1)
 
-		env.svc.AfterTorrentTransfer(t.Context(), highT.Hash, true)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: highT.Hash, Auto: true})
 
 		_, err := env.torrentOp.Get(t.Context(), eqT.Hash)
 		assert.NoError(t, err)
@@ -426,7 +443,7 @@ func TestMode1_PriorityEpisodeWash(t *testing.T) {
 		env.addTransferred(subHigh, highT, "[ANi] Frieren - 01.mkv", 1)
 		env.addTransferred(subLow, packT, "[LoliHouse] Frieren - 02.mkv", 2)
 
-		env.svc.AfterTorrentTransfer(t.Context(), highT.Hash, true)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: highT.Hash, Auto: true})
 
 		_, err := env.torrentOp.Get(t.Context(), packT.Hash)
 		assert.NoError(t, err, "partial collection must not be washed")
@@ -449,7 +466,7 @@ func TestMode1_PriorityEpisodeWash(t *testing.T) {
 		env.dl.failHashes[lowT.Hash] = errors.New("torrent already removed")
 		env.dl.absentHashes[lowT.Hash] = true
 
-		env.svc.AfterTorrentTransfer(t.Context(), highT.Hash, true)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: highT.Hash, Auto: true})
 
 		_, err := env.torrentOp.Get(t.Context(), lowT.Hash)
 		assert.Error(t, err)
@@ -480,6 +497,11 @@ func TestMode2_ScheduledGroupWash(t *testing.T) {
 		}, t1)
 		mediaPath := env.addTransferred(subA, tA, "[ANi] Frieren - 01.mkv", 1)
 
+		var runs []events.WashRunFinished
+		env.bus.WashRunFinished.Subscribe(func(_ context.Context, e events.WashRunFinished) error {
+			runs = append(runs, e)
+			return nil
+		})
 		dryResp, err := env.svc.RunManual(t.Context(), RunReq{Mode: ModeScheduledGroup, DryRun: true})
 		require.NoError(t, err)
 		assert.True(t, dryResp.DryRun)
@@ -495,6 +517,8 @@ func TestMode2_ScheduledGroupWash(t *testing.T) {
 		assert.True(t, env.sub.has("sub-b"))
 		assert.Empty(t, env.notifier.snapshot())
 
+		require.Empty(t, runs)
+
 		raw, err := json.Marshal(dryResp)
 		require.NoError(t, err)
 		assert.Contains(t, string(raw), `"torrentNames":["[LoliHouse] Frieren - 01.mkv"]`)
@@ -505,6 +529,8 @@ func TestMode2_ScheduledGroupWash(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 0, emptyResp.DeletedSubscriptions)
 		assert.True(t, env.sub.has("sub-b"))
+
+		require.Empty(t, runs)
 
 		execResp, err := env.svc.RunManual(t.Context(), RunReq{
 			Mode:                  ModeScheduledGroup,
@@ -524,6 +550,10 @@ func TestMode2_ScheduledGroupWash(t *testing.T) {
 		assert.NoError(t, err)
 		assert.FileExists(t, mediaPath)
 
+		require.Len(t, runs, 1)
+		require.Len(t, runs[0].Deleted, 2)
+		assert.Equal(t, tB.Hash, runs[0].Deleted[0].TargetID)
+		assert.Equal(t, subB.SubscriptionID, runs[0].Deleted[1].TargetID)
 		notices := env.notifier.snapshot()
 		require.Len(t, notices, 1)
 		assert.Equal(t, string(ModeScheduledGroup), notices[0].Mode)
@@ -660,7 +690,7 @@ func TestMode3_SubscriptionVersionWash(t *testing.T) {
 			env.addTransferred(subA, v2, "[ANi] Frieren - 01v2.mkv", 1)
 
 			if trigger == "auto" {
-				env.svc.AfterTorrentTransfer(t.Context(), v2.Hash, true)
+				env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: v2.Hash, Auto: true})
 			} else {
 				preview, err := env.svc.RunManual(t.Context(), RunReq{Mode: ModeSameGroupVersion, DryRun: true})
 				require.NoError(t, err)
@@ -919,8 +949,8 @@ func TestSafetyInvariantsAndEdgeCases(t *testing.T) {
 		}, t2)
 		env.addTransferred(subA, tA, "[ANi] Frieren - 01.mkv", 1)
 
-		env.svc.AfterTorrentTransfer(t.Context(), magnetT.Hash, true)
-		env.svc.AfterTorrentTransfer(t.Context(), tA.Hash, true)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: magnetT.Hash, Auto: true})
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: tA.Hash, Auto: true})
 		_, err := env.svc.RunManual(t.Context(), RunReq{Mode: ModeSameGroupVersion, DryRun: true})
 		require.NoError(t, err)
 
@@ -941,7 +971,7 @@ func TestSafetyInvariantsAndEdgeCases(t *testing.T) {
 		}, t2)
 		env.addTransferred(subA, v2, "[ANi] Frieren - 01v2.mkv", 1)
 
-		env.svc.AfterTorrentTransfer(t.Context(), v1.Hash, false)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: v1.Hash, Auto: false})
 
 		_, err := env.torrentOp.Get(t.Context(), v1.Hash)
 		assert.NoError(t, err, "manual transfer trigger must not delete trigger torrent itself")
@@ -985,12 +1015,6 @@ func TestSafetyInvariantsAndEdgeCases(t *testing.T) {
 	})
 }
 
-type noopScraper struct {
-	scrape.Interface
-}
-
-func (noopScraper) Enable() bool { return false }
-
 type testLinkTransfer struct{}
 
 func (testLinkTransfer) Transfer(_ context.Context, src, dst string) (string, error) {
@@ -1008,7 +1032,7 @@ func TestRegression_ReviewFixes(t *testing.T) {
 	t2 := time.Date(2026, 3, 2, 10, 0, 0, 0, time.UTC)
 	t3 := time.Date(2026, 3, 3, 10, 0, 0, 0, time.UTC)
 
-	t.Run("Fix1: transfer completes and triggers AfterTorrentTransfer to wash low-priority torrent", func(t *testing.T) {
+	t.Run("Fix1: transfer completes and triggers SubscriptionTorrentTransferred to wash low-priority torrent", func(t *testing.T) {
 		subHigh := subscriber.Bangumi{SubscriptionID: "sub-hi", Name: "Frieren", Season: 1, ReleaseGroup: "ANi", Priority: 10, Active: true}
 		subLow := subscriber.Bangumi{SubscriptionID: "sub-lo", Name: "Frieren", Season: 1, ReleaseGroup: "LoliHouse", Priority: 5, Active: true}
 		env := newTestEnv(t, Config{EnablePriorityEpisodeWash: true}, nil, subHigh, subLow)
@@ -1031,15 +1055,11 @@ func TestRegression_ReviewFixes(t *testing.T) {
 				TransferType: t.Name(),
 			},
 			TorrentOperator:   env.torrentOp,
-			Downloader:        env.manager,
 			Subscriber:        env.sub,
 			TransferFiles:     env.tfRepo,
-			Notifier:          env.notifier,
-			Scraper:           noopScraper{},
+			Events:            env.bus,
 			BangumiFileParser: anito.NewParser(),
-			Washer:            env.svc,
 		})
-		t.Cleanup(tr.Close)
 
 		require.NoError(t, tr.Transfer(t.Context(), highT.Hash))
 
@@ -1068,7 +1088,7 @@ func TestRegression_ReviewFixes(t *testing.T) {
 		}, t2)
 		env.addTransferred(subHigh, high1, "[ANi] Frieren - 01.mkv", 1)
 
-		env.svc.AfterTorrentTransfer(t.Context(), high1.Hash, true)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: high1.Hash, Auto: true})
 		_, err := env.torrentOp.Get(t.Context(), dualEp.Hash)
 		assert.NoError(t, err, "01+02.mkv must NOT be washed when only episode 1 is covered")
 
@@ -1084,11 +1104,11 @@ func TestRegression_ReviewFixes(t *testing.T) {
 		}, t3)
 		env.addTransferred(subHigh, high4, "[ANi] Frieren - 04.mkv", 4)
 
-		env.svc.AfterTorrentTransfer(t.Context(), high2.Hash, true)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: high2.Hash, Auto: true})
 		_, err = env.torrentOp.Get(t.Context(), dualEp.Hash)
 		assert.Error(t, err, "01+02.mkv should be washed once both episode 1 and episode 2 are covered")
 
-		env.svc.AfterTorrentTransfer(t.Context(), high4.Hash, true)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: high4.Hash, Auto: true})
 		_, err = env.torrentOp.Get(t.Context(), ambigRange.Hash)
 		assert.NoError(t, err, "ambiguous multi-episode range 01-04.mkv must never be washed")
 	})
@@ -1269,7 +1289,7 @@ func TestRegression_ReviewFixes(t *testing.T) {
 					env.dl.statusErrHashes[lowT.Hash] = tc.statusErr
 				}
 
-				env.svc.AfterTorrentTransfer(t.Context(), highT.Hash, true)
+				env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: highT.Hash, Auto: true})
 
 				_, err := env.torrentOp.Get(t.Context(), lowT.Hash)
 				assert.NoError(t, err, "DB row must stay intact when downloader deletion fails")
@@ -1324,7 +1344,7 @@ func TestRegression_ReviewFixes(t *testing.T) {
 		env.addTransferred(subHigh, hiEp1v2, "[ANi] Frieren - 01v2.mkv", 1)
 		env.addTransferred(subHigh, hiEp2v2, "[ANi] Frieren - 02v2.mkv", 2)
 
-		env.svc.AfterTorrentTransfer(t.Context(), hiEp2v2.Hash, true)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: hiEp2v2.Hash, Auto: true})
 
 		_, err := env.torrentOp.Get(t.Context(), lowEp2.Hash)
 		assert.Error(t, err, "low-priority E02 intersecting trigger must be washed")
@@ -1344,7 +1364,7 @@ func TestRegression_ReviewFixes(t *testing.T) {
 		assert.Equal(t, hiEp1v1.Hash, manualResp.TorrentTargets[0].Hash)
 	})
 
-	t.Run("Fix9: re-checks config after acquiring execMu for AfterTorrentTransfer and TriggerScheduled", func(t *testing.T) {
+	t.Run("Fix9: re-checks config after acquiring execMu for SubscriptionTorrentTransferred and TriggerScheduled", func(t *testing.T) {
 		subHigh := subscriber.Bangumi{SubscriptionID: "sub-hi", Name: "Frieren", Season: 1, ReleaseGroup: "ANi", Priority: 10, Active: false}
 		subLow := subscriber.Bangumi{SubscriptionID: "sub-lo", Name: "Frieren", Season: 1, ReleaseGroup: "LoliHouse", Priority: 5, Active: false}
 		env := newTestEnv(t, Config{
@@ -1367,7 +1387,7 @@ func TestRegression_ReviewFixes(t *testing.T) {
 		env.svc.execMu.Lock()
 		afterDone := make(chan struct{})
 		go func() {
-			env.svc.AfterTorrentTransfer(t.Context(), highT.Hash, true)
+			env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: highT.Hash, Auto: true})
 			close(afterDone)
 		}()
 		schedDone := make(chan RunResp, 1)
@@ -1390,7 +1410,7 @@ func TestRegression_ReviewFixes(t *testing.T) {
 		schedResp := <-schedDone
 		assert.Equal(t, 0, schedResp.DeletedSubscriptions)
 		_, err := env.torrentOp.Get(t.Context(), lowT.Hash)
-		assert.NoError(t, err, "disabled AfterTorrentTransfer must not delete after waking up")
+		assert.NoError(t, err, "disabled SubscriptionTorrentTransferred must not delete after waking up")
 		assert.True(t, env.sub.has(subLow.SubscriptionID), "stale scheduled trigger must abort when schedule time changed")
 	})
 
@@ -1415,6 +1435,11 @@ func TestRegression_ReviewFixes(t *testing.T) {
 		}, t2)
 		env.dl.failHashes[tBFail.Hash] = errors.New("qbit timeout")
 
+		var runs []events.WashRunFinished
+		env.bus.WashRunFinished.Subscribe(func(_ context.Context, e events.WashRunFinished) error {
+			runs = append(runs, e)
+			return nil
+		})
 		resp, err := env.svc.RunManual(t.Context(), RunReq{
 			Mode:                  ModeScheduledGroup,
 			TargetSubscriptionIDs: []string{"sub-b"},
@@ -1429,6 +1454,10 @@ func TestRegression_ReviewFixes(t *testing.T) {
 		_, err = env.torrentOp.Get(t.Context(), tBFail.Hash)
 		assert.NoError(t, err)
 
+		require.Len(t, runs, 1)
+		require.Equal(t, resp.Failures, runs[0].Failures)
+		require.Len(t, runs[0].Deleted, 1)
+		assert.Equal(t, tBOk.Hash, runs[0].Deleted[0].TargetID)
 		notices := env.notifier.snapshot()
 		require.Len(t, notices, 1)
 		assert.Error(t, notices[0].Error)
@@ -1457,7 +1486,7 @@ func TestRegression_ReviewRound2Fixes(t *testing.T) {
 		}, t2)
 		env.addTransferred(subHigh, high1, "[ANi] Frieren - 01.mkv", 1)
 
-		env.svc.AfterTorrentTransfer(t.Context(), high1.Hash, true)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: high1.Hash, Auto: true})
 
 		_, err := env.torrentOp.Get(t.Context(), dualEp.Hash)
 		assert.NoError(t, err, "multi-episode file matched via custom EpisodeLocation must not be washed")
@@ -1485,7 +1514,7 @@ func TestRegression_ReviewRound2Fixes(t *testing.T) {
 		}, t2)
 		env.addTransferred(subS1High, tS1High, "[ANi] Frieren - 01.mkv", 1)
 
-		env.svc.AfterTorrentTransfer(t.Context(), tS1High.Hash, true)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: tS1High.Hash, Auto: true})
 
 		_, err := env.torrentOp.Get(t.Context(), tS1Low.Hash)
 		assert.Error(t, err)
@@ -1527,7 +1556,7 @@ func TestRegression_ReviewRound2Fixes(t *testing.T) {
 			NewFileID:      "Frieren/1/1",
 		}))
 
-		env.svc.AfterTorrentTransfer(t.Context(), highV2.Hash, true)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: highV2.Hash, Auto: true})
 
 		_, err := env.torrentOp.Get(t.Context(), lowT.Hash)
 		assert.NoError(t, err, "low-priority playable torrent must not be washed when replacement is a dangling symlink")
@@ -1535,7 +1564,7 @@ func TestRegression_ReviewRound2Fixes(t *testing.T) {
 		assert.NoError(t, err, "same-group v1 torrent must not be washed when replacement is a dangling symlink")
 
 		require.NoError(t, os.WriteFile(targetFile, []byte("playable"), 0644))
-		env.svc.AfterTorrentTransfer(t.Context(), highV2.Hash, true)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: highV2.Hash, Auto: true})
 
 		_, err = env.torrentOp.Get(t.Context(), lowT.Hash)
 		assert.Error(t, err, "low-priority torrent should be washed once replacement symlink resolves to a file")
@@ -1609,14 +1638,14 @@ func TestRegression_ReviewRound2Fixes(t *testing.T) {
 		env.addTransferred(subHigh, highT, "[ANi] Frieren - 01.mkv", 1)
 		env.dl.absentHashes[lowT.Hash] = true
 
-		env.svc.AfterTorrentTransfer(t.Context(), highT.Hash, true)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: highT.Hash, Auto: true})
 
 		_, err := env.torrentOp.Get(t.Context(), lowT.Hash)
 		assert.NoError(t, err, "DB row must stay intact when absent torrent still has files on disk")
 		assert.FileExists(t, filepath.Join(lowT.Path, lowT.FileNames[0]), "lingering file at stale path must not be deleted by os.Remove")
 
 		require.NoError(t, os.Remove(filepath.Join(lowT.Path, lowT.FileNames[0])))
-		env.svc.AfterTorrentTransfer(t.Context(), highT.Hash, true)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: highT.Hash, Auto: true})
 
 		_, err = env.torrentOp.Get(t.Context(), lowT.Hash)
 		assert.Error(t, err, "DB row should be cleaned up once old path files are already gone")
@@ -1643,7 +1672,7 @@ func TestRegression_ReviewRound3Fixes(t *testing.T) {
 		}, t2)
 		env.addTransferred(subHigh, high12, "[ANi] Frieren - 12.mkv", 12)
 
-		env.svc.AfterTorrentTransfer(t.Context(), high12.Hash, true)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: high12.Hash, Auto: true})
 		_, err := env.torrentOp.Get(t.Context(), dualChinese.Hash)
 		assert.NoError(t, err, "Chinese multi-episode file must NOT be washed when only E12 is replaced")
 
@@ -1653,7 +1682,7 @@ func TestRegression_ReviewRound3Fixes(t *testing.T) {
 		}, t3)
 		env.addTransferred(subHigh, high13, "[ANi] Frieren - 13.mkv", 13)
 
-		env.svc.AfterTorrentTransfer(t.Context(), high13.Hash, true)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: high13.Hash, Auto: true})
 		_, err = env.torrentOp.Get(t.Context(), dualChinese.Hash)
 		assert.Error(t, err, "Chinese multi-episode file should be washed once both E12 and E13 are replaced")
 	})
@@ -1685,11 +1714,11 @@ func TestRegression_ReviewRound3Fixes(t *testing.T) {
 		}, t2)
 		env.addTransferred(subS2High, s2High, "[ANi] Show - 01.mkv", 1)
 
-		env.svc.AfterTorrentTransfer(t.Context(), s1High.Hash, true)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: s1High.Hash, Auto: true})
 		_, err := env.torrentOp.Get(t.Context(), crossSeasonPack.Hash)
 		assert.NoError(t, err, "cross-season pack containing S02E01 under Season 1 must not be washed")
 
-		env.svc.AfterTorrentTransfer(t.Context(), s2High.Hash, true)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: s2High.Hash, Auto: true})
 		_, err = env.torrentOp.Get(t.Context(), s2LowUntagged.Hash)
 		assert.Error(t, err, "untagged Season 2 torrent without explicit season marker should wash normally")
 	})
@@ -1773,7 +1802,7 @@ func TestRegression_ReviewRound3Fixes(t *testing.T) {
 			}, t2)
 			env.addTransferred(subHigh, highT, "[ANi] Frieren - 01.mkv", 1)
 
-			env.svc.AfterTorrentTransfer(t.Context(), highT.Hash, true)
+			env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: highT.Hash, Auto: true})
 
 			_, err := env.torrentOp.Get(t.Context(), "low-moved")
 			assert.Error(t, err, "DB row should be removed by downloader.DeleteTorrent")
@@ -1848,8 +1877,8 @@ func TestRegression_ReviewRound4Fixes(t *testing.T) {
 		}, t2)
 		env.addTransferred(subHigh, hi12, "[ANi] Frieren - 12.mkv", 12)
 
-		env.svc.AfterTorrentTransfer(t.Context(), hi1.Hash, true)
-		env.svc.AfterTorrentTransfer(t.Context(), hi12.Hash, true)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: hi1.Hash, Auto: true})
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: hi12.Hash, Auto: true})
 
 		_, err := env.torrentOp.Get(t.Context(), dualZh.Hash)
 		assert.NoError(t, err, "Show 第十二集、十三集.mkv must NOT be washed when only E12 is replaced")
@@ -1866,7 +1895,7 @@ func TestRegression_ReviewRound4Fixes(t *testing.T) {
 		}, t3)
 		env.addTransferred(subHigh, hi13, "[ANi] Frieren - 13.mkv", 13)
 
-		env.svc.AfterTorrentTransfer(t.Context(), hi13.Hash, true)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: hi13.Hash, Auto: true})
 		_, err = env.torrentOp.Get(t.Context(), dualZh.Hash)
 		assert.Error(t, err, "Show 第十二集、十三集.mkv should wash once both E12 and E13 are replaced")
 	})
@@ -1899,7 +1928,7 @@ func TestRegression_ReviewRound4Fixes(t *testing.T) {
 		}, t2)
 		env.addTransferred(subHigh, hi1, "[ANi] Show - 01.mkv", 1)
 
-		env.svc.AfterTorrentTransfer(t.Context(), hi1.Hash, true)
+		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: hi1.Hash, Auto: true})
 
 		_, err := env.torrentOp.Get(t.Context(), crossSeasonDirPack.Hash)
 		assert.NoError(t, err, "S01 + S02 multi-directory pack must NOT be washed")

@@ -35,10 +35,12 @@ import (
 	discoverymikan "github.com/MangataL/BangumiBuddy/internal/discovery/mikan"
 	"github.com/MangataL/BangumiBuddy/internal/downloader"
 	downloadadapter "github.com/MangataL/BangumiBuddy/internal/downloader/adapter"
+	"github.com/MangataL/BangumiBuddy/internal/events"
 	"github.com/MangataL/BangumiBuddy/internal/magnet"
 	magnetrepo "github.com/MangataL/BangumiBuddy/internal/magnet/repository"
 	"github.com/MangataL/BangumiBuddy/internal/meta/tmdb"
 	"github.com/MangataL/BangumiBuddy/internal/network"
+	"github.com/MangataL/BangumiBuddy/internal/notice"
 	noticeadapter "github.com/MangataL/BangumiBuddy/internal/notice/adapter"
 	"github.com/MangataL/BangumiBuddy/internal/repository/viper"
 	ginrouter "github.com/MangataL/BangumiBuddy/internal/router/gin"
@@ -253,12 +255,13 @@ func main() {
 	downloadAdapter := downloadadapter.NewAdapter(downloaderConfig)
 	conf.RegisterReloadable(viper.ComponentNameDownloader, downloadAdapter)
 
+	bus := &events.Bus{}
 	downloadManagerConfig := mustLoad(ctx, "get download manager config", conf.GetDownloadManagerConfig)
 	downloadManager := downloader.NewManager(downloader.Dependency{
 		Downloader:      downloadAdapter,
 		TorrentOperator: torrentOperator,
 		Config:          downloadManagerConfig,
-		Notifier:        noticeAdapter,
+		Events:          bus,
 	})
 	conf.RegisterReloadable(viper.ComponentNameDownloadManager, downloadManager)
 
@@ -269,10 +272,9 @@ func main() {
 		MetaParser:          metaParser,
 		Repository:          subscriberRepo,
 		Downloader:          downloadManager,
-		TorrentOperator:     torrentOperator,
 		Config:              subscriberConfig,
 		RSSRecordRepository: subscriberRepo,
-		Notifier:            noticeAdapter,
+		Events:              bus,
 	})
 	conf.RegisterReloadable(viper.ComponentNameSubscriber, subscriberService)
 
@@ -314,7 +316,7 @@ func main() {
 		TorrentOperator:   torrentOperator,
 		TransferFiles:     transferFilesRepo,
 		BangumiFileParser: bfParser,
-		Notifier:          noticeAdapter,
+		Events:            bus,
 	})
 	defer washerService.Close()
 	conf.RegisterReloadable(viper.ComponentNameWash, washerService)
@@ -323,17 +325,24 @@ func main() {
 	transferService := transfer.NewTransfer(transfer.Dependency{
 		Config:            transferConfig,
 		TorrentOperator:   torrentOperator,
-		Downloader:        downloadManager,
 		Subscriber:        subscriberService,
 		TransferFiles:     transferFilesRepo,
-		Notifier:          noticeAdapter,
+		Events:            bus,
 		MagnetManager:     magnetService,
 		FontOperator:      subtitleOperator,
-		Scraper:           scraperService,
 		BangumiFileParser: bfParser,
-		Washer:            washerService,
 	})
 	conf.RegisterReloadable(viper.ComponentNameTransfer, transferService)
+
+	notice.Subscribe(bus, noticeAdapter)
+	bus.SubscriptionFileProcessed.Subscribe(subscriberService.OnSubscriptionFileProcessed)
+	bus.SubscriptionFileProcessed.Subscribe(scraperService.OnSubscriptionFileProcessed)
+	bus.SubscriptionTorrentTransferred.Subscribe(washerService.OnSubscriptionTorrentTransferred)
+
+	downloadManager.Start(ctx)
+	subscriberService.Start(ctx)
+	washerService.Start()
+	transferService.Start(ctx)
 
 	webService := web.New(web.Dependency{
 		Subscriber:        subscriberService,

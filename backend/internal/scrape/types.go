@@ -24,15 +24,6 @@ const (
 	ScrapeStatusMissingImage ScrapeStatus = "missingImage"
 )
 
-type AddMetadataFillTaskReq struct {
-	TMDBID      int
-	FilePath    string
-	BangumiName string
-	PosterURL   string
-	Season      int
-	Episode     int
-}
-
 const DefaultCheckCron = "0 1 * * *"
 
 type Config struct {

@@ -10,6 +10,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+
+	"github.com/MangataL/BangumiBuddy/internal/events"
 )
 
 type stubDownloader struct {
@@ -134,4 +136,75 @@ func TestManagerDownloadNewAndExisting(t *testing.T) {
 
 	dl.nameErr = errors.New("name err")
 	require.Error(t, m.addNewTorrent(ctx, DownloadReq{Hash: "h-err", TorrentLink: "http://x"}))
+}
+
+type monitoredDownload struct {
+	stubDownloader
+	report          DownloadStatus
+	beforeFileNames func()
+}
+
+func (m *monitoredDownload) ListTorrentsStatus(context.Context) ([]DownloadStatus, error) {
+	return []DownloadStatus{m.report}, nil
+}
+
+func (m *monitoredDownload) GetTorrentFileNames(context.Context, string) ([]string, error) {
+	if m.beforeFileNames != nil {
+		m.beforeFileNames()
+	}
+	return []string{"ep.mkv"}, nil
+}
+
+func TestMonitorPublishesPersistedStatusChanges(t *testing.T) {
+	const hash = "episode"
+	ctx := t.Context()
+	db, err := gorm.Open(sqlitedriver.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	op := NewTorrentOperator(db)
+	dl := &monitoredDownload{report: DownloadStatus{Hash: hash, Size: 12, Cost: time.Minute}}
+	bus := &events.Bus{}
+	m := NewManager(Dependency{Downloader: dl, TorrentOperator: op, Events: bus})
+	var changes []events.TorrentDownloadStatusChanged
+	bus.TorrentDownloadStatusChanged.Subscribe(func(ctx context.Context, e events.TorrentDownloadStatusChanged) error {
+		row, err := op.Get(ctx, hash)
+		if assert.NoError(t, err) {
+			assert.Equal(t, e.Status, row.Status)
+			assert.Equal(t, e.Detail, row.StatusDetail)
+		}
+		changes = append(changes, e)
+		return nil
+	})
+	require.NoError(t, op.Save(ctx, Torrent{Hash: hash, Name: "episode", Status: TorrentStatusDownloading}))
+	dl.report.Status = TorrentStatusDownloadPaused
+	m.checkDownloadStatus()
+	dl.report.Status, dl.report.Error = TorrentStatusDownloadError, "disk full"
+	m.checkDownloadStatus()
+	dl.report.Error = "offline"
+	m.checkDownloadStatus()
+	m.checkDownloadStatus() // 同一错误详情只发生一次状态变化
+	dl.report.Status, dl.report.Error = TorrentStatusDownloaded, ""
+	// 模拟取文件列表期间种子已被删除。UPDATE 正常执行但没有写入任何记录。
+	dl.beforeFileNames = func() { assert.NoError(t, op.Delete(ctx, hash)) }
+	m.checkDownloadStatus()
+	require.Len(t, changes, 3)
+	assert.Equal(t, TorrentStatusDownloadPaused, changes[0].Status)
+	assert.Equal(t, TorrentStatusDownloadError, changes[2].PreviousStatus)
+	assert.Equal(t, "disk full", changes[2].PreviousDetail)
+	assert.Equal(t, "offline", changes[2].Detail)
+	assert.Equal(t, dl.report.Cost, changes[2].Cost)
+	assert.Equal(t, dl.report.Size, changes[2].Size)
+
+	require.NoError(t, op.Save(ctx, Torrent{Hash: hash, Status: TorrentStatusDownloading}))
+	dl.beforeFileNames = nil
+	// SQLite 拒绝状态写入，种子及通知均停留在原状态。
+	require.NoError(t, db.Exec("CREATE TRIGGER reject_update BEFORE UPDATE ON torrents BEGIN SELECT RAISE(ABORT, 'write failed'); END").Error)
+	m.checkDownloadStatus()
+	require.Len(t, changes, 3)
+	row, err := op.Get(ctx, hash)
+	require.NoError(t, err)
+	require.Equal(t, TorrentStatusDownloading, row.Status)
+	require.NoError(t, db.Exec("DROP TRIGGER reject_update").Error)
+	m.checkDownloadStatus()
+	require.Len(t, changes, 4)
+	require.Equal(t, TorrentStatusDownloaded, changes[3].Status)
 }

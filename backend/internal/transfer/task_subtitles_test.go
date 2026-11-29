@@ -11,14 +11,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/MangataL/BangumiBuddy/internal/downloader"
+	"github.com/MangataL/BangumiBuddy/internal/events"
 	"github.com/MangataL/BangumiBuddy/internal/magnet"
-	"github.com/MangataL/BangumiBuddy/internal/notice"
 	"github.com/MangataL/BangumiBuddy/pkg/subtitle"
 	"github.com/MangataL/BangumiBuddy/pkg/subtitle/ass"
 )
 
 type taskManagerStub struct {
-	magnet.Interface
 	task magnet.Task
 }
 
@@ -58,16 +57,6 @@ func TestGenerateSubsetWhenCompanionExists(t *testing.T) {
 
 func (m taskManagerStub) GetTask(context.Context, string) (magnet.Task, error) { return m.task, nil }
 
-type taskNoticeStub struct {
-	notice.Notifier
-	last notice.NoticeTaskTransferredReq
-}
-
-func (n *taskNoticeStub) NoticeTaskTransferred(_ context.Context, req notice.NoticeTaskTransferredReq) error {
-	n.last = req
-	return nil
-}
-
 type taskTestLink struct{}
 
 func (taskTestLink) Transfer(_ context.Context, src, dst string) (string, error) {
@@ -79,7 +68,7 @@ func (taskTestLink) Transfer(_ context.Context, src, dst string) (string, error)
 
 func TestMagnetTaskMissingFonts(t *testing.T) {
 	const header = "[V4+ Styles]\nFormat: Name, Fontname, Bold, Italic\nStyle: Default,Missing A,0,0\n[Events]\nFormat: Style, Text\nDialogue: Default,"
-	for _, mode := range []string{"strict", "ignore", "disabled"} {
+	for _, mode := range []string{"strict", "ignore", "disabled", "partial"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			ctrl := gomock.NewController(t)
@@ -117,7 +106,13 @@ func TestMagnetTaskMissingFonts(t *testing.T) {
 			if mode != "strict" {
 				wantStatus = downloader.TorrentStatusTransferred
 				registry.EXPECT().Get(gomock.Any(), gomock.Any()).Return(FileTransferred{}, ErrFileTransferredNotFound).Times(3)
-				registry.EXPECT().Set(gomock.Any(), gomock.Any()).Return(nil).Times(3)
+				successes := 3
+				if mode == "partial" {
+					successes = 2
+					wantStatus = downloader.TorrentStatusTransferredError
+					require.NoError(t, os.Remove(filepath.Join(root, "02.mkv")))
+				}
+				registry.EXPECT().Set(gomock.Any(), gomock.Any()).Return(nil).Times(successes)
 			}
 			var detail string
 			operator := downloader.NewMockTorrentOperator(ctrl)
@@ -126,27 +121,42 @@ func TestMagnetTaskMissingFonts(t *testing.T) {
 					detail = s
 				},
 			).Return(nil)
-			captured := &taskNoticeStub{}
+			bus := &events.Bus{}
+			var results []events.MagnetTaskTransferProcessed
+			bus.MagnetTaskTransferProcessed.Subscribe(func(_ context.Context, e events.MagnetTaskTransferProcessed) error {
+				results = append(results, e)
+				return nil
+			})
 			RegisterFileTransfer(t.Name(), taskTestLink{})
 			tr := &Transfer{
-				config:        Config{EnableSubtitleSubset: mode != "disabled", IgnoreSubsetError: mode == "ignore", TransferType: t.Name(), TVPath: library, MoviePath: library, TVFormat: "{origin_name}", MovieFormat: "{origin_name}"},
+				config:        Config{EnableSubtitleSubset: mode != "disabled", IgnoreSubsetError: mode == "ignore" || mode == "partial", TransferType: t.Name(), TVPath: library, MoviePath: library, TVFormat: "{origin_name}", MovieFormat: "{origin_name}"},
 				fontSubsetter: ass.NewSubsetter(global, ass.FontSubsetterConfig{GenerateNewFile: true}),
-				magnetManager: taskManagerStub{task: task}, notifier: captured, transferFiles: registry, torrentOperator: operator,
+				magnetManager: taskManagerStub{task: task}, events: bus, transferFiles: registry, torrentOperator: operator,
 			}
 			err = tr.transferTorrent(ctx, torrent, true)
+			require.Len(t, results, 1)
 			contents, readErr := os.ReadDir(library)
 			require.NoError(t, readErr)
-			if mode == "strict" {
+			if mode == "partial" {
+				require.ErrorContains(t, err, "02.mkv")
+				require.EqualError(t, results[0].Err, err.Error())
+				require.NotEmpty(t, results[0].Warning)
+				require.Equal(t, err.Error()+"\n"+results[0].Warning, detail)
+				require.Equal(t, map[string]string{
+					filepath.Join(root, "01.mkv"): filepath.Join(library, "01.mkv"),
+					filepath.Join(root, "03.mkv"): filepath.Join(library, "03.mkv"),
+				}, results[0].Transferred)
+			} else if mode == "strict" {
 				require.ErrorIs(t, err, subtitle.ErrFontNotFound)
-				require.EqualError(t, captured.last.Error, detail)
-				require.Empty(t, captured.last.MediaFilePaths)
+				require.EqualError(t, results[0].Err, detail)
+				require.Empty(t, results[0].Transferred)
 				require.Empty(t, contents)
 				require.NoFileExists(t, filepath.Join(root, "03.subset.ass"))
 			} else {
 				require.NoError(t, err)
-				require.Len(t, captured.last.MediaFilePaths, 3)
-				require.NoError(t, captured.last.Error)
-				require.Equal(t, detail, captured.last.Warning)
+				require.Len(t, results[0].Transferred, 3)
+				require.NoError(t, results[0].Err)
+				require.Equal(t, detail, results[0].Warning)
 				data, err := os.ReadFile(filepath.Join(library, "01.sc.ass"))
 				require.NoError(t, err)
 				require.Equal(t, header+`A{\fnMissing B\i1}B`, string(data))

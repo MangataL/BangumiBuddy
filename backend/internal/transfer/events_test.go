@@ -12,55 +12,55 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/MangataL/BangumiBuddy/internal/downloader"
+	"github.com/MangataL/BangumiBuddy/internal/events"
 	"github.com/MangataL/BangumiBuddy/internal/magnet"
+	"github.com/MangataL/BangumiBuddy/internal/meta"
 	"github.com/MangataL/BangumiBuddy/internal/notice"
 	"github.com/MangataL/BangumiBuddy/internal/scrape"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
 	"github.com/MangataL/BangumiBuddy/pkg/bangumifile/anito"
 )
 
-type spyWasher struct {
-	calls []struct {
-		hash string
-		auto bool
-	}
+type transferEvents struct {
+	bus      events.Bus
+	files    []events.SubscriptionFileProcessed
+	torrents []events.SubscriptionTorrentTransferred
 }
 
-func (s *spyWasher) AfterTorrentTransfer(_ context.Context, torrentHash string, auto bool) {
-	s.calls = append(s.calls, struct {
-		hash string
-		auto bool
-	}{hash: torrentHash, auto: auto})
+func observeTransfers() *transferEvents {
+	seen := &transferEvents{}
+	seen.bus.SubscriptionFileProcessed.Subscribe(func(_ context.Context, e events.SubscriptionFileProcessed) error {
+		seen.files = append(seen.files, e)
+		return nil
+	})
+	seen.bus.SubscriptionTorrentTransferred.Subscribe(func(_ context.Context, e events.SubscriptionTorrentTransferred) error {
+		seen.torrents = append(seen.torrents, e)
+		return nil
+	})
+	return seen
 }
 
-type spySubNotifier struct {
+type fileNotices struct {
 	notice.Empty
-	subTransferredCalls int
-	taskCalls           int
+	files []notice.NoticeSubscriptionTransferredReq
 }
 
-func (s *spySubNotifier) NoticeSubscriptionTransferred(context.Context, notice.NoticeSubscriptionTransferredReq) error {
-	s.subTransferredCalls++
+func (n *fileNotices) NoticeSubscriptionTransferred(_ context.Context, req notice.NoticeSubscriptionTransferredReq) error {
+	n.files = append(n.files, req)
 	return nil
 }
 
-func (s *spySubNotifier) NoticeTaskTransferred(context.Context, notice.NoticeTaskTransferredReq) error {
-	s.taskCalls++
+type scrapeQueue struct {
+	scrape.Repository
+	files []scrape.MetadataCheckTask
+}
+
+func (q *scrapeQueue) Add(_ context.Context, task scrape.MetadataCheckTask) error {
+	q.files = append(q.files, task)
 	return nil
 }
 
-type noopScraper struct {
-	scrape.Interface
-	addCalls int
-}
-
-func (n *noopScraper) Enable() bool { return true }
-func (n *noopScraper) AddMetadataFillTask(context.Context, scrape.AddMetadataFillTaskReq) error {
-	n.addCalls++
-	return nil
-}
-
-func TestTransfer_SkippedEpisodeUpdatesSubscriberAutoStopAndTriggersWasher(t *testing.T) {
+func TestTransfer_SkippedEpisodeUpdatesSubscriptionAndCompletesTorrent(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -93,7 +93,6 @@ func TestTransfer_SkippedEpisodeUpdatesSubscriberAutoStopAndTriggersWasher(t *te
 	subMock := subscriber.NewMockInterface(ctrl)
 	subMock.EXPECT().Get(gomock.Any(), "sub-low").Return(subLow, nil)
 	subMock.EXPECT().Get(gomock.Any(), "sub-high").Return(subHigh, nil)
-	subMock.EXPECT().HandleEpisodeTransferred(gomock.Any(), "sub-low", 12).Return(nil)
 
 	tfRepo := NewMockTransferFilesRepo(ctrl)
 	tfRepo.EXPECT().Get(gomock.Any(), GetFileTransferredReq{NewFileID: "Frieren/1/12"}).Return(FileTransferred{
@@ -106,9 +105,22 @@ func TestTransfer_SkippedEpisodeUpdatesSubscriberAutoStopAndTriggersWasher(t *te
 	torrentOp.EXPECT().List(gomock.Any(), gomock.Any()).Return([]downloader.Torrent{torrent}, 1, nil)
 	torrentOp.EXPECT().SetTorrentStatus(gomock.Any(), "low-ep12", downloader.TorrentStatusTransferred, "", gomock.Any()).Return(nil)
 
-	notifier := &spySubNotifier{}
-	scraper := &noopScraper{}
-	washerSpy := &spyWasher{}
+	seen := observeTransfers()
+	notifier := &fileNotices{}
+	notice.Subscribe(&seen.bus, notifier)
+	subRepo := subscriber.NewMockRepository(ctrl)
+	subRepo.EXPECT().Get(gomock.Any(), "sub-low").Return(subLow, nil)
+	subRepo.EXPECT().UpdateLastAirEpisode(gomock.Any(), "sub-low", 12).Return(nil)
+	subRepo.EXPECT().UpdateEpisodeTotalNum(gomock.Any(), "sub-low", 12).Return(nil)
+	subRepo.EXPECT().StopSubscription(gomock.Any(), "sub-low").Return(nil)
+	metaParser := meta.NewMockParser(ctrl)
+	metaParser.EXPECT().GetSeasonEpisodeTotalNum(gomock.Any(), subLow.TMDBID, subLow.Season, gomock.Any()).Return(12, nil)
+	subService := subscriber.NewSubscriber(subscriber.Dependency{Repository: subRepo, MetaParser: metaParser, Config: subscriber.Config{AutoStop: true}})
+	seen.bus.SubscriptionFileProcessed.Subscribe(subService.OnSubscriptionFileProcessed)
+	queue := &scrapeQueue{}
+	scraper := scrape.NewScraper(scrape.Dependency{Repository: queue, Config: scrape.Config{Enable: true}})
+	t.Cleanup(scraper.Close)
+	seen.bus.SubscriptionFileProcessed.Subscribe(scraper.OnSubscriptionFileProcessed)
 
 	tr := &Transfer{
 		config:          Config{TransferType: "hardlink"},
@@ -116,21 +128,19 @@ func TestTransfer_SkippedEpisodeUpdatesSubscriberAutoStopAndTriggersWasher(t *te
 		subscriber:      subMock,
 		bfParser:        anito.NewParser(),
 		transferFiles:   tfRepo,
-		notifier:        notifier,
-		scraper:         scraper,
-		washer:          washerSpy,
+		events:          &seen.bus,
 	}
 
 	tr.transferDownloaded(t.Context())
 
-	assert.Equal(t, 0, notifier.subTransferredCalls, "skipped episode should not send transfer notice")
-	assert.Equal(t, 0, scraper.addCalls, "skipped episode should not enqueue scrape task")
-	require.Len(t, washerSpy.calls, 1)
-	assert.Equal(t, "low-ep12", washerSpy.calls[0].hash)
-	assert.True(t, washerSpy.calls[0].auto)
+	assert.Empty(t, notifier.files, "skipped episode should not send transfer notice")
+	assert.Empty(t, queue.files, "skipped episode should not enqueue scrape task")
+	require.Len(t, seen.torrents, 1)
+	assert.Equal(t, "low-ep12", seen.torrents[0].Hash)
+	assert.True(t, seen.torrents[0].Auto)
 }
 
-func TestTransfer_WashHookManualErrorAndMagnet(t *testing.T) {
+func TestTransfer_TorrentEventScope(t *testing.T) {
 	t.Run("manual Transfer invokes washer with auto=false", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
@@ -148,7 +158,6 @@ func TestTransfer_WashHookManualErrorAndMagnet(t *testing.T) {
 
 		subMock := subscriber.NewMockInterface(ctrl)
 		subMock.EXPECT().Get(gomock.Any(), "sub-a").Return(sub, nil)
-		subMock.EXPECT().HandleEpisodeTransferred(gomock.Any(), "sub-a", 1).Return(nil)
 
 		tfRepo := NewMockTransferFilesRepo(ctrl)
 		tfRepo.EXPECT().Get(gomock.Any(), gomock.Any()).Return(FileTransferred{}, ErrFileTransferredNotFound).Times(2)
@@ -158,22 +167,20 @@ func TestTransfer_WashHookManualErrorAndMagnet(t *testing.T) {
 		torrentOp.EXPECT().Get(gomock.Any(), "h-manual").Return(torrent, nil)
 		torrentOp.EXPECT().SetTorrentStatus(gomock.Any(), "h-manual", downloader.TorrentStatusTransferred, "", gomock.Any()).Return(nil)
 
-		washerSpy := &spyWasher{}
+		seen := observeTransfers()
 		tr := &Transfer{
 			config:          Config{TransferType: t.Name(), TVPath: library, TVFormat: "{origin_name}"},
 			torrentOperator: torrentOp,
 			subscriber:      subMock,
 			bfParser:        anito.NewParser(),
 			transferFiles:   tfRepo,
-			notifier:        &spySubNotifier{},
-			scraper:         &noopScraper{},
-			washer:          washerSpy,
+			events:          &seen.bus,
 		}
 
 		require.NoError(t, tr.Transfer(t.Context(), "h-manual"))
-		require.Len(t, washerSpy.calls, 1)
-		assert.Equal(t, "h-manual", washerSpy.calls[0].hash)
-		assert.False(t, washerSpy.calls[0].auto)
+		require.Len(t, seen.torrents, 1)
+		assert.Equal(t, "h-manual", seen.torrents[0].Hash)
+		assert.False(t, seen.torrents[0].Auto)
 	})
 
 	t.Run("transfer error does not invoke washer", func(t *testing.T) {
@@ -191,17 +198,16 @@ func TestTransfer_WashHookManualErrorAndMagnet(t *testing.T) {
 		torrentOp := downloader.NewMockTorrentOperator(ctrl)
 		torrentOp.EXPECT().SetTorrentStatus(gomock.Any(), "h-err", downloader.TorrentStatusTransferredError, gomock.Any(), gomock.Any()).Return(nil)
 
-		washerSpy := &spyWasher{}
+		seen := observeTransfers()
 		tr := &Transfer{
 			torrentOperator: torrentOp,
 			subscriber:      subMock,
-			notifier:        &spySubNotifier{},
-			washer:          washerSpy,
+			events:          &seen.bus,
 		}
 
 		err := tr.transferTorrent(t.Context(), torrent, true)
 		require.Error(t, err)
-		assert.Empty(t, washerSpy.calls)
+		assert.Empty(t, seen.torrents)
 	})
 
 	t.Run("magnet task does not invoke washer", func(t *testing.T) {
@@ -216,16 +222,15 @@ func TestTransfer_WashHookManualErrorAndMagnet(t *testing.T) {
 		torrentOp := downloader.NewMockTorrentOperator(ctrl)
 		torrentOp.EXPECT().SetTorrentStatus(gomock.Any(), "h-magnet", downloader.TorrentStatusTransferred, "", gomock.Any()).Return(nil)
 
-		washerSpy := &spyWasher{}
+		seen := observeTransfers()
 		tr := &Transfer{
 			torrentOperator: torrentOp,
 			magnetManager:   taskManagerStub{task: magnet.Task{DownloadType: downloader.DownloadTypeTV}},
-			notifier:        &spySubNotifier{},
-			washer:          washerSpy,
+			events:          &seen.bus,
 		}
 
 		require.NoError(t, tr.transferTorrent(t.Context(), torrent, true))
-		assert.Empty(t, washerSpy.calls)
+		assert.Empty(t, seen.torrents)
 	})
 
 	t.Run("transferFiles.Set error fails transfer, rolls back library files, and skips washer", func(t *testing.T) {
@@ -257,21 +262,19 @@ func TestTransfer_WashHookManualErrorAndMagnet(t *testing.T) {
 		torrentOp := downloader.NewMockTorrentOperator(ctrl)
 		torrentOp.EXPECT().SetTorrentStatus(gomock.Any(), "h-set-err", downloader.TorrentStatusTransferredError, gomock.Any(), gomock.Any()).Return(nil)
 
-		washerSpy := &spyWasher{}
+		seen := observeTransfers()
 		tr := &Transfer{
 			config:          Config{TransferType: t.Name(), TVPath: library, TVFormat: "{origin_name}"},
 			torrentOperator: torrentOp,
 			subscriber:      subMock,
 			bfParser:        anito.NewParser(),
 			transferFiles:   tfRepo,
-			notifier:        &spySubNotifier{},
-			scraper:         &noopScraper{},
-			washer:          washerSpy,
+			events:          &seen.bus,
 		}
 
 		err := tr.transferTorrent(t.Context(), torrent, true)
 		require.Error(t, err)
-		assert.Empty(t, washerSpy.calls)
+		assert.Empty(t, seen.torrents)
 		assert.NoFileExists(t, filepath.Join(library, fileName))
 		assert.NoFileExists(t, filepath.Join(library, subFileName))
 		assert.FileExists(t, filepath.Join(library, nfoFileName))
@@ -309,21 +312,19 @@ func TestTransfer_WashHookManualErrorAndMagnet(t *testing.T) {
 		torrentOp := downloader.NewMockTorrentOperator(ctrl)
 		torrentOp.EXPECT().SetTorrentStatus(gomock.Any(), "h-rel-err", downloader.TorrentStatusTransferredError, gomock.Any(), gomock.Any()).Return(nil)
 
-		washerSpy := &spyWasher{}
+		seen := observeTransfers()
 		tr := &Transfer{
 			config:          Config{TransferType: t.Name(), TVPath: library, TVFormat: "{origin_name}"},
 			torrentOperator: torrentOp,
 			subscriber:      subMock,
 			bfParser:        anito.NewParser(),
 			transferFiles:   tfRepo,
-			notifier:        &spySubNotifier{},
-			scraper:         &noopScraper{},
-			washer:          washerSpy,
+			events:          &seen.bus,
 		}
 
 		err := tr.transferTorrent(t.Context(), torrent, true)
 		require.Error(t, err)
-		assert.Empty(t, washerSpy.calls)
+		assert.Empty(t, seen.torrents)
 		assert.NoFileExists(t, filepath.Join(library, fileName))
 		assert.NoFileExists(t, filepath.Join(library, sub1))
 		assert.NoFileExists(t, filepath.Join(library, sub2))
@@ -342,8 +343,81 @@ func (f failOnSuffixTransfer) Transfer(ctx context.Context, src, dst string) (st
 	return (taskTestLink{}).Transfer(ctx, src, dst)
 }
 
-type funcWasher func(ctx context.Context, torrentHash string, auto bool)
+func TestTransfer_PartialSubscriptionAndFailedFinalWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		secondFileMissing bool
+		writeErr          error
+	}{
+		{name: "second file fails", secondFileMissing: true},
+		{name: "final status write fails", writeErr: errors.New("database is locked")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			root, library := t.TempDir(), t.TempDir()
+			first, second := "[ANi] Frieren - 01.mkv", "[ANi] Frieren - 02.mkv"
+			require.NoError(t, os.WriteFile(filepath.Join(root, first), []byte("video"), 0600))
+			RegisterFileTransfer(t.Name(), taskTestLink{})
+			torrent := downloader.Torrent{
+				Hash: "batch", Name: "pack", SubscriptionID: "sub", Path: root, Status: downloader.TorrentStatusDownloaded,
+				FileNames: []string{first},
+			}
+			wantState := downloader.TorrentStatusTransferred
+			if tc.secondFileMissing {
+				torrent.FileNames = append(torrent.FileNames, second)
+				wantState = downloader.TorrentStatusTransferredError
+			}
 
-func (f funcWasher) AfterTorrentTransfer(ctx context.Context, torrentHash string, auto bool) {
-	f(ctx, torrentHash, auto)
+			seen := observeTransfers()
+			n := &fileNotices{}
+			notice.Subscribe(&seen.bus, n)
+			sub := subscriber.Bangumi{SubscriptionID: "sub", Name: "Frieren", Season: 1, TMDBID: 123}
+			repo := subscriber.NewMockRepository(ctrl)
+			repo.EXPECT().Get(gomock.Any(), "sub").Return(sub, nil).Times(len(torrent.FileNames) + 1)
+			repo.EXPECT().UpdateLastAirEpisode(gomock.Any(), "sub", 1).Return(nil)
+			tmdb := meta.NewMockParser(ctrl)
+			tmdb.EXPECT().GetSeasonEpisodeTotalNum(gomock.Any(), 123, 1, gomock.Any()).Return(0, nil)
+			subService := subscriber.NewSubscriber(subscriber.Dependency{Repository: repo, MetaParser: tmdb})
+			seen.bus.SubscriptionFileProcessed.Subscribe(subService.OnSubscriptionFileProcessed)
+			queue := &scrapeQueue{}
+			scraper := scrape.NewScraper(scrape.Dependency{Repository: queue, Config: scrape.Config{Enable: true}})
+			t.Cleanup(scraper.Close)
+			seen.bus.SubscriptionFileProcessed.Subscribe(scraper.OnSubscriptionFileProcessed)
+
+			files := NewMockTransferFilesRepo(ctrl)
+			files.EXPECT().Get(gomock.Any(), gomock.Any()).Return(FileTransferred{}, ErrFileTransferredNotFound).Times(2 * len(torrent.FileNames))
+			files.EXPECT().Set(gomock.Any(), gomock.Any()).Return(nil)
+			op := downloader.NewMockTorrentOperator(ctrl)
+			op.EXPECT().Get(gomock.Any(), torrent.Hash).Return(torrent, nil)
+			op.EXPECT().SetTorrentStatus(gomock.Any(), torrent.Hash, wantState, gomock.Any(), gomock.Any()).DoAndReturn(
+				func(context.Context, string, downloader.TorrentStatus, string, *downloader.SetTorrentStatusOptions) error {
+					require.Len(t, seen.files, len(torrent.FileNames))
+					require.Empty(t, seen.torrents)
+					return tc.writeErr
+				},
+			)
+			tr := NewTransfer(Dependency{
+				Events: &seen.bus, TorrentOperator: op, Subscriber: subService, TransferFiles: files, BangumiFileParser: anito.NewParser(),
+				Config: Config{TransferType: t.Name(), TVPath: library, TVFormat: "{origin_name}"},
+			})
+			err := tr.Transfer(t.Context(), torrent.Hash)
+			require.Error(t, err)
+			if tc.writeErr != nil {
+				require.ErrorIs(t, err, tc.writeErr)
+			}
+			require.Empty(t, seen.torrents)
+			require.Equal(t, events.FileTransferred, seen.files[0].Outcome)
+			require.Equal(t, filepath.Join(library, first), seen.files[0].LibraryPath)
+			require.FileExists(t, seen.files[0].LibraryPath)
+			require.Len(t, queue.files, 1)
+			require.Equal(t, seen.files[0].LibraryPath, queue.files[0].FilePath)
+			require.Len(t, n.files, len(torrent.FileNames))
+			if tc.secondFileMissing {
+				require.Equal(t, events.FileFailed, seen.files[1].Outcome)
+				require.Error(t, seen.files[1].Err)
+				require.Error(t, n.files[1].Error)
+				require.NoFileExists(t, filepath.Join(library, second))
+			}
+		})
+	}
 }

@@ -101,10 +101,6 @@ func (f *fakeSubscriber) UpdateLastAirEpisode(context.Context, string, int) erro
 	return nil
 }
 
-func (f *fakeSubscriber) HandleEpisodeTransferred(context.Context, string, int) error {
-	return nil
-}
-
 func (f *fakeSubscriber) GetRSSMatch(context.Context, string) ([]subscriber.RSSMatch, error) {
 	return nil, nil
 }

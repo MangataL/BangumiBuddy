@@ -16,7 +16,7 @@ type DownloadReq struct {
 	DownloadType   DownloadType // 下载类型
 	RSSGUID        string       // 标记是哪个RSS项
 	RSSPublishedAt *time.Time
-	NotStart       bool         // 是否不启动下载
+	NotStart       bool // 是否不启动下载
 }
 
 // DownloadType 下载类型
@@ -71,35 +71,21 @@ type Torrent struct {
 	TransferType   string        // 转移类型，用于获取转移文件
 	RSSGUID        string        // 标记是哪个RSS项
 	RSSPublishedAt *time.Time
-	CreatedAt      time.Time     // 创建时间
-	UpdatedAt      time.Time     // 更新时间
-	FileNames      []string      // 种子文件名
+	CreatedAt      time.Time // 创建时间
+	UpdatedAt      time.Time // 更新时间
+	FileNames      []string  // 种子文件名
 }
 
-// TorrentStatus 种子状态
-type TorrentStatus string
+type TorrentStatus = types.TorrentStatus
 
 const (
-	// TorrentStatusDownloading 下载中
-	TorrentStatusDownloading TorrentStatus = "downloading"
-	// TorrentStatusDownloadPaused 下载暂停
-	TorrentStatusDownloadPaused TorrentStatus = "downloadPaused"
-	// TorrentStatusDownloadError 下载错误
-	TorrentStatusDownloadError TorrentStatus = "downloadError"
-	// TorrentStatusDownloaded 已下载
-	TorrentStatusDownloaded TorrentStatus = "downloaded"
-	// TorrentStatusTransferred 已转移
-	TorrentStatusTransferred TorrentStatus = "transferred"
-	// TorrentStatusTransferredError 转移错误
-	TorrentStatusTransferredError TorrentStatus = "transferredError"
+	TorrentStatusDownloading      = types.TorrentStatusDownloading
+	TorrentStatusDownloadPaused   = types.TorrentStatusDownloadPaused
+	TorrentStatusDownloadError    = types.TorrentStatusDownloadError
+	TorrentStatusDownloaded       = types.TorrentStatusDownloaded
+	TorrentStatusTransferred      = types.TorrentStatusTransferred
+	TorrentStatusTransferredError = types.TorrentStatusTransferredError
 )
-
-// IsDownloading 是否正在下载
-func (t TorrentStatus) IsDownloading() bool {
-	return t == TorrentStatusDownloading ||
-		t == TorrentStatusDownloadPaused ||
-		t == TorrentStatusDownloadError
-}
 
 // ParseTorrentRsp 解析种子响应
 type ParseTorrentRsp struct {
