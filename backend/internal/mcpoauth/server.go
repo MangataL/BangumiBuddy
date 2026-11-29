@@ -25,8 +25,6 @@ import (
 	"github.com/oklog/ulid/v2"
 )
 
-const Scope = "subscriptions:read"
-
 // BangumiBuddy has one account. Its OAuth subject stays stable across username changes.
 var account = theauth.User{ID: ulid.MustParse("00000000000000000000000001")}
 
