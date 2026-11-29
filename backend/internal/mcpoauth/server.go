@@ -113,7 +113,7 @@ func openIssuer(ctx context.Context, db *sql.DB, origin string, authenticator au
 		Stores:        kv.Stores{ReplayCache: kv.CacheReplay{Cache: cache}},
 		AuthorizationServer: &theauth.AuthorizationServerConfig{
 			Issuer:                     origin,
-			Resources:                  []theauth.ProtectedResource{{Identifier: origin + "/mcp", Scopes: []string{Scope}}},
+			Resources:                  []theauth.ProtectedResource{{Identifier: origin + "/mcp", Scopes: SupportedScopes()}},
 			CIMD:                       cimd,
 			AllowAnonymousRegistration: true,
 			AccessTokenRevocation:      true,
@@ -181,7 +181,7 @@ func (s *Server) metadata(w http.ResponseWriter, r *http.Request) {
 		GrantTypesSupported:                        []string{"authorization_code", "refresh_token"},
 		CodeChallengeMethodsSupported:              []string{"S256"},
 		TokenEndpointAuthMethodsSupported:          []string{"none"},
-		ScopesSupported:                            []string{Scope},
+		ScopesSupported:                            SupportedScopes(),
 		ClientIDMetadataDocumentSupported:          true,
 		AuthorizationResponseIssParameterSupported: true,
 	})

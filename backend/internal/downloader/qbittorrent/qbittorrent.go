@@ -51,8 +51,17 @@ func NewQBittorrent(config Config) *QBittorrent {
 	}
 }
 
-func CheckConnection(config Config) error {
-	return NewQBittorrent(config).login()
+func CheckConnection(ctx context.Context, config Config) error {
+	client := NewQBittorrent(config).client
+	if config.Username == "" && config.Password == "" {
+		// LoginCtx skips the network request for a trusted, passwordless subnet.
+		_, err := client.GetAppVersionCtx(ctx)
+		return err
+	}
+	if err := client.LoginCtx(ctx); err != nil {
+		return fmt.Errorf("qbittorrent 登录失败，请检查配置的账号密码是否正确: %w", err)
+	}
+	return nil
 }
 
 func (q *QBittorrent) login() error {

@@ -44,20 +44,21 @@ func registerInstance(c *catalog, d Dependencies) {
 			}, nil
 		})
 
-	addTool(c, mcpoauth.SystemRead, "check_qbittorrent", "使用实例中已保存的 qBittorrent 地址和凭证尝试登录。", readOnly,
-		func(_ context.Context, _ empty) (qbitCheckOutput, error) {
-			var cfg adapter.Config
-			if err := d.ConfigRepo.ReadComponentConfig(viper.ComponentNameDownloader, &cfg); err != nil {
-				return qbitCheckOutput{}, errors.New("读取下载器配置失败")
+	addTool(c, mcpoauth.SystemRead, "check_qbittorrent", "检查 qBittorrent 的连接。默认使用已保存的配置，也可传入一组独立的连接参数进行测试。", readOnly,
+		func(ctx context.Context, in qbitCheckInput) (qbitCheckOutput, error) {
+			conn := in.Connection
+			if conn == nil {
+				var cfg adapter.Config
+				if err := d.ConfigRepo.ReadComponentConfig(viper.ComponentNameDownloader, &cfg); err != nil {
+					return qbitCheckOutput{}, errors.New("读取下载器配置失败")
+				}
+				conn = &cfg.QBitTorrent
 			}
-			if parseInstanceHTTPAddress(cfg.QBitTorrent.Host) == nil {
-				return qbitCheckOutput{}, errors.New("请先在下载器设置中配置 qBittorrent 的 HTTP 或 HTTPS 地址")
+			if parseInstanceHTTPAddress(conn.Host) == nil {
+				return qbitCheckOutput{}, errors.New("请提供 qBittorrent 的 HTTP 或 HTTPS 地址")
 			}
-			if cfg.QBitTorrent.Username == "" && cfg.QBitTorrent.Password == "" {
-				return qbitCheckOutput{}, errors.New("请先在下载器设置中配置 qBittorrent 登录凭证")
-			}
-			if err := qbittorrent.CheckConnection(cfg.QBitTorrent); err != nil {
-				return qbitCheckOutput{}, errors.New("qBittorrent 登录失败，请检查地址和凭证")
+			if err := qbittorrent.CheckConnection(ctx, *conn); err != nil {
+				return qbitCheckOutput{}, errors.New("qBittorrent 连接失败，请检查地址和凭证")
 			}
 			return qbitCheckOutput{Connected: true}, nil
 		})
@@ -82,6 +83,10 @@ type directoryOutput struct {
 	Dirs          []web.DirInfo `json:"dirs"`
 	FileRoots     []string      `json:"fileRoots"`
 	FilePathSplit string        `json:"filePathSplit"`
+}
+
+type qbitCheckInput struct {
+	Connection *qbittorrent.Config `json:"connection,omitempty" jsonschema:"待测试的独立配置，传入时只使用其中的地址和凭证"`
 }
 
 type qbitCheckOutput struct {

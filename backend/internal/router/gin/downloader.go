@@ -16,7 +16,7 @@ func (r *Router) CheckQBittorrentConnection(c *gin.Context) {
 		return
 	}
 
-	if err := qbittorrent.CheckConnection(req); err != nil {
+	if err := qbittorrent.CheckConnection(c.Request.Context(), req); err != nil {
 		writeError(c, err)
 		return
 	}

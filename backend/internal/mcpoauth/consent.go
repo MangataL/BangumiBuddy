@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/glincker/theauth-go/v2"
@@ -18,11 +19,12 @@ const consentPage = "/mcp-consent"
 var validVerifier = regexp.MustCompile(`^[A-Za-z0-9._~-]{43,128}$`)
 
 type consentPreview struct {
-	ClientID    string   `json:"client_id"`
-	ClientName  string   `json:"client_name"`
-	RedirectURI string   `json:"redirect_uri"`
-	Scopes      []string `json:"scopes"`
-	Ticket      string   `json:"ticket"`
+	ClientID    string       `json:"client_id"`
+	ClientName  string       `json:"client_name"`
+	RedirectURI string       `json:"redirect_uri"`
+	Scopes      []string     `json:"scopes"`
+	Permissions []permission `json:"permissions"`
+	Ticket      string       `json:"ticket"`
 }
 
 type previewKey struct{}
@@ -36,6 +38,11 @@ func requestConsent(ctx context.Context, req theauth.ConsentRequest) (theauth.Co
 	preview.ClientName = req.Client.Name
 	preview.RedirectURI = req.Client.RedirectURI
 	preview.Scopes = req.RequestedScopes
+	for _, p := range permissions {
+		if slices.Contains(req.RequestedScopes, p.Scope) {
+			preview.Permissions = append(preview.Permissions, p)
+		}
+	}
 	return theauth.ConsentDecision{Action: theauth.ConsentInteract, RedirectToConsentURL: consentPage}, nil
 }
 
@@ -63,16 +70,24 @@ func (s *Server) authorizationRequest(q url.Values) (theauth.AuthorizeRequest, e
 	if q.Get("client_id") == "" || q.Get("redirect_uri") == "" || q.Get("code_challenge_method") != "S256" || err != nil || len(challenge) != 32 {
 		return theauth.AuthorizeRequest{}, errors.New("invalid_request")
 	}
-	// An omitted scope requests the sole supported permission. The user still
-	// sees and explicitly approves that permission before a code is issued.
-	if requested := strings.Fields(q.Get("scope")); len(requested) > 0 && (len(requested) != 1 || requested[0] != Scope) {
-		return theauth.AuthorizeRequest{}, errors.New("invalid_scope")
+	// URL-only clients may omit scope. Let the account choose from the catalog
+	// in that case. An explicit client request is an upper bound on consent.
+	requested := strings.Fields(q.Get("scope"))
+	if len(requested) == 0 {
+		requested = SupportedScopes()
+	} else {
+		supported := SupportedScopes()
+		for _, scope := range requested {
+			if !slices.Contains(supported, scope) {
+				return theauth.AuthorizeRequest{}, errors.New("invalid_scope")
+			}
+		}
 	}
 	return theauth.AuthorizeRequest{
 		ClientID:            q.Get("client_id"),
 		RedirectURI:         q.Get("redirect_uri"),
 		ResponseType:        "code",
-		Scope:               []string{Scope},
+		Scope:               requested,
 		State:               q.Get("state"),
 		Resource:            s.origin + "/mcp",
 		CodeChallenge:       q.Get("code_challenge"),
@@ -118,8 +133,9 @@ func (s *Server) previewConsent(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) completeConsent(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		Ticket   string `json:"ticket"`
-		Decision string `json:"decision"`
+		Ticket   string   `json:"ticket"`
+		Decision string   `json:"decision"`
+		Scopes   []string `json:"scopes"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&input); err != nil || input.Ticket == "" {
 		oauthError(w, 400, "invalid_request")
@@ -128,7 +144,16 @@ func (s *Server) completeConsent(w http.ResponseWriter, r *http.Request) {
 	var decision theauth.ConsentDecision
 	switch input.Decision {
 	case "allow":
-		decision = theauth.ConsentDecision{Action: theauth.ConsentApprove, GrantedScopes: []string{Scope}}
+		// A page loaded before an upgrade only offered the summary permission.
+		if input.Scopes == nil {
+			input.Scopes = []string{Scope}
+		}
+		if len(input.Scopes) == 0 {
+			oauthError(w, 400, "invalid_scope")
+			return
+		}
+		// CompleteConsent checks every granted scope against the signed ticket.
+		decision = theauth.ConsentDecision{Action: theauth.ConsentApprove, GrantedScopes: input.Scopes}
 	case "deny":
 		decision = theauth.ConsentDecision{Action: theauth.ConsentDeny}
 	default:

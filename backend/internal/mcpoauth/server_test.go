@@ -144,7 +144,7 @@ func TestPublicClients(t *testing.T) {
 			meta := decode[oauthex.AuthServerMeta](t, f.request("GET", "/.well-known/oauth-authorization-server", "", "", ""), 200)
 			require.True(t, meta.ClientIDMetadataDocumentSupported)
 			require.Equal(t, []string{"S256"}, meta.CodeChallengeMethodsSupported)
-			require.Equal(t, []string{Scope}, meta.ScopesSupported)
+			require.Equal(t, SupportedScopes(), meta.ScopesSupported)
 			if kind == "DCR" {
 				clientID = f.register(redirect)
 			}
@@ -218,7 +218,7 @@ func TestConsentAndPublicEndpointBoundaries(t *testing.T) {
 	q.Set("redirect_uri", "https://unregistered.example/callback")
 	require.Equal(t, 400, f.request("GET", "/apis/v1/mcp-oauth/consent?"+q.Encode(), "", "", f.web.AccessToken).Code)
 	q.Set("redirect_uri", callbackURI)
-	q.Set("scope", "subscriptions:write")
+	q.Set("scope", "unknown:write")
 	require.Equal(t, 400, f.request("GET", "/apis/v1/mcp-oauth/consent?"+q.Encode(), "", "", f.web.AccessToken).Code)
 	q.Del("scope")
 	preview := f.preview(q)
@@ -235,4 +235,40 @@ func TestConsentAndPublicEndpointBoundaries(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 400, f.token(url.Values{"grant_type": {"authorization_code"}, "code": {code}, "client_id": {client}, "code_verifier": {other}, "redirect_uri": {callbackURI}}).Code)
 	require.Equal(t, 400, f.token(url.Values{"grant_type": {"client_credentials"}, "client_id": {client}}).Code)
+}
+
+func TestConsentGrantsOnlySelectedPermissions(t *testing.T) {
+	f := newFlow(t, &theauth.CIMDConfig{TrustPolicy: theauth.AllowAnyHTTPS()})
+	const redirect = "https://client.example/return"
+	client := f.register(redirect)
+	verifier, err := crypto.NewCodeVerifier()
+	require.NoError(t, err)
+	q := url.Values{"response_type": {"code"}, "client_id": {client}, "redirect_uri": {redirect}, "state": {"client-state"},
+		"code_challenge": {crypto.CodeChallenge(verifier)}, "code_challenge_method": {"S256"}}
+	// URL-only clients can omit the scope parameter and let the user choose.
+	preview := f.preview(q)
+	require.ElementsMatch(t, SupportedScopes(), preview.Scopes)
+	require.Len(t, preview.Permissions, len(SupportedScopes()))
+	q.Set("scope", Scope+" "+SubscriptionWrite)
+	preview = f.preview(q)
+	require.ElementsMatch(t, []string{Scope, SubscriptionWrite}, preview.Scopes)
+	decide := func(scopes []string) *httptest.ResponseRecorder {
+		payload, err := json.Marshal(map[string]any{"ticket": preview.Ticket, "decision": "allow", "scopes": scopes})
+		require.NoError(t, err)
+		return f.request("POST", "/apis/v1/mcp-oauth/consent", "application/json", string(payload), f.web.AccessToken)
+	}
+	require.Equal(t, 400, decide([]string{}).Code)
+	require.Equal(t, 400, decide([]string{SettingsWrite}).Code)
+	code := callback(t, decide([]string{SubscriptionWrite})).Query().Get("code")
+	token := decode[theauth.TokenResponse](t, f.token(url.Values{"grant_type": {"authorization_code"}, "code": {code}, "client_id": {client},
+		"redirect_uri": {redirect}, "code_verifier": {verifier}}), 200)
+	require.Equal(t, SubscriptionWrite, token.Scope)
+	f.reopen()
+	refresh := url.Values{"grant_type": {"refresh_token"}, "client_id": {client}, "refresh_token": {token.RefreshToken}, "scope": {SettingsWrite}}
+	require.Equal(t, 400, f.token(refresh).Code)
+	refresh.Del("scope")
+	renewed := decode[theauth.TokenResponse](t, f.token(refresh), 200)
+	info, err := f.issuer.VerifyToken(t.Context(), renewed.AccessToken, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{SubscriptionWrite}, info.Scopes)
 }
