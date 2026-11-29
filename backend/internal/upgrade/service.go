@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/MangataL/BangumiBuddy/internal/scrape"
 	"github.com/MangataL/BangumiBuddy/pkg/errs"
 	"golang.org/x/mod/semver"
 	"gorm.io/gorm"
@@ -31,9 +32,20 @@ type ReleaseStatus struct {
 }
 
 type Status struct {
-	CurrentVersion  string          `json:"currentVersion"`
-	PreviousVersion string          `json:"previousVersion,omitempty"`
-	Releases        []ReleaseStatus `json:"releases"`
+	CurrentVersion  string                  `json:"currentVersion"`
+	PreviousVersion string                  `json:"previousVersion,omitempty"`
+	Releases        []ReleaseStatus         `json:"releases"`
+	PendingActions  []ScraperScheduleAction `json:"pendingActions"`
+}
+
+type ScraperScheduleAction struct {
+	Kind                  string `json:"kind"`
+	PreviousIntervalHours int    `json:"previousIntervalHours"`
+	CheckCron             string `json:"checkCron"`
+}
+
+type ScraperSchedule interface {
+	LegacyScraperIntervalHours() int
 }
 
 type upgradeState struct {
@@ -127,7 +139,7 @@ func (s *Service) RecordStartup() error {
 	})
 }
 
-func (s *Service) Status() (Status, error) {
+func (s *Service) Status(config ScraperSchedule) (Status, error) {
 	var state upgradeState
 	if err := s.db.First(&state, 1).Error; err != nil {
 		return Status{}, err
@@ -136,6 +148,7 @@ func (s *Service) Status() (Status, error) {
 		CurrentVersion:  state.CurrentVersion,
 		PreviousVersion: state.PreviousVersion,
 		Releases:        []ReleaseStatus{},
+		PendingActions:  []ScraperScheduleAction{},
 	}
 	for _, release := range s.releases {
 		if state.includes(release.Version) {
@@ -145,6 +158,13 @@ func (s *Service) Status() (Status, error) {
 				Unread:  semver.Compare(release.Version, state.AcknowledgedVersion) > 0,
 			})
 		}
+	}
+	if hours := config.LegacyScraperIntervalHours(); hours > 0 {
+		status.PendingActions = append(status.PendingActions, ScraperScheduleAction{
+			Kind:                  "scraper-check-cron",
+			PreviousIntervalHours: hours,
+			CheckCron:             scrape.DefaultCheckCron,
+		})
 	}
 	return status, nil
 }

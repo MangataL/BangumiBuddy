@@ -16,6 +16,7 @@ import (
 	"github.com/MangataL/BangumiBuddy/internal/discovery"
 	"github.com/MangataL/BangumiBuddy/internal/meta"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
+	"github.com/MangataL/BangumiBuddy/internal/web"
 )
 
 type fakeDiscovery struct {
@@ -136,8 +137,7 @@ func TestRouter_ParseDiscoveryCandidateRSS(t *testing.T) {
 	d := &fakeDiscovery{rssLink: "https://mikanani.me/RSS/Bangumi?bangumiId=681&subgroupid=370"}
 	s := &fakeSubscriber{}
 	router := New(Dependency{
-		Discovery:  d,
-		Subscriber: s,
+		Web: web.New(web.Dependency{Discovery: d, Subscriber: s}),
 	})
 	body, err := json.Marshal(discovery.CandidateRSSReq{
 		MikanBangumiID:  "681",

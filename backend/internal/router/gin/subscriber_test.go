@@ -2,7 +2,6 @@ package gin
 
 import (
 	"bytes"
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,13 +11,17 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 
+	"github.com/MangataL/BangumiBuddy/internal/downloader"
 	"github.com/MangataL/BangumiBuddy/internal/meta"
 	"github.com/MangataL/BangumiBuddy/internal/repository/viper"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
+	subrepo "github.com/MangataL/BangumiBuddy/internal/subscriber/repository"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber/washer"
 )
 
@@ -94,93 +97,43 @@ func TestSubscriber_ParseRSS(t *testing.T) {
 	}
 }
 
-type stubWasher struct {
-	gotReq washer.RunReq
-	resp   washer.RunResp
-	err    error
-}
-
-func (s *stubWasher) Reload(interface{}) error { return nil }
-func (s *stubWasher) Close()                   {}
-func (s *stubWasher) RunManual(_ context.Context, req washer.RunReq) (washer.RunResp, error) {
-	s.gotReq = req
-	return s.resp, s.err
-}
-
 func TestSubscriber_WashBangumis(t *testing.T) {
-	makeCtx := func(body string) args {
-		w := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(w)
-		c.Request, _ = http.NewRequest(http.MethodPost, "/apis/v1/bangumis/wash", bytes.NewBufferString(body))
-		c.Request.Header.Set("Content-Type", "application/json")
-		return args{ctx: c, writer: w}
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "data.db")))
+	require.NoError(t, err)
+	conn, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	service := washer.New(washer.Dependency{
+		Subscriber:      subrepo.New(db),
+		TorrentOperator: downloader.NewTorrentOperator(db),
+	})
+	t.Cleanup(service.Close)
+
+	for _, tc := range []struct {
+		name    string
+		service *washer.Service
+		body    string
+		status  int
+		want    string
+	}{
+		{"preview", service, `{"mode":"scheduled_group","dryRun":true}`, http.StatusOK,
+			`{"mode":"scheduled_group","dryRun":true,"subscriptionTargets":[],"torrentTargets":[],"deletedSubscriptions":0,"deletedTorrents":0,"skippedCount":0,"failures":[]}`},
+		{"execute missing hash", service, `{"mode":"same_group_version","targetHashes":["h1"]}`, http.StatusOK,
+			`{"mode":"same_group_version","dryRun":false,"subscriptionTargets":[],"torrentTargets":[],"deletedSubscriptions":0,"deletedTorrents":0,"skippedCount":1,"failures":[]}`},
+		{"automatic mode", service, `{"mode":"priority_episode","dryRun":true}`, http.StatusBadRequest, `{"error":"不支持的洗版模式"}`},
+		{"unknown mode", service, `{"mode":"unknown"}`, http.StatusBadRequest, `{"error":"不支持的洗版模式"}`},
+		{"empty mode", nil, `{}`, http.StatusBadRequest, `{"error":"不支持的洗版模式"}`},
+		{"missing service", nil, `{"mode":"scheduled_group"}`, http.StatusInternalServerError, `{"error":"洗版服务未初始化"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/apis/v1/bangumis/wash", bytes.NewBufferString(tc.body))
+			New(Dependency{Washer: tc.service}).WashBangumis(c)
+			require.Equal(t, tc.status, w.Code, w.Body.String())
+			require.JSONEq(t, tc.want, w.Body.String())
+		})
 	}
-
-	t.Run("dryRun scheduled_group", func(t *testing.T) {
-		sw := &stubWasher{
-			resp: washer.RunResp{
-				Mode:   washer.ModeScheduledGroup,
-				DryRun: true,
-				SubscriptionTargets: []washer.WashSubscriptionTarget{
-					{
-						SubscriptionID: "sub-b",
-						BangumiName:    "Frieren",
-						Season:         1,
-						ReleaseGroup:   "LoliHouse",
-						Priority:       5,
-						TorrentCount:   2,
-						ActiveGroups:   []string{"ANi (优先级:10)"},
-						Reason:         "cleaned",
-					},
-				},
-				TorrentTargets: []washer.WashTorrentTarget{},
-				Failures:       []washer.WashFailure{},
-			},
-		}
-		a := makeCtx(`{"mode":"scheduled_group","dryRun":true}`)
-		r := New(Dependency{Washer: sw})
-		r.WashBangumis(a.ctx)
-
-		assert.Equal(t, http.StatusOK, a.writer.Code)
-		assert.Equal(t, washer.ModeScheduledGroup, sw.gotReq.Mode)
-		assert.True(t, sw.gotReq.DryRun)
-		assert.JSONEq(t, `{"mode":"scheduled_group","dryRun":true,"subscriptionTargets":[{"subscriptionID":"sub-b","bangumiName":"Frieren","season":1,"releaseGroup":"LoliHouse","priority":5,"torrentCount":2,"activeGroups":["ANi (优先级:10)"],"reason":"cleaned"}],"torrentTargets":[],"deletedSubscriptions":0,"deletedTorrents":0,"skippedCount":0,"failures":[]}`, a.writer.Body.String())
-	})
-
-	t.Run("execute same_group_version", func(t *testing.T) {
-		sw := &stubWasher{
-			resp: washer.RunResp{
-				Mode:                washer.ModeSameGroupVersion,
-				DryRun:              false,
-				SubscriptionTargets: []washer.WashSubscriptionTarget{},
-				TorrentTargets:      []washer.WashTorrentTarget{},
-				DeletedTorrents:     1,
-				Failures:            []washer.WashFailure{},
-			},
-		}
-		a := makeCtx(`{"mode":"same_group_version","dryRun":false,"targetHashes":["h1"]}`)
-		r := New(Dependency{Washer: sw})
-		r.WashBangumis(a.ctx)
-
-		assert.Equal(t, http.StatusOK, a.writer.Code)
-		assert.Equal(t, washer.ModeSameGroupVersion, sw.gotReq.Mode)
-		assert.False(t, sw.gotReq.DryRun)
-		assert.Equal(t, []string{"h1"}, sw.gotReq.TargetHashes)
-	})
-
-	t.Run("rejects unsupported modes with 400", func(t *testing.T) {
-		for _, body := range []string{
-			`{"mode":"priority_episode","dryRun":true}`,
-			`{"mode":"unknown","dryRun":true}`,
-			`{"mode":""}`,
-		} {
-			sw := &stubWasher{}
-			a := makeCtx(body)
-			r := New(Dependency{Washer: sw})
-			r.WashBangumis(a.ctx)
-			assert.Equal(t, http.StatusBadRequest, a.writer.Code, body)
-		}
-	})
 }
 
 func TestConfig_WashConfigEndpoints(t *testing.T) {

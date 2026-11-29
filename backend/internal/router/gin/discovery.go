@@ -6,7 +6,6 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/MangataL/BangumiBuddy/internal/discovery"
-	"github.com/MangataL/BangumiBuddy/internal/subscriber"
 )
 
 func (r *Router) ListDiscoveryBangumis(c *gin.Context) {
@@ -66,15 +65,7 @@ func (r *Router) ParseDiscoveryCandidateRSS(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	rssLink, err := r.discovery.BuildCandidateRSS(req)
-	if err != nil {
-		writeError(c, err)
-		return
-	}
-	resp, err := r.subscriber.ParseRSS(c.Request.Context(), subscriber.ParserRSSReq{
-		RSSLink: rssLink,
-		TMDBID:  req.TMDBID,
-	})
+	resp, err := r.web.ParseDiscoveryCandidateRSS(c.Request.Context(), req)
 	if err != nil {
 		writeError(c, err)
 		return

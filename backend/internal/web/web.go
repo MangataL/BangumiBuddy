@@ -12,6 +12,7 @@ import (
 
 	"github.com/samber/lo"
 
+	"github.com/MangataL/BangumiBuddy/internal/discovery"
 	"github.com/MangataL/BangumiBuddy/internal/downloader"
 	"github.com/MangataL/BangumiBuddy/internal/episode"
 	"github.com/MangataL/BangumiBuddy/internal/magnet"
@@ -24,6 +25,7 @@ import (
 )
 
 type Web struct {
+	discovery       discovery.Interface
 	subscriber      subscriber.Interface
 	downloader      downloader.Interface
 	torrentOperator downloader.TorrentOperator
@@ -33,6 +35,7 @@ type Web struct {
 }
 
 type Dependency struct {
+	Discovery         discovery.Interface
 	Subscriber        subscriber.Interface
 	Downloader        downloader.Interface
 	TorrentOperator   downloader.TorrentOperator
@@ -43,6 +46,7 @@ type Dependency struct {
 
 func New(dep Dependency) Interface {
 	return &Web{
+		discovery:       dep.Discovery,
 		subscriber:      dep.Subscriber,
 		downloader:      dep.Downloader,
 		torrentOperator: dep.TorrentOperator,
@@ -50,6 +54,14 @@ func New(dep Dependency) Interface {
 		magnet:          dep.Magnet,
 		bfParser:        dep.BangumiFileParser,
 	}
+}
+
+func (w *Web) ParseDiscoveryCandidateRSS(ctx context.Context, req discovery.CandidateRSSReq) (subscriber.ParseRSSRsp, error) {
+	link, err := w.discovery.BuildCandidateRSS(req)
+	if err != nil {
+		return subscriber.ParseRSSRsp{}, err
+	}
+	return w.subscriber.ParseRSS(ctx, subscriber.ParserRSSReq{RSSLink: link, TMDBID: req.TMDBID})
 }
 
 func (w *Web) ListBangumis(ctx context.Context, req subscriber.ListBangumiReq) ([]BangumiBase, error) {
@@ -257,6 +269,11 @@ func (w *Web) GetBangumiTorrents(ctx context.Context, subscriptionID string) ([]
 		torrents = append(torrents, torrent)
 	}
 	return torrents, nil
+}
+
+func (w *Web) TransferTorrent(ctx context.Context, hash string) error {
+	// 已开始的手动转移需要在调用方断开后继续完成。
+	return w.transfer.Transfer(context.WithoutCancel(ctx), hash)
 }
 
 func (w *Web) DeleteTorrent(ctx context.Context, req DeleteTorrentReq) error {

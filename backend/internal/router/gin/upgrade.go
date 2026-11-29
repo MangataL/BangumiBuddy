@@ -3,32 +3,17 @@ package gin
 import (
 	"net/http"
 
-	"github.com/MangataL/BangumiBuddy/internal/scrape"
-	"github.com/MangataL/BangumiBuddy/internal/upgrade"
 	"github.com/MangataL/BangumiBuddy/pkg/errs"
 	"github.com/gin-gonic/gin"
 )
 
-type scraperScheduleAction struct {
-	Kind                  string `json:"kind"`
-	PreviousIntervalHours int    `json:"previousIntervalHours"`
-	CheckCron             string `json:"checkCron"`
-}
-
 func (r *Router) GetUpgrade(c *gin.Context) {
-	status, err := r.upgrade.Status()
+	status, err := r.upgrade.Status(r.repo)
 	if err != nil {
 		writeError(c, err)
 		return
 	}
-	actions := []scraperScheduleAction{}
-	if hours := r.repo.LegacyScraperIntervalHours(); hours > 0 {
-		actions = append(actions, scraperScheduleAction{"scraper-check-cron", hours, scrape.DefaultCheckCron})
-	}
-	c.JSON(http.StatusOK, struct {
-		upgrade.Status
-		PendingActions []scraperScheduleAction `json:"pendingActions"`
-	}{status, actions})
+	c.JSON(http.StatusOK, status)
 }
 
 func (r *Router) AcknowledgeUpgrade(c *gin.Context) {

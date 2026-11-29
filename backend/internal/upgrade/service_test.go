@@ -38,9 +38,13 @@ func runVersion(t *testing.T, db *gorm.DB, v string) *Service {
 	return s
 }
 
+type noLegacySchedule struct{}
+
+func (noLegacySchedule) LegacyScraperIntervalHours() int { return 0 }
+
 func expectReleases(t *testing.T, s *Service, previous string, visible, unread []string) {
 	t.Helper()
-	status, err := s.Status()
+	status, err := s.Status(noLegacySchedule{})
 	require.NoError(t, err)
 	require.Equal(t, s.version, status.CurrentVersion)
 	require.Equal(t, previous, status.PreviousVersion)
