@@ -28,9 +28,15 @@ type torrentDeleter interface {
 	DeleteTorrentOrCleanup(ctx context.Context, torrent downloader.Torrent) error
 }
 
+type subscriptionStore interface {
+	Get(context.Context, string) (subscriber.Bangumi, error)
+	List(context.Context, subscriber.ListBangumiReq) ([]subscriber.Bangumi, error)
+	DeleteStoppedIfEmpty(context.Context, string) (bool, error)
+}
+
 type Dependency struct {
 	Config            Config
-	Subscriber        subscriber.Interface
+	Subscriber        subscriptionStore
 	Downloader        torrentDeleter
 	TorrentOperator   downloader.TorrentOperator
 	TransferFiles     transfer.TransferFilesRepo
@@ -43,7 +49,7 @@ type Service struct {
 	cfgMu           sync.RWMutex
 	execMu          sync.Mutex
 	config          Config
-	subscriber      subscriber.Interface
+	subscriber      subscriptionStore
 	downloader      torrentDeleter
 	torrentOperator downloader.TorrentOperator
 	transferFiles   transfer.TransferFilesRepo
@@ -534,22 +540,11 @@ func (s *Service) finalizeSubscriptionDeletion(ctx context.Context, target WashS
 	if err != nil || !washable {
 		return false, err
 	}
-	summaries, err := s.torrentOperator.SummarizeTransferAttemptedSubscriptions(ctx, []string{target.SubscriptionID}, false)
+	deleted, err := s.subscriber.DeleteStoppedIfEmpty(ctx, target.SubscriptionID)
 	if err != nil {
-		return false, err
-	}
-	if remaining, eligible := summaries[target.SubscriptionID]; !eligible || remaining.Count != 0 {
-		return false, nil
-	}
-	if err := s.transferFiles.Del(ctx, transfer.DeleteFileTransferredReq{
-		SubscriptionID: target.SubscriptionID,
-	}); err != nil {
-		return false, fmt.Errorf("清理转移缓存失败: %w", err)
-	}
-	if err := s.subscriber.DeleteSubscription(ctx, target.SubscriptionID); err != nil {
 		return false, fmt.Errorf("删除订阅失败: %w", err)
 	}
-	return true, nil
+	return deleted, nil
 }
 
 func (s *Service) deleteSubscriptionTarget(

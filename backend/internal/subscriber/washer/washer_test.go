@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -22,79 +21,26 @@ import (
 	"github.com/MangataL/BangumiBuddy/internal/events"
 	"github.com/MangataL/BangumiBuddy/internal/notice"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
+	subrepo "github.com/MangataL/BangumiBuddy/internal/subscriber/repository"
 	"github.com/MangataL/BangumiBuddy/internal/transfer"
 	transferrepo "github.com/MangataL/BangumiBuddy/internal/transfer/repository"
 	"github.com/MangataL/BangumiBuddy/pkg/bangumifile/anito"
 	"github.com/MangataL/BangumiBuddy/pkg/errs"
 )
 
-type memSubscriber struct {
-	subscriber.Interface
-	mu   sync.Mutex
-	subs map[string]subscriber.Bangumi
+type testSubscriptions struct {
+	*subrepo.Repository
+	t *testing.T
 }
 
-func newMemSubscriber(subs ...subscriber.Bangumi) *memSubscriber {
-	m := &memSubscriber{subs: make(map[string]subscriber.Bangumi, len(subs))}
-	for _, s := range subs {
-		m.subs[s.SubscriptionID] = s
+func (s *testSubscriptions) has(id string) bool {
+	s.t.Helper()
+	_, err := s.Get(s.t.Context(), id)
+	if errors.Is(err, subscriber.ErrSubscriberNotFound) {
+		return false
 	}
-	return m
-}
-
-func (m *memSubscriber) Get(_ context.Context, id string) (subscriber.Bangumi, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	s, ok := m.subs[id]
-	if !ok {
-		return subscriber.Bangumi{}, subscriber.ErrSubscriberNotFound
-	}
-	return s, nil
-}
-
-func (m *memSubscriber) List(_ context.Context, req subscriber.ListBangumiReq) ([]subscriber.Bangumi, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	out := make([]subscriber.Bangumi, 0, len(m.subs))
-	for _, s := range m.subs {
-		if req.Name != "" && s.Name != req.Name {
-			continue
-		}
-		if req.Season != 0 && s.Season != req.Season {
-			continue
-		}
-		if req.Active != nil && s.Active != *req.Active {
-			continue
-		}
-		if len(req.SubscriptionIDs) > 0 && !slices.Contains(req.SubscriptionIDs, s.SubscriptionID) {
-			continue
-		}
-		out = append(out, s)
-	}
-	return out, nil
-}
-
-func (m *memSubscriber) DeleteSubscription(_ context.Context, id string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.subs, id)
-	return nil
-}
-
-func (m *memSubscriber) setActive(id string, active bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if s, ok := m.subs[id]; ok {
-		s.Active = active
-		m.subs[id] = s
-	}
-}
-
-func (m *memSubscriber) has(id string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	_, ok := m.subs[id]
-	return ok
+	require.NoError(s.t, err)
+	return true
 }
 
 type fakeDownloader struct {
@@ -184,7 +130,7 @@ func (s *spyNotifier) snapshot() []notice.NoticeWashedReq {
 type testEnv struct {
 	t         *testing.T
 	db        *gorm.DB
-	sub       *memSubscriber
+	sub       *testSubscriptions
 	torrentOp downloader.TorrentOperator
 	dl        *fakeDownloader
 	manager   *downloader.Manager
@@ -203,7 +149,11 @@ func newTestEnv(t *testing.T, cfg Config, nowFn func() time.Time, subs ...subscr
 
 	torrentOp := downloader.NewTorrentOperator(db)
 	tfRepo := transferrepo.NewTransferFilesRepo(db)
-	sub := newMemSubscriber(subs...)
+	sub := &testSubscriptions{Repository: subrepo.New(db), t: t}
+	for _, entry := range subs {
+		entry.RSSLink = "https://example.org/rss/" + entry.SubscriptionID
+		require.NoError(t, sub.Save(t.Context(), entry))
+	}
 	dl := &fakeDownloader{
 		torrentOp:       torrentOp,
 		failHashes:      make(map[string]error),
@@ -1590,7 +1540,10 @@ func TestRegression_ReviewRound2Fixes(t *testing.T) {
 
 		env.dl.onDelete = func(hash string) {
 			if hash == "hb-1" {
-				env.sub.setActive("sub-b", true)
+				sub, err := env.sub.Get(t.Context(), "sub-b")
+				require.NoError(t, err)
+				sub.Active = true
+				require.NoError(t, env.sub.Save(t.Context(), sub))
 			}
 		}
 
@@ -2066,6 +2019,7 @@ func TestScheduledGroupRechecksBeforeDeletingSubscription(t *testing.T) {
 	keep := subscriber.Bangumi{SubscriptionID: "keep", Name: "Frieren", Season: 1}
 	old := subscriber.Bangumi{SubscriptionID: "old", Name: "Frieren", Season: 1}
 	env := newTestEnv(t, Config{}, nil, keep, old)
+	require.NoError(t, env.sub.MarkProcessed(t.Context(), old.SubscriptionID, "rss-guid"))
 	library := env.addTorrent(downloader.Torrent{
 		Hash: "library", SubscriptionID: keep.SubscriptionID, FileNames: []string{"library.mkv"}, Status: downloader.TorrentStatusTransferred,
 	}, time.Time{})
@@ -2080,6 +2034,9 @@ func TestScheduledGroupRechecksBeforeDeletingSubscription(t *testing.T) {
 	assert.Equal(t, 1, result.DeletedTorrents)
 	assert.Equal(t, 1, result.SkippedCount)
 	assert.True(t, env.sub.has(old.SubscriptionID))
+	guids, err := env.sub.ListProcessedGUIDs(t.Context(), old.SubscriptionID)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"rss-guid"}, guids)
 	_, err = env.torrentOp.Get(t.Context(), "new")
 	require.NoError(t, err)
 
@@ -2089,6 +2046,9 @@ func TestScheduledGroupRechecksBeforeDeletingSubscription(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, result.DeletedSubscriptions)
 	assert.False(t, env.sub.has(old.SubscriptionID))
+	guids, err = env.sub.ListProcessedGUIDs(t.Context(), old.SubscriptionID)
+	require.NoError(t, err)
+	assert.Empty(t, guids)
 }
 
 func TestScheduledGroupRechecksBeforeFirstTorrentDeletion(t *testing.T) {

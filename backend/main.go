@@ -311,7 +311,7 @@ func main() {
 	transferFilesRepo := transferrepo.NewTransferFilesRepo(db)
 	washerService := washer.New(washer.Dependency{
 		Config:            washConfig,
-		Subscriber:        subscriberService,
+		Subscriber:        subscriberRepo,
 		Downloader:        downloadManager,
 		TorrentOperator:   torrentOperator,
 		TransferFiles:     transferFilesRepo,
