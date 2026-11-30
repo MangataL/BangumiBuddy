@@ -79,12 +79,18 @@ export interface RSSMatch {
   publishedAt: string;
 }
 
-// 文件信息
-export interface TorrentFile {
+interface SeasonEpisode {
+  season: number;
+  episode: number;
+}
+
+export interface EpisodePreview extends Partial<SeasonEpisode> {
+  transferredEpisode?: SeasonEpisode;
+}
+
+export interface TorrentFile extends EpisodePreview {
   fileName: string;
   linkName?: string;
-  episode: number;
-  season: number;
 }
 
 // 订阅日历项类型
@@ -111,7 +117,7 @@ export const TorrentStatusSet = {
 export type TorrentStatus =
   (typeof TorrentStatusSet)[keyof typeof TorrentStatusSet];
 
-export interface Torrent {
+export interface Torrent extends EpisodePreview {
   name: string;
   hash: string;
   status: TorrentStatus;
@@ -121,16 +127,18 @@ export interface Torrent {
   rssGUID: string;
   createdAt: string;
   collection?: boolean;
-  season?: number;
-  episode?: number;
 }
 
-export interface RecentUpdatedTorrent {
+export interface RecentUpdatedTorrent extends EpisodePreview {
+  hash: string;
   posterURL: string;
   bangumiName: string;
+  releaseGroup: string;
   season: number;
+  collection?: boolean;
   createdAt: string;
   rssItem: string;
+  torrentName: string;
   status: TorrentStatus;
   statusDetail: string;
 }
@@ -227,8 +235,8 @@ export const subscriptionAPI = {
   },
 
   // 获取番剧的torrents
-  getBangumiTorrents: async (id: string): Promise<Torrent[]> => {
-    return http.get(`/bangumis/${id}/torrents`);
+  getBangumiTorrents: async (id: string, signal?: AbortSignal): Promise<Torrent[]> => {
+    return http.get(`/bangumis/${id}/torrents`, { signal });
   },
 
   // 获取订阅日历
@@ -261,8 +269,8 @@ export const subscriptionAPI = {
   },
 
   // 获取种子文件
-  getTorrentFiles: async (hash: string): Promise<TorrentFile[]> => {
-    return await http.get(`/torrents/${hash}/files`);
+  getTorrentFiles: async (hash: string, signal?: AbortSignal): Promise<TorrentFile[]> => {
+    return http.get(`/torrents/${hash}/files`, { signal });
   },
 
   // 获取近期更新的种子

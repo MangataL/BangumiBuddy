@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
 
@@ -144,6 +143,10 @@ func (w *Web) GetBangumiTorrents(ctx context.Context, subscriptionID string) ([]
 	if err != nil {
 		return nil, err
 	}
+	transferred, err := w.transfer.ListSubscriptionFiles(ctx, subscriptionID)
+	if err != nil {
+		return nil, err
+	}
 
 	torrents := make([]Torrent, 0, len(ts))
 	for _, t := range ts {
@@ -169,29 +172,55 @@ func (w *Web) GetBangumiTorrents(ctx context.Context, subscriptionID string) ([]
 			torrent.StatusDetail = ds[0].Error
 		}
 
-		torrent.Collection = w.isCollection(t.Name)
-		if !torrent.Collection {
-			bf, _ := w.bfParser.Parse(ctx, t.Name,
-				bangumifile.IgnoreValidateEpisode(),
-				bangumifile.WithEpisodeLocation(bangumi.EpisodeLocation),
-				bangumifile.WithEpisodeOffset(bangumi.EpisodeOffset),
-			)
-			torrent.Episode = bf.Episode
-			torrent.Season = bangumi.Season
-		}
+		torrent.Collection, torrent.EpisodePreview = w.torrentPreview(ctx, bangumi, t, transferred)
 
 		torrents = append(torrents, torrent)
 	}
 	return torrents, nil
 }
 
-var collectionRegex = regexp.MustCompile(`\d+-\d+`)
-
-func (w *Web) isCollection(torrentName string) bool {
-	if utils.IsMediaFile(torrentName) {
-		return false
+func (w *Web) torrentPreview(ctx context.Context, bangumi subscriber.Bangumi, torrent downloader.Torrent, transferred map[string]transfer.FileTransferred) (bool, EpisodePreview) {
+	mediaFiles := w.mediaFiles(ctx, torrent)
+	if len(mediaFiles) > 1 {
+		return true, EpisodePreview{}
 	}
-	return collectionRegex.MatchString(torrentName)
+	if len(mediaFiles) == 1 {
+		path := mediaFiles[0]
+		return false, w.episodePreview(ctx, bangumi, path, transferred[path])
+	}
+	return false, EpisodePreview{}
+}
+
+func (w *Web) mediaFiles(ctx context.Context, torrent downloader.Torrent) []string {
+	names := torrent.FileNames
+	if len(names) == 0 && (torrent.Status.IsDownloading() || torrent.Status == downloader.TorrentStatusDownloaded) {
+		// 下载完成前，文件清单可能只在下载器里。
+		var err error
+		names, err = w.downloader.GetTorrentFileNames(ctx, torrent.Hash)
+		if err != nil {
+			log.Debugf(ctx, "获取种子 %s 的预览文件清单失败: %v", torrent.Hash, err)
+			return nil
+		}
+	}
+	var media []string
+	for _, name := range names {
+		if utils.IsMediaFile(name) {
+			media = append(media, filepath.Join(torrent.Path, name))
+		}
+	}
+	return media
+}
+
+func (w *Web) episodePreview(ctx context.Context, bangumi subscriber.Bangumi, path string, record transfer.FileTransferred) EpisodePreview {
+	preview := EpisodePreview{TransferredEpisode: record.SubscriptionEpisode()}
+	bf, err := w.bfParser.Parse(ctx, filepath.Base(path),
+		bangumifile.WithEpisodeLocation(bangumi.EpisodeLocation),
+		bangumifile.WithEpisodeOffset(bangumi.EpisodeOffset),
+	)
+	if err == nil {
+		preview.SeasonEpisode = &transfer.SeasonEpisode{Season: bangumi.Season, Episode: bf.Episode}
+	}
+	return preview
 }
 
 func (w *Web) DeleteTorrent(ctx context.Context, req DeleteTorrentReq) error {
@@ -268,31 +297,20 @@ func (w *Web) GetBangumiTorrentFiles(ctx context.Context, hash string) ([]File, 
 	if err != nil {
 		return nil, err
 	}
-	tfs := make([]File, 0, len(torrent.FileNames))
-	for _, fileName := range torrent.FileNames {
-		filePath := filepath.Join(torrent.Path, fileName)
-		if utils.IsMediaFile(filePath) {
-			file := File{FileName: filePath}
-			linkFile, err := w.transfer.GetTransferFile(ctx, filePath)
-			bf, _ := w.bfParser.Parse(ctx, fileName,
-				bangumifile.IgnoreValidateEpisode(),
-				bangumifile.WithEpisodeLocation(bangumi.EpisodeLocation),
-				bangumifile.WithEpisodeOffset(bangumi.EpisodeOffset),
-			)
-			file.Episode = bf.Episode
-			file.Season = bangumi.Season
-			if err != nil {
-				if errors.Is(errors.Unwrap(err), transfer.ErrFileTransferredNotFound) {
-					tfs = append(tfs, file)
-					continue
-				}
-				return nil, err
-			}
-			file.LinkName = linkFile
-			tfs = append(tfs, file)
-		}
+	transferred, err := w.transfer.ListSubscriptionFiles(ctx, torrent.SubscriptionID)
+	if err != nil {
+		return nil, err
 	}
-	return tfs, nil
+	mediaFiles := w.mediaFiles(ctx, torrent)
+	files := make([]File, 0, len(mediaFiles))
+	for _, path := range mediaFiles {
+		record := transferred[path]
+		files = append(files, File{
+			FileName: path, LinkName: record.NewFile,
+			EpisodePreview: w.episodePreview(ctx, bangumi, path, record),
+		})
+	}
+	return files, nil
 }
 
 func (w *Web) getBangumi(ctx context.Context, subscriptionID string) (subscriber.Bangumi, error) {
@@ -337,17 +355,38 @@ func (w *Web) ListRecentUpdatedTorrents(ctx context.Context, req ListRecentUpdat
 	for _, s := range subscriptions {
 		subscriptionMap[s.SubscriptionID] = s
 	}
+	transferredBySub := make(map[string]map[string]transfer.FileTransferred, len(subscriptionMap))
+	for subID := range subscriptionMap {
+		files, err := w.transfer.ListSubscriptionFiles(ctx, subID)
+		if err != nil {
+			return ListRecentUpdatedTorrentsResp{}, err
+		}
+		transferredBySub[subID] = files
+	}
 	torrentsResp := make([]RecentUpdatedTorrent, 0, len(torrents))
 	for _, t := range torrents {
-		torrentsResp = append(torrentsResp, RecentUpdatedTorrent{
-			PosterURL:    subscriptionMap[t.SubscriptionID].PosterURL,
-			BangumiName:  subscriptionMap[t.SubscriptionID].Name,
-			Season:       subscriptionMap[t.SubscriptionID].Season,
+		bangumi, ok := subscriptionMap[t.SubscriptionID]
+		item := RecentUpdatedTorrent{
+			Hash:         t.Hash,
+			PosterURL:    bangumi.PosterURL,
+			BangumiName:  bangumi.Name,
+			ReleaseGroup: bangumi.ReleaseGroup,
+			Season:       bangumi.Season,
 			CreatedAt:    t.CreatedAt,
 			RSSItem:      t.RSSGUID,
+			TorrentName:  t.Name,
 			Status:       t.Status,
 			StatusDetail: t.StatusDetail,
-		})
+		}
+		if ok {
+			collection, preview := w.torrentPreview(ctx, bangumi, t, transferredBySub[t.SubscriptionID])
+			item.Collection = collection
+			if preview.SeasonEpisode != nil {
+				item.Episode = &preview.SeasonEpisode.Episode
+			}
+			item.TransferredEpisode = preview.TransferredEpisode
+		}
+		torrentsResp = append(torrentsResp, item)
 	}
 	return ListRecentUpdatedTorrentsResp{
 		Total:    total,

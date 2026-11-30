@@ -5,6 +5,7 @@ import (
 
 	"github.com/MangataL/BangumiBuddy/internal/downloader"
 	"github.com/MangataL/BangumiBuddy/internal/magnet"
+	"github.com/MangataL/BangumiBuddy/internal/transfer"
 )
 
 type BangumiBase struct {
@@ -38,15 +39,18 @@ type Torrent struct {
 	RSSGUID       string                   `json:"rssGUID"`
 	CreatedAt     time.Time                `json:"createdAt"`
 	Collection    bool                     `json:"collection"`
-	Season        int                      `json:"season"`
-	Episode       int                      `json:"episode"`
+	EpisodePreview
 }
 
 type File struct {
 	FileName string `json:"fileName"`
 	LinkName string `json:"linkName"`
-	Episode  int    `json:"episode"`
-	Season   int    `json:"season"`
+	EpisodePreview
+}
+
+type EpisodePreview struct {
+	*transfer.SeasonEpisode
+	TransferredEpisode *transfer.SeasonEpisode `json:"transferredEpisode,omitempty"`
 }
 
 type DeleteTorrentReq struct {
@@ -67,13 +71,19 @@ type ListRecentUpdatedTorrentsResp struct {
 }
 
 type RecentUpdatedTorrent struct {
-	PosterURL    string                   `json:"posterURL"`
-	BangumiName  string                   `json:"bangumiName"`
-	Season       int                      `json:"season"`
-	CreatedAt    time.Time                `json:"createdAt"`
-	RSSItem      string                   `json:"rssItem"`
-	Status       downloader.TorrentStatus `json:"status"`
-	StatusDetail string                   `json:"statusDetail"`
+	Hash               string                   `json:"hash"`
+	PosterURL          string                   `json:"posterURL"`
+	BangumiName        string                   `json:"bangumiName"`
+	ReleaseGroup       string                   `json:"releaseGroup"`
+	Season             int                      `json:"season"`
+	Episode            *int                     `json:"episode,omitempty"`
+	TransferredEpisode *transfer.SeasonEpisode  `json:"transferredEpisode,omitempty"`
+	Collection         bool                     `json:"collection"`
+	CreatedAt          time.Time                `json:"createdAt"`
+	RSSItem            string                   `json:"rssItem"`
+	TorrentName        string                   `json:"torrentName"`
+	Status             downloader.TorrentStatus `json:"status"`
+	StatusDetail       string                   `json:"statusDetail"`
 }
 
 type MagnetTask struct {

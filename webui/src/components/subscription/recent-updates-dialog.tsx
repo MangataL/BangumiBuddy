@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo, useRef } from "react";
+import { ChevronDown } from "lucide-react";
 import {
   Dialog,
   DialogContent,
@@ -7,7 +8,6 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
 import {
   Pagination,
   PaginationContent,
@@ -28,13 +28,13 @@ import { useToast } from "@/hooks/useToast";
 import subscriptionAPI, {
   ListRecentUpdatedTorrentsReq,
   RecentUpdatedTorrent,
-  TorrentStatusSet,
 } from "@/api/subscription";
 import { toZonedTime, format } from "date-fns-tz";
-import { TruncatedText } from "@/components/common/truncate-rss-item";
+import { cn } from "@/lib/utils";
 import { formatDate } from "@/utils/time";
 import { extractErrorMessage } from "@/utils/error";
 import { renderDownloadStatus } from "@/utils/status";
+import { EpisodePreviewBadge } from "./torrent-file-preview";
 
 interface RecentUpdatesDialogProps {
   open: boolean;
@@ -58,8 +58,9 @@ export function RecentUpdatesDialog({
   const [currentPage, setCurrentPage] = useState(1);
   const [loading, setLoading] = useState(false);
   const [showLoadingUI, setShowLoadingUI] = useState(false);
+  const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const pageSize = 5;
-  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone; // 获取当前浏览器的时区
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const cacheRef = useRef<
     Record<string, { torrents: RecentUpdatedTorrent[]; total: number }>
   >({});
@@ -143,6 +144,7 @@ export function RecentUpdatesDialog({
 
     try {
       setLoading(true);
+      setExpandedKey(null);
 
       const params: ListRecentUpdatedTorrentsReq = {
         start_time: toRFC3339WithTimezone(selectedRange.startTime),
@@ -171,19 +173,22 @@ export function RecentUpdatesDialog({
     }
   };
 
-  // 当对话框打开或tab变化时获取数据
   useEffect(() => {
     if (open) {
       setCurrentPage(1);
+      setExpandedKey(null);
       const cached = cacheRef.current[`${activeTab}:1`];
       if (cached) {
-        // 先用缓存顶上，避免切 tab 时闪 skeleton 或短暂显示别的 tab 数据
         setTorrents(cached.torrents);
         setTotal(cached.total);
       }
       fetchTorrents(1);
     }
   }, [open, activeTab]);
+
+  const toggleExpand = (key: string) => {
+    setExpandedKey((prev) => (prev === key ? null : key));
+  };
 
   const renderPagination = () => {
     if (totalPages <= 1) return null;
@@ -203,15 +208,11 @@ export function RecentUpdatesDialog({
           </PaginationItem>
 
           {Array.from({ length: Math.min(5, totalPages) }, (_, i) => {
-            // 显示当前页附近的页码
             let pageNum = i + 1;
             if (currentPage > 3 && totalPages > 5) {
-              // 如果当前页大于3，调整显示的页码范围
               if (currentPage + 2 > totalPages) {
-                // 如果当前页接近末尾，显示最后5页
                 pageNum = totalPages - 4 + i;
               } else {
-                // 否则当前页在中间，显示当前页前后2页
                 pageNum = currentPage - 2 + i;
               }
             }
@@ -246,17 +247,36 @@ export function RecentUpdatesDialog({
     );
   };
 
-  const renderStatus = (status: string) => {
-    const { color, text } = renderDownloadStatus(status);
+  const renderStatusBadge = (torrent: RecentUpdatedTorrent) => {
+    const { color, text } = renderDownloadStatus(torrent.status);
+    const badge = (
+      <Badge className={`${color} text-white whitespace-nowrap`}>{text}</Badge>
+    );
+
+    if (!torrent.statusDetail) {
+      return badge;
+    }
 
     return (
-      <Badge className={`${color} text-white whitespace-nowrap`}>{text}</Badge>
+      <TooltipProvider>
+        <HybridTooltip>
+          <HybridTooltipTrigger asChild>
+            <div className="inline-block whitespace-nowrap">{badge}</div>
+          </HybridTooltipTrigger>
+          <HybridTooltipContent
+            side="bottom"
+            className="max-w-[250px] break-words whitespace-normal"
+          >
+            <p className="text-xs sm:text-sm">{torrent.statusDetail}</p>
+          </HybridTooltipContent>
+        </HybridTooltip>
+      </TooltipProvider>
     );
   };
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-5xl w-[95dvw] xs:w-[90dvw] max-h-[90dvh] overflow-hidden rounded-xl border-primary/20 bg-card/95 backdrop-blur-md scrollbar-hide flex flex-col">
+      <DialogContent className="max-w-3xl w-[95dvw] sm:w-[90dvw] max-h-[90dvh] overflow-hidden rounded-xl border-primary/20 bg-card/95 backdrop-blur-md scrollbar-hide flex flex-col">
         <DialogHeader>
           <DialogTitle className="text-xl sm:text-2xl font-bold">
             近期更新
@@ -290,36 +310,29 @@ export function RecentUpdatesDialog({
                 className="transition-opacity duration-200"
               >
                 <div className="flex flex-col">
-                  {/* 固定列表高度：刚好展示 5 行（pageSize=5） */}
-                  <div className="rounded-md border overflow-auto h-[400px] sm:h-[480px]">
+                  <div className="rounded-xl border overflow-y-auto h-[420px] sm:h-[460px]">
                     {showLoadingUI && loading && torrents.length === 0 ? (
-                      <Table>
-                        <TableBody>
-                          {Array(pageSize)
-                            .fill(0)
-                            .map((_, index) => (
-                              <TableRow key={index} className="h-20 sm:h-24">
-                                <TableCell className="w-14 sm:w-20 p-1 sm:p-2 hidden sm:table-cell">
-                                  <Skeleton className="w-12 h-16 sm:w-16 sm:h-20 rounded-sm" />
-                                </TableCell>
-                                <TableCell className="align-top py-2 px-2 sm:px-4">
-                                  <div className="flex flex-col space-y-2">
-                                    <Skeleton className="h-4 sm:h-5 w-[96px] sm:w-[160px]" />
-                                    <Skeleton className="h-3 sm:h-4 w-[150px] sm:w-[500px]" />
-                                  </div>
-                                </TableCell>
-                                <TableCell className="whitespace-nowrap text-center w-20 sm:w-40 text-xs sm:text-sm px-1 sm:px-4">
-                                  <Skeleton className="h-3 sm:h-4 w-[64px] sm:w-[96px] ml-auto" />
-                                </TableCell>
-                                <TableCell className="w-24 sm:w-32 text-center whitespace-nowrap px-1 sm:px-4">
-                                  <div className="ml-auto">
-                                    <Skeleton className="h-5 sm:h-6 w-[48px] sm:w-[64px] ml-auto" />
-                                  </div>
-                                </TableCell>
-                              </TableRow>
-                            ))}
-                        </TableBody>
-                      </Table>
+                      <div className="divide-y">
+                        {Array(pageSize)
+                          .fill(0)
+                          .map((_, index) => (
+                            <div
+                              key={index}
+                              className="flex items-start gap-3 p-3 sm:p-4"
+                            >
+                              <Skeleton className="h-16 w-11 shrink-0 rounded-md sm:h-[72px] sm:w-12" />
+                              <div className="flex-1 space-y-2">
+                                <Skeleton className="h-4 w-36 sm:h-5 sm:w-48" />
+                                <div className="flex gap-2">
+                                  <Skeleton className="h-5 w-16 rounded-full" />
+                                  <Skeleton className="h-5 w-24 rounded-md" />
+                                </div>
+                                <Skeleton className="h-3 w-28 sm:hidden" />
+                              </div>
+                              <Skeleton className="h-6 w-16 shrink-0 rounded-full" />
+                            </div>
+                          ))}
+                      </div>
                     ) : torrents.length === 0 ? (
                       <div className="h-full flex items-center justify-center py-8 sm:py-12 text-center px-4">
                         <div className="flex flex-col items-center justify-center">
@@ -342,101 +355,167 @@ export function RecentUpdatesDialog({
                         </div>
                       </div>
                     ) : (
-                      <Table>
-                        <TableBody>
-                          {torrents.map((torrent, index) => (
-                            <TableRow
-                              key={index}
-                              className="hover:bg-muted/30 h-20 sm:h-24"
+                      <div className="divide-y">
+                        {torrents.map((torrent, index) => {
+                          const rowKey = torrent.hash || `${index}`;
+                          const hasDetails = Boolean(
+                            torrent.rssItem ||
+                              torrent.torrentName ||
+                              torrent.statusDetail
+                          );
+                          const isExpanded = expandedKey === rowKey;
+
+                          return (
+                            <div
+                              key={rowKey}
+                              onClick={() => hasDetails && toggleExpand(rowKey)}
+                              className={cn(
+                                "p-3 sm:p-3.5 transition-colors",
+                                hasDetails && "cursor-pointer hover:bg-muted/30",
+                                isExpanded && "bg-muted/20"
+                              )}
                             >
-                              <TableCell className="w-14 sm:w-20 p-1 sm:p-2 hidden sm:table-cell">
+                              <div className="flex items-start gap-3">
                                 <img
                                   src={
                                     torrent.posterURL ||
                                     "/placeholder.svg?height=80&width=60"
                                   }
                                   alt={torrent.bangumiName}
-                                  className="w-12 h-16 sm:w-16 sm:h-20 object-cover rounded-sm"
+                                  className="h-16 w-11 shrink-0 rounded-md object-cover bg-muted/40 sm:h-[72px] sm:w-12"
                                 />
-                              </TableCell>
-                              <TableCell className="align-top py-2 px-1 sm:px-4">
-                                <div className="flex flex-col h-full justify-between">
-                                  <div className="font-medium text-sm sm:text-base">
-                                    <span className="text-primary">
-                                      {torrent.bangumiName}
-                                    </span>
-                                    <span className="text-secondary-foreground ml-1">
-                                      (第{torrent.season}季)
-                                    </span>
-                                  </div>
-                                  <TooltipProvider>
-                                    <HybridTooltip>
-                                      <HybridTooltipTrigger asChild>
-                                        <div className="text-xs sm:text-sm text-muted-foreground mt-1 truncate max-w-[150px] sm:max-w-[500px] cursor-default">
-                                          <TruncatedText
-                                            text={torrent.rssItem}
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                                        <span className="font-medium text-sm sm:text-base text-primary leading-snug">
+                                          {torrent.bangumiName}
+                                        </span>
+                                        <span className="whitespace-nowrap text-xs sm:text-sm text-muted-foreground">
+                                          第{torrent.season}季
+                                        </span>
+                                      </div>
+                                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                                        <span
+                                          onClick={(e) => e.stopPropagation()}
+                                        >
+                                          <EpisodePreviewBadge
+                                            preview={torrent}
+                                            collection={torrent.collection}
                                           />
-                                        </div>
-                                      </HybridTooltipTrigger>
-                                      <HybridTooltipContent
-                                        side="top"
-                                        className="max-w-[250px] sm:max-w-md"
+                                        </span>
+                                        {torrent.releaseGroup && (
+                                          <span className="max-w-full truncate rounded-md bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
+                                            {torrent.releaseGroup}
+                                          </span>
+                                        )}
+                                      </div>
+                                    </div>
+                                    <div className="flex shrink-0 items-center gap-2 sm:gap-3">
+                                      <span className="hidden whitespace-nowrap text-xs text-muted-foreground tabular-nums sm:inline">
+                                        {formatDate(torrent.createdAt)}
+                                      </span>
+                                      <div
+                                        onClick={(e) => e.stopPropagation()}
                                       >
-                                        <p className="sm:max-w-md break-words text-xs sm:text-sm">
-                                          {torrent.rssItem}
-                                        </p>
-                                      </HybridTooltipContent>
-                                    </HybridTooltip>
-                                  </TooltipProvider>
-                                </div>
-                              </TableCell>
-                              <TableCell className="whitespace-nowrap text-center w-20 sm:w-40 text-xs sm:text-sm px-1 sm:px-4">
-                                <div className="flex flex-col sm:block">
-                                  <span className="sm:inline">
-                                    {
-                                      formatDate(torrent.createdAt).split(
-                                        " "
-                                      )[0]
-                                    }
-                                  </span>
-                                  <span className="sm:inline sm:ml-1">
-                                    {
-                                      formatDate(torrent.createdAt).split(
-                                        " "
-                                      )[1]
-                                    }
-                                  </span>
-                                </div>
-                              </TableCell>
-                              <TableCell className="w-24 sm:w-32 text-center whitespace-nowrap px-0 xs:px-1 sm:px-4">
-                                {torrent.statusDetail ? (
-                                  <TooltipProvider>
-                                    <HybridTooltip>
-                                      <HybridTooltipTrigger asChild>
-                                        <div className="inline-block whitespace-nowrap">
-                                          {renderStatus(torrent.status)}
-                                        </div>
-                                      </HybridTooltipTrigger>
-                                      <HybridTooltipContent
-                                        side="bottom"
-                                        className="max-w-[250px] sm:max-w-[150px] break-words whitespace-normal"
-                                      >
-                                        <p className="text-xs sm:text-sm">
-                                          {torrent.statusDetail}
-                                        </p>
-                                      </HybridTooltipContent>
-                                    </HybridTooltip>
-                                  </TooltipProvider>
-                                ) : (
-                                  <div className="inline-block whitespace-nowrap">
-                                    {renderStatus(torrent.status)}
+                                        {renderStatusBadge(torrent)}
+                                      </div>
+                                      {hasDetails && (
+                                        <button
+                                          type="button"
+                                          aria-expanded={isExpanded}
+                                          aria-label={
+                                            isExpanded
+                                              ? "收起种子详情"
+                                              : "展开种子详情"
+                                          }
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            toggleExpand(rowKey);
+                                          }}
+                                          className="hidden h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground sm:inline-flex"
+                                        >
+                                          <ChevronDown
+                                            className={cn(
+                                              "h-4 w-4 transition-transform duration-200",
+                                              isExpanded && "rotate-180"
+                                            )}
+                                          />
+                                        </button>
+                                      )}
+                                    </div>
                                   </div>
-                                )}
-                              </TableCell>
-                            </TableRow>
-                          ))}
-                        </TableBody>
-                      </Table>
+
+                                  <div className="mt-2 flex items-center justify-between text-xs text-muted-foreground sm:hidden">
+                                    <span className="tabular-nums">
+                                      {formatDate(torrent.createdAt)}
+                                    </span>
+                                    {hasDetails && (
+                                      <button
+                                        type="button"
+                                        aria-expanded={isExpanded}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          toggleExpand(rowKey);
+                                        }}
+                                        className="inline-flex items-center gap-0.5 text-muted-foreground"
+                                      >
+                                        <span>
+                                          {isExpanded ? "收起种子" : "查看种子"}
+                                        </span>
+                                        <ChevronDown
+                                          className={cn(
+                                            "h-3.5 w-3.5 transition-transform duration-200",
+                                            isExpanded && "rotate-180"
+                                          )}
+                                        />
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+
+                              {isExpanded && hasDetails && (
+                                <div
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="mt-2.5 space-y-2 rounded-lg border border-border/60 bg-muted/40 p-2.5 text-xs"
+                                >
+                                  {torrent.rssItem && (
+                                    <div className="space-y-0.5">
+                                      <div className="font-medium text-muted-foreground">
+                                        RSS 订阅项
+                                      </div>
+                                      <div className="break-all leading-relaxed text-foreground/90">
+                                        {torrent.rssItem}
+                                      </div>
+                                    </div>
+                                  )}
+                                  {torrent.torrentName && (
+                                    <div className="space-y-0.5">
+                                      <div className="font-medium text-muted-foreground">
+                                        种子名
+                                      </div>
+                                      <div className="break-all font-mono leading-relaxed text-foreground/80">
+                                        {torrent.torrentName}
+                                      </div>
+                                    </div>
+                                  )}
+                                  {torrent.statusDetail && (
+                                    <div className="space-y-0.5">
+                                      <div className="font-medium text-destructive">
+                                        状态详情
+                                      </div>
+                                      <div className="break-words leading-relaxed text-destructive/90">
+                                        {torrent.statusDetail}
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
                     )}
                   </div>
 

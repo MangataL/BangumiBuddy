@@ -67,6 +67,9 @@ func (r *transferFilesRepo) Get(ctx context.Context, req transfer.GetFileTransfe
 func (r *transferFilesRepo) List(ctx context.Context, req transfer.ListFileTransferredReq) ([]transfer.FileTransferred, error) {
 	var models []fileTransferredSchema
 	stmt := r.db.WithContext(ctx)
+	if req.SubscriptionID != "" {
+		stmt = stmt.Where("subscription_id = ?", req.SubscriptionID)
+	}
 	if req.BangumiName != "" {
 		stmt = stmt.Where("bangumi_name = ?", req.BangumiName)
 	}

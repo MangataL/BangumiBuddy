@@ -38,6 +38,10 @@ const fileNamesSeparator = "|#"
 
 // ToTorrent 将数据库模型转换为业务模型
 func (m *torrentSchema) ToTorrent() Torrent {
+	var fileNames []string
+	if m.FileNames != "" {
+		fileNames = strings.Split(m.FileNames, fileNamesSeparator)
+	}
 	return Torrent{
 		Hash:           m.Hash,
 		Path:           m.Path,
@@ -50,7 +54,7 @@ func (m *torrentSchema) ToTorrent() Torrent {
 		RSSGUID:        m.RSSGUID,
 		CreatedAt:      m.CreatedAt,
 		UpdatedAt:      m.UpdatedAt,
-		FileNames:      strings.Split(m.FileNames, fileNamesSeparator),
+		FileNames:      fileNames,
 	}
 }
 

@@ -1079,6 +1079,18 @@ func (t *Transfer) GetTransferFile(ctx context.Context, filePath string) (string
 	return tf.NewFile, nil
 }
 
+func (t *Transfer) ListSubscriptionFiles(ctx context.Context, subscriptionID string) (map[string]FileTransferred, error) {
+	files, err := t.transferFiles.List(ctx, ListFileTransferredReq{SubscriptionID: subscriptionID})
+	if err != nil {
+		return nil, errors.WithMessage(err, "获取订阅转移记录失败")
+	}
+	byOrigin := make(map[string]FileTransferred, len(files))
+	for _, file := range files {
+		byOrigin[file.OriginFile] = file
+	}
+	return byOrigin, nil
+}
+
 func (t *Transfer) DeleteTransferCache(ctx context.Context, req DeleteFileTransferredReq) error {
 	return t.transferFiles.Del(ctx, req)
 }
