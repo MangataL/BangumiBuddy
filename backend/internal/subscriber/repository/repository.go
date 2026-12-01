@@ -23,13 +23,6 @@ type Repository struct {
 	db *gorm.DB
 }
 
-// NewRepository 创建存储层实例
-func NewRepository(db *gorm.DB) *Repository {
-	db.AutoMigrate(&bangumiSchema{})
-	db.AutoMigrate(&rssRecordSchema{})
-	return &Repository{db: db}
-}
-
 // New 创建一个新的 Repository 实例
 func New(db *gorm.DB) *Repository {
 	db.AutoMigrate(&bangumiSchema{})
@@ -66,6 +59,9 @@ func (r *Repository) List(ctx context.Context, req subscriber.ListBangumiReq) ([
 	var models []bangumiSchema
 
 	db := r.db.WithContext(ctx).Model(&bangumiSchema{})
+	if req.SummaryOnly {
+		db = db.Select("subscription_id", "name", "season", "active", "release_group", "priority")
+	}
 
 	if req.Active != nil {
 		db = db.Where("active = ?", *req.Active)
@@ -116,16 +112,35 @@ func (r *Repository) Get(ctx context.Context, subscriptionID string) (subscriber
 
 // Delete 删除番剧信息
 func (r *Repository) Delete(ctx context.Context, subscriptionID string) error {
-	tx := r.db.WithContext(ctx).Begin()
-	if err := tx.Where("subscription_id = ?", subscriptionID).Delete(&bangumiSchema{}).Error; err != nil {
-		tx.Rollback()
-		return err
-	}
-	if err := tx.Where("subscription_id = ?", subscriptionID).Delete(&rssRecordSchema{}).Error; err != nil {
-		tx.Rollback()
-		return err
-	}
-	return tx.Commit().Error
+	_, err := r.deleteSubscription(ctx, subscriptionID, false)
+	return err
+}
+
+// DeleteStoppedIfEmpty 在同一次写入中确认订阅仍已停止，并且没有普通种子或入库记录。
+func (r *Repository) DeleteStoppedIfEmpty(ctx context.Context, subscriptionID string) (bool, error) {
+	return r.deleteSubscription(ctx, subscriptionID, true)
+}
+
+func (r *Repository) deleteSubscription(ctx context.Context, id string, onlyIfEmpty bool) (bool, error) {
+	var deleted bool
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		query := tx.Where("subscription_id = ?", id)
+		if onlyIfEmpty {
+			query = query.Where("active = ?", false).
+				Where("NOT EXISTS (SELECT 1 FROM torrents WHERE subscription_id = ? AND task_id = '')", id).
+				Where("NOT EXISTS (SELECT 1 FROM file_transferred WHERE subscription_id = ?)", id)
+		}
+		result := query.Delete(&bangumiSchema{})
+		if result.Error != nil {
+			return result.Error
+		}
+		deleted = result.RowsAffected > 0
+		if onlyIfEmpty && !deleted {
+			return nil
+		}
+		return tx.Where("subscription_id = ?", id).Delete(&rssRecordSchema{}).Error
+	})
+	return deleted && err == nil, err
 }
 
 // UpdateLastAirEpisode 更新番剧的最新集数

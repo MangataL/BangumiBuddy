@@ -278,3 +278,18 @@ func (mr *MockTorrentOperatorMockRecorder) SetTorrentStatus(ctx, hash, status, d
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetTorrentStatus", reflect.TypeOf((*MockTorrentOperator)(nil).SetTorrentStatus), ctx, hash, status, detail, opts)
 }
+
+// SummarizeTransferAttemptedSubscriptions mocks base method.
+func (m *MockTorrentOperator) SummarizeTransferAttemptedSubscriptions(ctx context.Context, subscriptionIDs []string, includeNames bool) (map[string]SubscriptionTorrentSummary, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SummarizeTransferAttemptedSubscriptions", ctx, subscriptionIDs, includeNames)
+	ret0, _ := ret[0].(map[string]SubscriptionTorrentSummary)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// SummarizeTransferAttemptedSubscriptions indicates an expected call of SummarizeTransferAttemptedSubscriptions.
+func (mr *MockTorrentOperatorMockRecorder) SummarizeTransferAttemptedSubscriptions(ctx, subscriptionIDs, includeNames interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SummarizeTransferAttemptedSubscriptions", reflect.TypeOf((*MockTorrentOperator)(nil).SummarizeTransferAttemptedSubscriptions), ctx, subscriptionIDs, includeNames)
+}

@@ -49,6 +49,10 @@ func parseDetailDocument(reader io.Reader, bangumiID, baseURL string) (discovery
 	if err != nil {
 		return discovery.BangumiDetail{}, err
 	}
+	return detailFromDocument(doc, bangumiID, baseURL), nil
+}
+
+func detailFromDocument(doc *goquery.Document, bangumiID, baseURL string) discovery.BangumiDetail {
 	detail := discovery.BangumiDetail{
 		MikanBangumiID: bangumiID,
 		Name:           firstText(doc, "h1", ".bangumi-title", "title"),
@@ -58,7 +62,7 @@ func parseDetailDocument(reader io.Reader, bangumiID, baseURL string) (discovery
 		Resources:      parseResourceCandidates(doc),
 	}
 	fillBangumiDetailMeta(&detail, doc.Text())
-	return detail, nil
+	return detail
 }
 
 func parseBangumiCandidates(doc *goquery.Document, baseURL string) []discovery.BangumiCandidate {

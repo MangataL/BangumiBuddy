@@ -33,7 +33,6 @@ func TestSubscriptionTorrentPreviews(t *testing.T) {
 	torrents := downloader.NewTorrentOperator(db)
 	transfers := transferrepo.NewTransferFilesRepo(db)
 	tr := transfer.NewTransfer(transfer.Dependency{Config: transfer.Config{Interval: 60}, TransferFiles: transfers})
-	t.Cleanup(tr.Close)
 	subBangumi := subscriber.Bangumi{
 		SubscriptionID: "sub", Name: "Show/Part", ReleaseGroup: "SubGroupA", Season: 2, EpisodeLocation: "第{ep}话", EpisodeOffset: -2,
 	}

@@ -1,4 +1,7 @@
 import { useEffect, useState } from "react";
+import { useLocation, useSearchParams } from "react-router-dom";
+import { useQueryClient } from "@tanstack/react-query";
+import { upgradeQuery } from "@/api/upgrade";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   Card,
@@ -34,26 +37,35 @@ import {
   Bell,
   Settings,
   Network,
-  AlertCircle,
 } from "lucide-react";
 import { useToast } from "@/hooks/useToast";
 import {
   configAPI,
+  DEFAULT_SCHEDULED_WASH_CRON,
+  DEFAULT_SCRAPER_CHECK_CRON,
+  DEFAULT_WASH_CONFIG,
+  normalizeNoticeConfig,
+  normalizeSubscriptionConfig,
+  normalizeWashConfig,
   type DownloaderConfig,
   type DownloadManagerConfig,
   type TMDBConfig,
+  type ScraperConfig,
   type SubscriptionConfig,
+  type WashConfig,
   type DiscoveryConfig,
   type NetworkConfig,
   type TransferConfig,
   type NoticeConfig,
-  type SubtitleOperatorConfig,
   type FontMetaSetStats,
 } from "@/api/config";
 import { MatchInput } from "@/components/common/match-input";
 import { Switch } from "@/components/ui/switch";
 import { PasswordInput } from "../common/password-input";
 import { ToolsSettings } from "./tools-settings";
+import { WashSettingsSection } from "./wash-settings-section";
+import { ScraperConfigSection } from "./scraper-config";
+import { validateCronExpression } from "@/utils/cron";
 import { extractErrorMessage } from "@/utils/error";
 
 const mikanHostOptions = [
@@ -84,9 +96,15 @@ const hasProxyPortInHost = (host: string) => {
   return normalized.includes(":") && !/^[0-9a-fA-F:]+$/.test(normalized);
 };
 
+const settingsTabs = ["download", "metadata", "subscription", "network", "transfer", "notice", "tools"];
+
 export default function SettingsCenter() {
   const { toast } = useToast();
-  const [activeTab, setActiveTab] = useState("download");
+  const queryClient = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const { hash } = useLocation();
+  const tab = searchParams.get("tab") ?? "";
+  const activeTab = settingsTabs.includes(tab) ? tab : "download";
 
   // 下载配置状态
   const [downloaderConfig, setDownloaderConfig] = useState<DownloaderConfig>({
@@ -128,6 +146,13 @@ export default function SettingsCenter() {
   // 元数据设置表单验证
   const [metadataErrors, setMetadataErrors] = useState({
     tmdbToken: "",
+    scraperCheckCron: "",
+  });
+
+  // 媒体库元数据补全配置状态
+  const [scraperConfig, setScraperConfig] = useState<ScraperConfig>({
+    enable: false,
+    checkCron: DEFAULT_SCRAPER_CHECK_CRON,
   });
 
   // 订阅配置状态
@@ -138,6 +163,9 @@ export default function SettingsCenter() {
       excludeRegs: [],
       autoStop: false,
     });
+  const [washConfig, setWashConfig] = useState<WashConfig>({
+    ...DEFAULT_WASH_CONFIG,
+  });
   const [discoveryConfig, setDiscoveryConfig] = useState<DiscoveryConfig>({
     mikanHost: "mikanani.me",
   });
@@ -155,6 +183,7 @@ export default function SettingsCenter() {
   // 订阅设置表单验证
   const [subscriptionErrors, setSubscriptionErrors] = useState({
     rssCheckInterval: "",
+    scheduledWashCron: "",
   });
 
   // 网络设置表单验证
@@ -216,9 +245,10 @@ export default function SettingsCenter() {
       autoSave: true,
     },
     noticePoints: {
-      subscriptionUpdated: true,
-      downloaded: true,
+      subscriptionUpdated: false,
+      downloaded: false,
       transferred: true,
+      washed: true,
       error: true,
     },
   });
@@ -243,6 +273,7 @@ export default function SettingsCenter() {
   const [fontStats, setFontStats] = useState<FontMetaSetStats>({
     total: 0,
     initDone: false,
+    needsRebuild: false,
   });
 
   // 验证下载设置表单字段
@@ -334,6 +365,29 @@ export default function SettingsCenter() {
     }));
   };
 
+  const updateWashConfig = <K extends keyof WashConfig>(
+    field: K,
+    value: WashConfig[K]
+  ) => {
+    const nextWash: WashConfig = {
+      ...washConfig,
+      [field]: value,
+    };
+    if (
+      field === "scheduledWashCron" ||
+      field === "enableScheduledGroupWash"
+    ) {
+      setSubscriptionErrors((prev) => ({
+        ...prev,
+        scheduledWashCron: validateCronExpression(
+          nextWash.scheduledWashCron,
+          nextWash.enableScheduledGroupWash
+        ),
+      }));
+    }
+    setWashConfig(nextWash);
+  };
+
   const updateDiscoveryConfig = (
     field: keyof DiscoveryConfig,
     value: string
@@ -420,6 +474,18 @@ export default function SettingsCenter() {
       ...prev,
       [field]: value,
     }));
+  };
+
+  const updateScraperConfig = <K extends keyof ScraperConfig>(
+    field: K,
+    value: ScraperConfig[K]
+  ) => {
+    const next: ScraperConfig = { ...scraperConfig, [field]: value };
+    setMetadataErrors((prev) => ({
+      ...prev,
+      scraperCheckCron: validateCronExpression(next.checkCron, next.enable),
+    }));
+    setScraperConfig(next);
   };
 
   // 验证文件转移设置表单字段
@@ -627,7 +693,9 @@ export default function SettingsCenter() {
         downloader,
         manager,
         tmdb,
+        scraper,
         subscription,
+        wash,
         discovery,
         network,
         transfer,
@@ -636,33 +704,46 @@ export default function SettingsCenter() {
           configAPI.getDownloaderConfig(),
           configAPI.getDownloadManagerConfig(),
           configAPI.getTMDBConfig(),
+          configAPI.getScraperConfig(),
           configAPI.getSubscriptionConfig(),
+          configAPI.getWashConfig(),
           configAPI.getDiscoveryConfig(),
           configAPI.getNetworkConfig(),
           configAPI.getTransferConfig(),
           configAPI.getNoticeConfig(),
         ]);
 
+      const normalizedSubscription = normalizeSubscriptionConfig(subscription);
+      const normalizedWash = normalizeWashConfig(wash);
+      const normalizedNotice = normalizeNoticeConfig(notice);
+      const normalizedScraper: ScraperConfig = {
+        enable: scraper.enable,
+        checkCron: scraper.checkCron?.trim() || DEFAULT_SCRAPER_CHECK_CRON,
+      };
+
       setDownloaderConfig(downloader);
       setDownloadManagerConfig(manager);
       setTmdbConfig(tmdb);
-      setSubscriptionConfig(subscription);
+      setScraperConfig(normalizedScraper);
+      setSubscriptionConfig(normalizedSubscription);
+      setWashConfig(normalizedWash);
       setDiscoveryConfig(discovery);
       setMikanHostSelection(getMikanHostSelection(discovery.mikanHost));
       setNetworkConfig(network);
       setTransferConfig(transfer);
-      setNoticeConfig(notice);
+      setNoticeConfig(normalizedNotice);
 
       // 初始验证所有表单字段
       validateInitialFields(
         downloader,
         manager,
         tmdb,
-        subscription,
+        normalizedSubscription,
+        normalizedWash,
         discovery,
         network,
         transfer,
-        notice
+        normalizedNotice
       );
     } catch (error) {
       const desc = extractErrorMessage(error);
@@ -680,6 +761,7 @@ export default function SettingsCenter() {
     manager: DownloadManagerConfig,
     tmdb: TMDBConfig,
     subscription: SubscriptionConfig,
+    wash: WashConfig,
     discovery: DiscoveryConfig,
     network: NetworkConfig,
     transfer: TransferConfig,
@@ -700,6 +782,13 @@ export default function SettingsCenter() {
       "rssCheckInterval",
       subscription.rssCheckInterval
     );
+    setSubscriptionErrors((prev) => ({
+      ...prev,
+      scheduledWashCron: validateCronExpression(
+        wash.scheduledWashCron,
+        wash.enableScheduledGroupWash
+      ),
+    }));
     validateMikanHost(discovery.mikanHost);
     validateNetworkConfig(network);
 
@@ -741,8 +830,11 @@ export default function SettingsCenter() {
   // 加载配置
   useEffect(() => {
     loadConfigs();
-    loadFontStats();
   }, []);
+
+  useEffect(() => {
+    if (activeTab === "transfer") void loadFontStats();
+  }, [activeTab]);
 
   // 检查qBittorrent连通性
   const checkQBittorrentConnection = async () => {
@@ -807,16 +899,65 @@ export default function SettingsCenter() {
             setDownloadManagerConfigChanged(false);
           }
           break;
-        case "metadata":
+        case "metadata": {
+          const scraperCronError = validateCronExpression(
+            scraperConfig.checkCron,
+            scraperConfig.enable
+          );
+          setMetadataErrors((prev) => ({
+            ...prev,
+            scraperCheckCron: scraperCronError,
+          }));
+          if (scraperCronError) return;
+
           await configAPI.setTMDBConfig(tmdbConfig);
-          const newTmdbConfig = await configAPI.getTMDBConfig();
+          await configAPI.setScraperConfig({
+            ...scraperConfig,
+            checkCron:
+              scraperConfig.checkCron.trim() || DEFAULT_SCRAPER_CHECK_CRON,
+          });
+          void queryClient.invalidateQueries({ queryKey: upgradeQuery.queryKey });
+          const [newTmdbConfig, newScraperConfig] = await Promise.all([
+            configAPI.getTMDBConfig(),
+            configAPI.getScraperConfig(),
+          ]);
           setTmdbConfig(newTmdbConfig);
+          setScraperConfig(newScraperConfig);
           break;
-        case "subscription":
+        }
+        case "subscription": {
+          const intervalOK = validateSubscriptionField(
+            "rssCheckInterval",
+            subscriptionConfig.rssCheckInterval
+          );
+          const washCronError = validateCronExpression(
+            washConfig.scheduledWashCron,
+            washConfig.enableScheduledGroupWash
+          );
+          setSubscriptionErrors((prev) => ({
+            ...prev,
+            scheduledWashCron: washCronError,
+          }));
+          if (!intervalOK || washCronError) return;
+
+          const washPayload: WashConfig = {
+            ...washConfig,
+            scheduledWashCron:
+              washConfig.scheduledWashCron.trim() ||
+              DEFAULT_SCHEDULED_WASH_CRON,
+          };
           await configAPI.setSubscriptionConfig(subscriptionConfig);
-          const newSubscriptionConfig = await configAPI.getSubscriptionConfig();
-          setSubscriptionConfig(newSubscriptionConfig);
+          await configAPI.setWashConfig(washPayload);
+          const [newSubscriptionConfig, newWashConfig] = await Promise.all([
+            configAPI.getSubscriptionConfig(),
+            configAPI.getWashConfig(),
+          ]);
+          setSubscriptionConfig(
+            normalizeSubscriptionConfig(newSubscriptionConfig)
+          );
+          setWashConfig(normalizeWashConfig(newWashConfig));
           break;
+        }
         case "network":
           if (!validateMikanHost(discoveryConfig.mikanHost)) return;
           if (!validateNetworkConfig()) return;
@@ -838,7 +979,7 @@ export default function SettingsCenter() {
         case "notice":
           await configAPI.setNoticeConfig(noticeConfig);
           const newNoticeConfig = await configAPI.getNoticeConfig();
-          setNoticeConfig(newNoticeConfig);
+          setNoticeConfig(normalizeNoticeConfig(newNoticeConfig));
           break;
       }
 
@@ -920,10 +1061,10 @@ export default function SettingsCenter() {
 
       <Tabs
         value={activeTab}
-        onValueChange={setActiveTab}
+        onValueChange={(tab) => setSearchParams({ tab }, { replace: true })}
         className="space-y-4"
       >
-        <TabsList className="grid w-full grid-cols-7 rounded-xl p-1">
+        <TabsList className="grid h-auto w-full grid-cols-4 rounded-xl p-1 xl:grid-cols-7">
           <TabsTrigger
             value="download"
             className="flex items-center gap-2 rounded-xl"
@@ -1167,7 +1308,7 @@ export default function SettingsCenter() {
               <CardTitle className="text-xl anime-gradient-text">
                 元数据设置
               </CardTitle>
-              <CardDescription>配置元数据获取方式</CardDescription>
+              <CardDescription>配置元数据获取方式和媒体库元数据补全</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4 p-6">
               <div className="space-y-2">
@@ -1231,6 +1372,13 @@ export default function SettingsCenter() {
                   </SelectContent>
                 </Select>
               </div>
+
+              <ScraperConfigSection
+                scraperConfig={scraperConfig}
+                focusCheckCron={hash === "#scraper-check-cron"}
+                checkCronError={metadataErrors.scraperCheckCron}
+                onUpdateScraperConfig={updateScraperConfig}
+              />
 
               <Button
                 className="w-full rounded-xl bg-gradient-to-r from-primary to-blue-500 anime-button"
@@ -1336,6 +1484,12 @@ export default function SettingsCenter() {
                     excludeRegs: items,
                   }))
                 }
+              />
+
+              <WashSettingsSection
+                washConfig={washConfig}
+                scheduledWashCronError={subscriptionErrors.scheduledWashCron}
+                onUpdateWashConfig={updateWashConfig}
               />
 
               <Button
@@ -2453,6 +2607,7 @@ export default function SettingsCenter() {
                             <p>番剧更新: 当发现新剧集时通知</p>
                             <p>下载完成: 当下载任务完成时通知</p>
                             <p>转移媒体库: 当文件成功转移到媒体库时通知</p>
+                            <p>自动洗版: 当自动洗版执行清理或出错时通知</p>
                             <p>异常通知: 当系统发生错误时通知</p>
                           </HybridTooltipContent>
                         </HybridTooltip>
@@ -2496,6 +2651,19 @@ export default function SettingsCenter() {
                           checked={noticeConfig.noticePoints.transferred}
                           onCheckedChange={(checked) =>
                             updateNoticePoints("transferred", checked)
+                          }
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between">
+                        <Label htmlFor="notice-washed" className="flex-1">
+                          自动洗版
+                        </Label>
+                        <Switch
+                          id="notice-washed"
+                          checked={noticeConfig.noticePoints.washed}
+                          onCheckedChange={(checked) =>
+                            updateNoticePoints("washed", checked)
                           }
                         />
                       </div>

@@ -22,6 +22,7 @@ type Meta struct {
 	SubscriptionID  string
 	ReleaseGroup    string
 	FontSubsetter   subtitle.Subsetter
+	preparedSubsets map[string]preparedSubtitle
 }
 
 type DeletePriorityReq struct {
@@ -70,9 +71,9 @@ type GetFileTransferredReq struct {
 }
 
 type ListFileTransferredReq struct {
+	SubscriptionID string
 	BangumiName    string
 	Season         int
-	SubscriptionID string
 }
 
 type DeleteFileTransferredReq struct {

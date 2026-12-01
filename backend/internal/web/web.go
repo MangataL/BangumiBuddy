@@ -12,7 +12,9 @@ import (
 
 	"github.com/samber/lo"
 
+	"github.com/MangataL/BangumiBuddy/internal/discovery"
 	"github.com/MangataL/BangumiBuddy/internal/downloader"
+	"github.com/MangataL/BangumiBuddy/internal/episode"
 	"github.com/MangataL/BangumiBuddy/internal/magnet"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
 	"github.com/MangataL/BangumiBuddy/internal/transfer"
@@ -23,6 +25,7 @@ import (
 )
 
 type Web struct {
+	discovery       discovery.Interface
 	subscriber      subscriber.Interface
 	downloader      downloader.Interface
 	torrentOperator downloader.TorrentOperator
@@ -32,6 +35,7 @@ type Web struct {
 }
 
 type Dependency struct {
+	Discovery         discovery.Interface
 	Subscriber        subscriber.Interface
 	Downloader        downloader.Interface
 	TorrentOperator   downloader.TorrentOperator
@@ -42,6 +46,7 @@ type Dependency struct {
 
 func New(dep Dependency) Interface {
 	return &Web{
+		discovery:       dep.Discovery,
 		subscriber:      dep.Subscriber,
 		downloader:      dep.Downloader,
 		torrentOperator: dep.TorrentOperator,
@@ -51,26 +56,41 @@ func New(dep Dependency) Interface {
 	}
 }
 
+func (w *Web) ParseDiscoveryCandidateRSS(ctx context.Context, req discovery.CandidateRSSReq) (subscriber.ParseRSSRsp, error) {
+	link, err := w.discovery.BuildCandidateRSS(req)
+	if err != nil {
+		return subscriber.ParseRSSRsp{}, err
+	}
+	return w.subscriber.ParseRSS(ctx, subscriber.ParserRSSReq{RSSLink: link, TMDBID: req.TMDBID})
+}
+
 func (w *Web) ListBangumis(ctx context.Context, req subscriber.ListBangumiReq) ([]BangumiBase, error) {
 	bangumis, err := w.subscriber.List(ctx, req)
 	if err != nil {
 		return nil, err
 	}
 
-	bangumiMap := make(map[string]BangumiBase)
+	duplicateProjects, err := w.detectDuplicateProjects(ctx, bangumis)
+	if err != nil {
+		return nil, err
+	}
+
+	bangumiMap := make(map[episode.SeasonKey]BangumiBase)
 	for _, bangumi := range bangumis {
-		bangumiBase, ok := bangumiMap[bangumi.Name]
+		key := episode.SeasonKey{Name: bangumi.Name, Season: bangumi.Season}
+		bangumiBase, ok := bangumiMap[key]
 		if !ok {
 			bangumiBase = BangumiBase{
-				BangumiName:   bangumi.Name,
-				Season:        bangumi.Season,
-				PosterURL:     bangumi.PosterURL,
-				BackdropURL:   bangumi.BackdropURL,
-				Overview:      bangumi.Overview,
-				Genres:        bangumi.Genres,
-				AirWeekday:    bangumi.AirWeekday,
-				ReleaseGroups: make([]ReleaseGroupSubsription, 0),
-				CreatedAt:     bangumi.CreatedAt,
+				BangumiName:          bangumi.Name,
+				Season:               bangumi.Season,
+				PosterURL:            bangumi.PosterURL,
+				BackdropURL:          bangumi.BackdropURL,
+				Overview:             bangumi.Overview,
+				Genres:               bangumi.Genres,
+				AirWeekday:           bangumi.AirWeekday,
+				ReleaseGroups:        make([]ReleaseGroupSubsription, 0),
+				HasDuplicateEpisodes: duplicateProjects[key],
+				CreatedAt:            bangumi.CreatedAt,
 			}
 		}
 		if bangumi.CreatedAt.After(bangumiBase.CreatedAt) {
@@ -80,11 +100,12 @@ func (w *Web) ListBangumis(ctx context.Context, req subscriber.ListBangumiReq) (
 			ReleaseGroup:    bangumi.ReleaseGroup,
 			EpisodeTotalNum: bangumi.EpisodeTotalNum,
 			LastAirEpisode:  bangumi.LastAirEpisode,
+			EpisodeOffset:   bangumi.EpisodeOffset,
 			SubscriptionID:  bangumi.SubscriptionID,
 			Priority:        bangumi.Priority,
 			Active:          bangumi.Active,
 		})
-		bangumiMap[bangumi.Name] = bangumiBase
+		bangumiMap[key] = bangumiBase
 	}
 
 	bangumiBases := make([]BangumiBase, 0, len(bangumiMap))
@@ -102,19 +123,8 @@ func (w *Web) ListBangumis(ctx context.Context, req subscriber.ListBangumiReq) (
 		}
 		return cmp.Compare(b2.CreatedAt.UnixNano(), b1.CreatedAt.UnixNano())
 	})
-	for _, bangumi := range bangumiBases {
-		slices.SortStableFunc(bangumi.ReleaseGroups, func(rs1, rs2 ReleaseGroupSubsription) int {
-			if rs1.Active && !rs2.Active {
-				return -1
-			}
-			if !rs1.Active && rs2.Active {
-				return 1
-			}
-			if rs1.Priority == rs2.Priority {
-				return cmp.Compare(rs1.ReleaseGroup, rs2.ReleaseGroup)
-			}
-			return cmp.Compare(rs2.Priority, rs1.Priority)
-		})
+	for i := range bangumiBases {
+		sortReleaseGroups(bangumiBases[i].ReleaseGroups)
 	}
 	return bangumiBases, nil
 }
@@ -126,6 +136,90 @@ func getActive(releaseGroups []ReleaseGroupSubsription) bool {
 		}
 	}
 	return false
+}
+
+func (w *Web) loadSeasonTransferIndexes(
+	ctx context.Context,
+	bangumi subscriber.Bangumi,
+) (map[string]transfer.FileTransferred, map[string]transfer.FileTransferred, error) {
+	if w.transfer == nil {
+		return nil, nil, nil
+	}
+	transferredFiles, err := w.transfer.ListTransferFiles(ctx, transfer.ListFileTransferredReq{
+		BangumiName: bangumi.Name,
+		Season:      bangumi.Season,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	byOrigin, byNewFileID := episode.BuildTransferIndexes(transferredFiles)
+	return byOrigin, byNewFileID, nil
+}
+
+func (w *Web) loadDuplicateEpisodesForSub(
+	ctx context.Context,
+	bangumi subscriber.Bangumi,
+	subscriptionID string,
+	ts []downloader.Torrent,
+) (map[string]subscriber.Bangumi, map[int]bool, error) {
+	subs, err := w.subscriber.List(ctx, subscriber.ListBangumiReq{
+		Name:   bangumi.Name,
+		Season: bangumi.Season,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	subByID := make(map[string]subscriber.Bangumi, len(subs)+1)
+	subByID[bangumi.SubscriptionID] = bangumi
+	otherSubIDs := make([]string, 0, len(subs))
+	for _, sub := range subs {
+		subByID[sub.SubscriptionID] = sub
+		if sub.SubscriptionID != subscriptionID {
+			otherSubIDs = append(otherSubIDs, sub.SubscriptionID)
+		}
+	}
+	if len(otherSubIDs) == 0 {
+		return subByID, make(map[int]bool), nil
+	}
+
+	otherTorrents, _, err := w.torrentOperator.List(ctx, downloader.TorrentFilter{
+		SubscriptionIDs: otherSubIDs,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	allTorrents := make([]downloader.Torrent, 0, len(ts)+len(otherTorrents))
+	allTorrents = append(allTorrents, ts...)
+	allTorrents = append(allTorrents, otherTorrents...)
+	return subByID, w.findDuplicateEpisodes(ctx, subByID, allTorrents), nil
+}
+
+func (w *Web) buildWebTorrent(ctx context.Context, bangumi subscriber.Bangumi, t downloader.Torrent, transferred map[string]transfer.FileTransferred) (Torrent, bool, error) {
+	torrent := Torrent{
+		Name:         t.Name,
+		Hash:         t.Hash,
+		Status:       t.Status,
+		StatusDetail: t.StatusDetail,
+		RSSGUID:      t.RSSGUID,
+		CreatedAt:    t.CreatedAt,
+	}
+	if t.Status != downloader.TorrentStatusTransferred && t.Status != downloader.TorrentStatusTransferredError {
+		ds, err := w.downloader.GetDownloadStatuses(ctx, []string{t.Hash})
+		if err != nil {
+			return Torrent{}, false, err
+		}
+		if len(ds) == 0 {
+			return Torrent{}, false, nil
+		}
+		torrent.DownloadSpeed = ds[0].DownloadSpeed
+		torrent.Progress = ds[0].Progress
+		torrent.Status = ds[0].Status
+		torrent.StatusDetail = ds[0].Error
+	}
+
+	torrent.Collection, torrent.EpisodePreview = w.torrentPreview(ctx, bangumi, t, transferred)
+	return torrent, true, nil
 }
 
 func (w *Web) GetBangumiTorrents(ctx context.Context, subscriptionID string) ([]Torrent, error) {
@@ -143,40 +237,46 @@ func (w *Web) GetBangumiTorrents(ctx context.Context, subscriptionID string) ([]
 	if err != nil {
 		return nil, err
 	}
-	transferred, err := w.transfer.ListSubscriptionFiles(ctx, subscriptionID)
+	transferred, err := w.subscriptionTransfers(ctx, subscriptionID)
+	if err != nil {
+		return nil, err
+	}
+
+	subByID, duplicateEpisodes, err := w.loadDuplicateEpisodesForSub(ctx, bangumi, subscriptionID, ts)
+	if err != nil {
+		return nil, err
+	}
+	activeByOrigin, activeByNewFileID, err := w.loadSeasonTransferIndexes(ctx, bangumi)
 	if err != nil {
 		return nil, err
 	}
 
 	torrents := make([]Torrent, 0, len(ts))
 	for _, t := range ts {
-		torrent := Torrent{
-			Name:         t.Name,
-			Hash:         t.Hash,
-			Status:       t.Status,
-			StatusDetail: t.StatusDetail,
-			RSSGUID:      t.RSSGUID,
-			CreatedAt:    t.CreatedAt,
+		torrent, ok, err := w.buildWebTorrent(ctx, bangumi, t, transferred)
+		if err != nil {
+			return nil, err
 		}
-		if t.Status != downloader.TorrentStatusTransferred && t.Status != downloader.TorrentStatusTransferredError {
-			ds, err := w.downloader.GetDownloadStatuses(ctx, []string{t.Hash})
-			if err != nil {
-				return nil, err
-			}
-			if len(ds) == 0 {
-				continue
-			}
-			torrent.DownloadSpeed = ds[0].DownloadSpeed
-			torrent.Progress = ds[0].Progress
-			torrent.Status = ds[0].Status
-			torrent.StatusDetail = ds[0].Error
+		if !ok {
+			continue
 		}
 
-		torrent.Collection, torrent.EpisodePreview = w.torrentPreview(ctx, bangumi, t, transferred)
-
+		w.enrichTorrentStatus(ctx, bangumi, t, subByID, duplicateEpisodes, activeByOrigin, activeByNewFileID, &torrent)
 		torrents = append(torrents, torrent)
 	}
 	return torrents, nil
+}
+
+func (w *Web) subscriptionTransfers(ctx context.Context, id string) (map[string]transfer.FileTransferred, error) {
+	files, err := w.transfer.ListTransferFiles(ctx, transfer.ListFileTransferredReq{SubscriptionID: id})
+	if err != nil {
+		return nil, err
+	}
+	byOrigin := make(map[string]transfer.FileTransferred, len(files))
+	for _, file := range files {
+		byOrigin[file.OriginFile] = file
+	}
+	return byOrigin, nil
 }
 
 func (w *Web) torrentPreview(ctx context.Context, bangumi subscriber.Bangumi, torrent downloader.Torrent, transferred map[string]transfer.FileTransferred) (bool, EpisodePreview) {
@@ -221,6 +321,11 @@ func (w *Web) episodePreview(ctx context.Context, bangumi subscriber.Bangumi, pa
 		preview.SeasonEpisode = &transfer.SeasonEpisode{Season: bangumi.Season, Episode: bf.Episode}
 	}
 	return preview
+}
+
+func (w *Web) TransferTorrent(ctx context.Context, hash string) error {
+	// 已开始的手动转移需要在调用方断开后继续完成。
+	return w.transfer.Transfer(context.WithoutCancel(ctx), hash)
 }
 
 func (w *Web) DeleteTorrent(ctx context.Context, req DeleteTorrentReq) error {
@@ -297,7 +402,7 @@ func (w *Web) GetBangumiTorrentFiles(ctx context.Context, hash string) ([]File, 
 	if err != nil {
 		return nil, err
 	}
-	transferred, err := w.transfer.ListSubscriptionFiles(ctx, torrent.SubscriptionID)
+	transferred, err := w.subscriptionTransfers(ctx, torrent.SubscriptionID)
 	if err != nil {
 		return nil, err
 	}
@@ -357,7 +462,7 @@ func (w *Web) ListRecentUpdatedTorrents(ctx context.Context, req ListRecentUpdat
 	}
 	transferredBySub := make(map[string]map[string]transfer.FileTransferred, len(subscriptionMap))
 	for subID := range subscriptionMap {
-		files, err := w.transfer.ListSubscriptionFiles(ctx, subID)
+		files, err := w.subscriptionTransfers(ctx, subID)
 		if err != nil {
 			return ListRecentUpdatedTorrentsResp{}, err
 		}

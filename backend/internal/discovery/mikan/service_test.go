@@ -2,6 +2,7 @@ package mikan
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -56,7 +57,10 @@ type routeHTTPClientProvider struct {
 func (r routeHTTPClientProvider) HTTPClient(time.Duration) *http.Client {
 	return &http.Client{Transport: fakeRoundTripper(func(req *http.Request) (*http.Response, error) {
 		r.requests[req.URL.Path]++
-		body := r.responses[req.URL.Path]
+		body, ok := r.responses[req.URL.RequestURI()]
+		if !ok {
+			body = r.responses[req.URL.Path]
+		}
 		status := r.statuses[req.URL.Path]
 		if status == 0 {
 			status = http.StatusOK
@@ -355,6 +359,59 @@ func TestGetBangumiDetailDeduplicatesConcurrentRequests(t *testing.T) {
 	close(gate)
 	require.NoError(t, <-done)
 	require.NoError(t, <-done)
+}
+
+func TestGetBangumiDetailLoadsAllReleaseGroupResources(t *testing.T) {
+	row := func(group, episode int) string {
+		return fmt.Sprintf(`<tr><td><a href="/Home/Episode/%d-%d">第 %d 集</a></td>
+			<td><button data-clipboard-text="magnet:?xt=urn:btih:%d-%d">复制</button></td></tr>`,
+			group, episode, episode, group, episode)
+	}
+	table := func(rows ...string) string {
+		return `<div class="episode-table"><table><tbody>` + strings.Join(rows, "") + `</tbody></table></div>`
+	}
+	const expandPath = "/Home/ExpandEpisodeTable"
+	requests := map[string]int{}
+	statuses := map[string]int{expandPath: http.StatusBadGateway}
+	service := New(discovery.Config{}, &staticSubscriptionLister{}, routeHTTPClientProvider{
+		requests: requests,
+		statuses: statuses,
+		responses: map[string]string{
+			"/Home/Bangumi/1": `<h1>番剧</h1><div class="subgroup-text" id="10"><a href="/Home/PublishGroup/10">甲组</a></div>` +
+				table(row(10, 3)) +
+				`<a class="js-expand-episode" data-bangumiid="1" data-subtitlegroupid="10" data-take="2">显示更多</a>
+				<div class="subgroup-text" id="20"><a href="/Home/PublishGroup/20">乙组</a></div>` +
+				table(row(20, 1)),
+			expandPath + "?bangumiId=1&subtitleGroupId=10&take=2":  table(row(10, 3), row(10, 2)),
+			expandPath + "?bangumiId=1&subtitleGroupId=10&take=52": table(row(10, 3), row(10, 2), row(10, 1)),
+		},
+	})
+
+	summary, err := service.BatchReleaseGroups(context.Background(), discovery.BatchReleaseGroupsReq{BangumiIDs: []string{"1"}})
+	require.NoError(t, err)
+	require.Len(t, summary.Items, 1)
+	assert.Zero(t, requests[expandPath])
+
+	_, err = service.GetBangumiDetail(context.Background(), "1")
+	require.Error(t, err)
+	delete(statuses, expandPath)
+
+	detail, err := service.GetBangumiDetail(context.Background(), "1")
+	require.NoError(t, err)
+	titles := map[string][]string{}
+	for _, resource := range detail.Resources {
+		titles[resource.MikanSubgroupID] = append(titles[resource.MikanSubgroupID], resource.Title)
+	}
+	assert.Equal(t, map[string][]string{
+		"10": {"第 3 集", "第 2 集", "第 1 集"},
+		"20": {"第 1 集"},
+	}, titles)
+
+	expandRequests := requests[expandPath]
+	cachedDetail, err := service.GetBangumiDetail(context.Background(), "1")
+	require.NoError(t, err)
+	assert.Equal(t, detail.Resources, cachedDetail.Resources)
+	assert.Equal(t, expandRequests, requests[expandPath])
 }
 
 func detailDocument(name, subgroupID, subgroupName string) string {

@@ -22,6 +22,80 @@ export interface TMDBConfig {
   alternateURL: boolean;
 }
 
+export interface WashConfig {
+  enablePriorityEpisodeWash: boolean;
+  enableScheduledGroupWash: boolean;
+  scheduledWashCron: string;
+  enableSameGroupVersionWash: boolean;
+}
+
+export const DEFAULT_SCHEDULED_WASH_CRON = "0 4 * * *";
+
+export const DEFAULT_WASH_CONFIG: WashConfig = {
+  enablePriorityEpisodeWash: false,
+  enableScheduledGroupWash: false,
+  scheduledWashCron: DEFAULT_SCHEDULED_WASH_CRON,
+  enableSameGroupVersionWash: false,
+};
+
+export type WashMode = "scheduled_group" | "same_group_version";
+
+export interface WashRunRequest {
+  mode: WashMode;
+  dryRun: boolean;
+  targetSubscriptionIDs?: string[];
+  targetHashes?: string[];
+}
+
+export interface WashSubscriptionTarget {
+  subscriptionID: string;
+  bangumiName: string;
+  season: number;
+  releaseGroup: string;
+  priority: number;
+  torrentCount: number;
+  torrentNames?: string[];
+  activeGroups: string[];
+  reason: string;
+}
+
+export interface WashTorrentTarget {
+  hash: string;
+  subscriptionID: string;
+  bangumiName: string;
+  season: number;
+  releaseGroup: string;
+  priority: number;
+  torrentName: string;
+  rssGUID: string;
+  episodes: number[];
+  collection: boolean;
+  timeBasis: string;
+  oldTime: string;
+  replacedByHash: string;
+  replacedByName: string;
+  replacedByGroup: string;
+  replacedByTime: string;
+  reason: string;
+}
+
+export interface WashFailure {
+  targetID: string;
+  name: string;
+  error: string;
+}
+
+export interface WashRunResponse {
+  mode: WashMode;
+  dryRun: boolean;
+  subscriptionTargets: WashSubscriptionTarget[];
+  torrentTargets: WashTorrentTarget[];
+  deletedSubscriptions: number;
+  deletedTorrents: number;
+  skippedCount: number;
+  failures: WashFailure[];
+}
+
 // 订阅配置类型
 export interface SubscriptionConfig {
   rssCheckInterval: number;
@@ -73,10 +147,12 @@ export interface SubtitleOperatorConfig {
   checkGlyphs: boolean; // 检查字形
 }
 
-// 媒体库刮削配置类型
+// 媒体库元数据补全配置类型
+export const DEFAULT_SCRAPER_CHECK_CRON = "0 1 * * *";
+
 export interface ScraperConfig {
-  enable: boolean; // 是否启用缺失元数据填充
-  checkInterval: number; // 检查时间间隔（小时）
+  enable: boolean; // 是否启用缺失元数据补全
+  checkCron: string; // 检查时间（标准 5 段 Cron 表达式）
 }
 
 // 刮削状态
@@ -100,6 +176,7 @@ export interface ScraperTask {
 
 // 字体库状态类型
 export interface FontMetaSetStats {
+  needsRebuild: boolean;
   total: number; // 字体总数
   initDone: boolean; // 是否已初始化
 }
@@ -143,7 +220,47 @@ export interface NoticeConfig {
     subscriptionUpdated: boolean;
     downloaded: boolean;
     transferred: boolean;
+    washed: boolean;
     error: boolean;
+  };
+}
+
+export function normalizeWashConfig(
+  wash?: Partial<WashConfig> | null
+): WashConfig {
+  return {
+    enablePriorityEpisodeWash: Boolean(wash?.enablePriorityEpisodeWash),
+    enableScheduledGroupWash: Boolean(wash?.enableScheduledGroupWash),
+    scheduledWashCron:
+      wash?.scheduledWashCron?.trim() || DEFAULT_SCHEDULED_WASH_CRON,
+    enableSameGroupVersionWash: Boolean(wash?.enableSameGroupVersionWash),
+  };
+}
+
+export function normalizeSubscriptionConfig(
+  config: SubscriptionConfig
+): SubscriptionConfig {
+  return {
+    ...config,
+    includeRegs: config.includeRegs ?? [],
+    excludeRegs: config.excludeRegs ?? [],
+  };
+}
+
+export function normalizeNoticeConfig(
+  config: Omit<NoticeConfig, "noticePoints"> & {
+    noticePoints?: Partial<NoticeConfig["noticePoints"]> | null;
+  }
+): NoticeConfig {
+  return {
+    ...config,
+    noticePoints: {
+      subscriptionUpdated: config.noticePoints?.subscriptionUpdated ?? false,
+      downloaded: config.noticePoints?.downloaded ?? false,
+      transferred: config.noticePoints?.transferred ?? true,
+      washed: config.noticePoints?.washed ?? true,
+      error: config.noticePoints?.error ?? true,
+    },
   };
 }
 
@@ -178,6 +295,12 @@ export const configAPI = {
     http.get("/config/subscriber") as Promise<SubscriptionConfig>,
   setSubscriptionConfig: (config: SubscriptionConfig): Promise<void> =>
     http.put("/config/subscriber", config) as Promise<void>,
+
+  // 自动洗版配置
+  getWashConfig: (): Promise<WashConfig> =>
+    http.get("/config/wash") as Promise<WashConfig>,
+  setWashConfig: (config: WashConfig): Promise<void> =>
+    http.put("/config/wash", config) as Promise<void>,
 
   // 发现源配置
   getDiscoveryConfig: (): Promise<DiscoveryConfig> =>
@@ -240,4 +363,7 @@ export const configAPI = {
     http.post(`/scraper/tasks/${id}/scrape`) as Promise<void>,
   triggerScrapeAll: (): Promise<void> =>
     http.post("/scraper/tasks/scrape") as Promise<void>,
+
+  washBangumis: (req: WashRunRequest): Promise<WashRunResponse> =>
+    http.post("/bangumis/wash", req) as Promise<WashRunResponse>,
 };

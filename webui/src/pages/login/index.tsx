@@ -38,10 +38,11 @@ export default function LoginPage() {
   useEffect(() => {
     if (isAuthenticated) {
       const searchParams = new URLSearchParams(location.search);
-      const redirectUrl = searchParams.get("redirect") || "/";
+      const path = searchParams.get("redirect") || "/";
+      const redirectUrl = path.startsWith("/") && !/^\/[\/\\]/.test(path) && !/[\u0000-\u001f]/.test(path) ? path : "/";
       setFadeOut(true);
       const timer = setTimeout(() => {
-        navigate(redirectUrl);
+        navigate(redirectUrl, { replace: true });
       }, PAGE_TRANSITION_DURATION);
       return () => clearTimeout(timer);
     }

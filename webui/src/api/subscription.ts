@@ -1,15 +1,18 @@
 import { http } from "./index";
+import type { TMDBSeason } from "./meta";
 
 // RSS解析响应类型
 export interface ParseRSSResponse {
   name: string;
   season: number;
+  seasons: TMDBSeason[];
+  recommendationDate?: string;
   year: string;
   tmdbID: number;
   rssLink: string;
   releaseGroup: string;
   episodeTotalNum: number;
-  airWeekday: number;
+  airWeekday: number | null;
   posterURL: string;
   backdropURL: string;
 }
@@ -59,6 +62,7 @@ export interface ReleaseGroupSubscription {
   releaseGroup: string;
   episodeTotalNum: number;
   lastAirEpisode: number;
+  episodeOffset?: number;
   priority: number;
   active: boolean;
 }
@@ -69,6 +73,7 @@ export interface BangumiBase {
   posterURL: string;
   airWeekday: number;
   releaseGroups: ReleaseGroupSubscription[];
+  hasDuplicateEpisodes?: boolean;
 }
 
 // RSS匹配项（与后端types.go中的RSSMatch结构保持一致）
@@ -117,6 +122,8 @@ export const TorrentStatusSet = {
 export type TorrentStatus =
   (typeof TorrentStatusSet)[keyof typeof TorrentStatusSet];
 
+export type TorrentEffectiveStatus = "active" | "partial" | "superseded" | "none";
+
 export interface Torrent extends EpisodePreview {
   name: string;
   hash: string;
@@ -127,6 +134,48 @@ export interface Torrent extends EpisodePreview {
   rssGUID: string;
   createdAt: string;
   collection?: boolean;
+  effectiveStatus?: TorrentEffectiveStatus;
+  activeReleaseGroup?: string;
+  duplicated?: boolean;
+}
+
+export type EpisodeFileStatus =
+  | "active"
+  | "superseded"
+  | "untransferred"
+  | "downloading"
+  | "downloaded"
+  | "error";
+
+export interface EpisodeFile {
+  subscriptionID: string;
+  releaseGroup: string;
+  priority: number;
+  torrentHash: string;
+  torrentName: string;
+  rssGUID: string;
+  collection: boolean;
+  fileName: string;
+  linkName?: string;
+  torrentStatus: TorrentStatus;
+  effectiveStatus: EpisodeFileStatus;
+  createdAt: string;
+}
+
+export interface BangumiEpisode {
+  episode: number;
+  season: number;
+  duplicated: boolean;
+  activeReleaseGroup?: string;
+  files: EpisodeFile[];
+}
+
+export interface BangumiEpisodesResp {
+  bangumiName: string;
+  season: number;
+  releaseGroups: ReleaseGroupSubscription[];
+  duplicateEpisodeCount: number;
+  episodes: BangumiEpisode[];
 }
 
 export interface RecentUpdatedTorrent extends EpisodePreview {
@@ -157,11 +206,12 @@ export interface ListRecentUpdatedTorrentsReq {
 
 export const subscriptionAPI = {
   // 解析RSS链接
-  parseRSS: async (data: {
-    rssLink: string;
-    tmdbID?: number;
-  }): Promise<ParseRSSResponse> => {
+  parseRSS: async (
+    data: { rssLink: string; tmdbID?: number },
+    signal?: AbortSignal
+  ): Promise<ParseRSSResponse> => {
     return http.get("/bangumis/rss", {
+      signal,
       params: {
         rss_link: data.rssLink,
         tmdb_id: data.tmdbID,
@@ -237,6 +287,11 @@ export const subscriptionAPI = {
   // 获取番剧的torrents
   getBangumiTorrents: async (id: string, signal?: AbortSignal): Promise<Torrent[]> => {
     return http.get(`/bangumis/${id}/torrents`, { signal });
+  },
+
+  // 获取番剧全部本地单集与各字幕组状态总览
+  getBangumiEpisodes: async (id: string): Promise<BangumiEpisodesResp> => {
+    return http.get(`/bangumis/${id}/episodes`);
   },
 
   // 获取订阅日历

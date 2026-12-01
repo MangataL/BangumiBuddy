@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"net/http"
+	"net/mail"
 	"regexp"
 	"strings"
 	"time"
@@ -70,6 +71,13 @@ func (p *parser) parseReleaseGroup(ctx context.Context, items []subscriber.RSSIt
 
 var (
 	mikanTitleRegex = regexp.MustCompile(`Mikan Project - (.+?)(?:\s*第|$)`)
+	shanghai        = func() *time.Location {
+		loc, err := time.LoadLocation("Asia/Shanghai")
+		if err != nil {
+			return time.FixedZone("Asia/Shanghai", 8*60*60)
+		}
+		return loc
+	}()
 )
 
 func getBangumiName(ctx context.Context, title string) string {
@@ -108,16 +116,30 @@ func parsePublishedAt(ctx context.Context, item *gofeed.Item) time.Time {
 		var pubDate struct {
 			PubDate string `xml:"pubDate"`
 		}
-		if err := xml.Unmarshal([]byte(wrappedData), &pubDate); err != nil {
-			log.Warnf(ctx, "解析发布时间失败: %v", err)
-			return time.Time{}
+		if err := xml.Unmarshal([]byte(wrappedData), &pubDate); err == nil {
+			if t, err := parseMikanTimestamp(pubDate.PubDate); err == nil {
+				return t
+			}
 		}
-		t, err := time.ParseInLocation("2006-01-02T15:04:05.999", pubDate.PubDate, time.Local)
-		if err != nil {
-			log.Warnf(ctx, "解析发布时间失败: %v", err)
-			return time.Time{}
+		log.Warnf(ctx, "无法解析 torrent 发布时间: %s", pubDate.PubDate)
+	}
+	if item.PublishedParsed != nil {
+		// gofeed 将标准日期转换为 UTC，推荐使用发布者原时区的日历日。
+		if t, err := mail.ParseDate(item.Published); err == nil {
+			return t
 		}
-		return t
+		if t, err := parseMikanTimestamp(item.Published); err == nil {
+			return t
+		}
+		return *item.PublishedParsed
 	}
 	return time.Time{}
+}
+
+func parseMikanTimestamp(value string) (time.Time, error) {
+	value = strings.TrimSpace(value)
+	if t, err := time.Parse(time.RFC3339, value); err == nil {
+		return t, nil
+	}
+	return time.ParseInLocation("2006-01-02T15:04:05", value, shanghai)
 }

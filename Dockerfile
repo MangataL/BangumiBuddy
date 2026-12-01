@@ -9,7 +9,7 @@ RUN npm install -g pnpm && \
     rm -rf node_modules
 
 # 后端构建
-FROM golang:1.25 AS backend-builder
+FROM golang:1.26-bookworm AS backend-builder
 
 # 安装 HarfBuzz / FreeType 开发库和构建工具
 RUN apt-get update && apt-get install -y \
@@ -24,10 +24,11 @@ COPY backend/ ./
 COPY --from=frontend-builder /app/dist/ ./web/
 
 # 设置CGO环境变量并构建
+ARG TAG
 ENV CGO_ENABLED=1
 ENV GOOS=linux
 RUN go version && \
-    go build -o BangumiBuddy && \
+    go build -ldflags "-X github.com/MangataL/BangumiBuddy/internal/upgrade.BuildVersion=${TAG}" -o BangumiBuddy && \
     chmod +x BangumiBuddy && \
     ls -la BangumiBuddy
 

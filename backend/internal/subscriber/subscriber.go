@@ -1,6 +1,7 @@
 package subscriber
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"path"
@@ -14,8 +15,8 @@ import (
 	"github.com/pkg/errors"
 
 	"github.com/MangataL/BangumiBuddy/internal/downloader"
+	"github.com/MangataL/BangumiBuddy/internal/events"
 	"github.com/MangataL/BangumiBuddy/internal/meta"
-	"github.com/MangataL/BangumiBuddy/internal/notice"
 	"github.com/MangataL/BangumiBuddy/pkg/errs"
 	"github.com/MangataL/BangumiBuddy/pkg/log"
 )
@@ -28,23 +29,15 @@ const episodeTotalNumCacheTTL = time.Hour
 
 // NewSubscriber 创建订阅器
 func NewSubscriber(dep Dependency) *Subscriber {
-	ctx, cancel := context.WithCancel(context.Background())
-	s := &Subscriber{
-		rssParser:       dep.RSSParser,
-		metaParser:      dep.MetaParser,
-		repo:            dep.Repository,
-		rssRecord:       dep.RSSRecordRepository,
-		config:          dep.Config,
-		downloader:      dep.Downloader,
-		torrentOperator: dep.TorrentOperator,
-		notifier:        dep.Notifier,
-		stop:            cancel,
+	return &Subscriber{
+		rssParser:  dep.RSSParser,
+		metaParser: dep.MetaParser,
+		repo:       dep.Repository,
+		rssRecord:  dep.RSSRecordRepository,
+		config:     dep.Config,
+		downloader: dep.Downloader,
+		events:     dep.Events,
 	}
-
-	// 启动RSS检查器
-	go s.runRSSChecker(ctx)
-
-	return s
 }
 
 // Dependency subscriber初始化依赖
@@ -52,8 +45,7 @@ type Dependency struct {
 	RSSParser
 	Repository
 	RSSRecordRepository
-	downloader.TorrentOperator
-	notice.Notifier
+	Events *events.Bus
 	Config
 	Downloader downloader.Interface
 	MetaParser meta.Parser
@@ -97,15 +89,13 @@ type Config struct {
 }
 
 type Subscriber struct {
-	rssParser       RSSParser
-	metaParser      meta.Parser
-	repo            Repository
-	rssRecord       RSSRecordRepository
-	config          Config
-	downloader      downloader.Interface
-	torrentOperator downloader.TorrentOperator
-	notifier        notice.Notifier
-	stop            func()
+	rssParser  RSSParser
+	metaParser meta.Parser
+	repo       Repository
+	rssRecord  RSSRecordRepository
+	config     Config
+	downloader downloader.Interface
+	events     *events.Bus
 
 	rssTicker *time.Ticker
 }
@@ -115,39 +105,39 @@ func (s *Subscriber) ParseRSS(ctx context.Context, req ParserRSSReq) (ParseRSSRs
 	if rssLink == "" && req.TMDBID == 0 {
 		return ParseRSSRsp{}, errs.NewBadRequest("RSS链接不能为空")
 	}
-	var (
-		meta meta.Meta
-		err  error
-	)
 	rss, err := s.rssParser.Parse(ctx, rssLink)
 	if err != nil {
 		return ParseRSSRsp{}, err
 	}
+	var tv meta.Meta
 	if req.TMDBID != 0 {
-		meta, err = s.metaParser.ParseTV(ctx, req.TMDBID)
+		tv, err = s.metaParser.ParseTV(ctx, req.TMDBID)
 	} else {
-		meta, err = s.metaParser.SearchTV(ctx, rss.BangumiName)
+		tv, err = s.metaParser.SearchTV(ctx, rss.BangumiName)
 	}
 	if err != nil {
 		return ParseRSSRsp{}, err
 	}
 
+	season, recommendationDate := recommendSeason(tv.Seasons, rss.Items)
 	return ParseRSSRsp{
-		Name:            meta.ChineseName,
-		Season:          meta.Season,
-		Year:            meta.Year,
-		TMDBID:          meta.TMDBID,
-		RSSLink:         rssLink,
-		ReleaseGroup:    rss.ReleaseGroup,
-		EpisodeTotalNum: meta.EpisodeTotalNum,
-		AirWeekday:      meta.AirWeekday,
-		PosterURL:       meta.PosterURL,
-		BackdropURL:     meta.BackdropURL,
+		Seasons:            tv.Seasons,
+		RecommendationDate: recommendationDate,
+		Name:               tv.ChineseName,
+		Season:             season.Number,
+		Year:               tv.Year,
+		TMDBID:             tv.TMDBID,
+		RSSLink:            rssLink,
+		ReleaseGroup:       rss.ReleaseGroup,
+		EpisodeTotalNum:    season.EpisodeTotalNum,
+		AirWeekday:         season.AirWeekday,
+		PosterURL:          cmp.Or(season.PosterURL, tv.PosterURL),
+		BackdropURL:        tv.BackdropURL,
 	}, nil
 }
 
 func (s *Subscriber) Subscribe(ctx context.Context, req SubscribeReq) (Bangumi, error) {
-	meta, err := s.metaParser.ParseTV(ctx, req.TMDBID)
+	tv, err := s.metaParser.ParseTV(ctx, req.TMDBID)
 	if err != nil {
 		return Bangumi{}, fmt.Errorf("解析元数据失败: %w", err)
 	}
@@ -158,9 +148,16 @@ func (s *Subscriber) Subscribe(ctx context.Context, req SubscribeReq) (Bangumi, 
 		return Bangumi{}, fmt.Errorf("获取订阅失败: %w", err)
 	}
 
+	poster := tv.PosterURL
+	for _, season := range tv.Seasons {
+		if season.Number == req.Season {
+			poster = cmp.Or(season.PosterURL, tv.PosterURL)
+			break
+		}
+	}
 	bangumi := Bangumi{
 		SubscriptionID:  uuid.New().String(),
-		Name:            meta.ChineseName,
+		Name:            tv.ChineseName,
 		RSSLink:         req.RSSLink,
 		Active:          true, // 默认为活跃状态
 		IncludeRegs:     req.IncludeRegs,
@@ -168,14 +165,14 @@ func (s *Subscriber) Subscribe(ctx context.Context, req SubscribeReq) (Bangumi, 
 		EpisodeOffset:   req.EpisodeOffset,
 		Priority:        req.Priority,
 		Season:          req.Season,
-		Year:            meta.Year,
+		Year:            tv.Year,
 		TMDBID:          req.TMDBID,
 		ReleaseGroup:    req.ReleaseGroup,
 		EpisodeLocation: req.EpisodeLocation,
-		PosterURL:       meta.PosterURL,
-		BackdropURL:     meta.BackdropURL,
-		Overview:        meta.Overview,
-		Genres:          meta.Genres,
+		PosterURL:       poster,
+		BackdropURL:     tv.BackdropURL,
+		Overview:        tv.Overview,
+		Genres:          tv.Genres,
 		AirWeekday:      req.AirWeekday,
 		EpisodeTotalNum: req.EpisodeTotalNum,
 	}
@@ -266,21 +263,13 @@ func (s *Subscriber) DeleteSubscription(ctx context.Context, id string) error {
 	return s.repo.Delete(ctx, id)
 }
 
-// Close 关闭订阅器，停止所有后台任务
-func (s *Subscriber) Close() error {
-	if s.stop != nil {
-		s.stop()
-	}
-	if s.rssTicker != nil {
-		s.rssTicker.Stop()
-	}
-	return nil
+func (s *Subscriber) Start(ctx context.Context) {
+	s.rssTicker = time.NewTicker(time.Duration(s.config.RSSCheckInterval) * time.Minute)
+	go s.runRSSChecker(ctx)
 }
 
-// runRSSChecker 启动RSS检查器，定期检查RSS更新
 func (s *Subscriber) runRSSChecker(ctx context.Context) {
-	interval := s.config.RSSCheckInterval
-	s.rssTicker = time.NewTicker(time.Duration(interval) * time.Minute)
+	defer s.rssTicker.Stop()
 
 	for {
 		select {
@@ -327,70 +316,80 @@ func (s *Subscriber) handleSubscriptions(ctx context.Context) {
 	}
 }
 
+func optionalTimePtr(ts time.Time) *time.Time {
+	if ts.IsZero() {
+		return nil
+	}
+	return &ts
+}
+
+func (s *Subscriber) submitRSSDownload(ctx context.Context, bangumi *Bangumi, item RSSItem, hash string) error {
+	err := s.downloader.Download(ctx, downloader.DownloadReq{
+		TorrentLink:    item.TorrentLink,
+		SavePath:       filepath.Join(bangumi.Name, fmt.Sprintf("Season %d", bangumi.Season)),
+		DownloadType:   downloader.DownloadTypeTV,
+		SubscriptionID: bangumi.SubscriptionID,
+		Hash:           hash,
+		RSSGUID:        item.GUID,
+		RSSPublishedAt: optionalTimePtr(item.PublishedAt),
+	})
+	s.events.RSSDownloadSubmissionFinished.Publish(ctx, events.RSSDownloadSubmissionFinished{
+		SubscriptionID: bangumi.SubscriptionID, Media: bangumi.EventMedia(),
+		RSSGUID: item.GUID, Hash: hash, Err: err,
+	})
+	if err != nil {
+		return fmt.Errorf("下载失败 [%s]: %w", item.GUID, err)
+	}
+	return nil
+}
+
+func (s *Subscriber) shouldSkipRSSItem(ctx context.Context, bangumi *Bangumi, item RSSItem) (bool, error) {
+	if !s.matchesFilters(ctx, item.GUID, bangumi.IncludeRegs, bangumi.ExcludeRegs) {
+		return true, nil
+	}
+	downloaded, err := s.isAlreadyDownloaded(ctx, bangumi.SubscriptionID, item.GUID)
+	if err != nil {
+		return false, fmt.Errorf("检查下载状态失败 [%s]: %w", item.GUID, err)
+	}
+	if downloaded {
+		log.Infof(ctx, "种子已经处理，跳过 [%s]", item.GUID)
+		return true, nil
+	}
+	return false, nil
+}
+
+func (s *Subscriber) processRSSItem(ctx context.Context, bangumi *Bangumi, item RSSItem) error {
+	skip, err := s.shouldSkipRSSItem(ctx, bangumi, item)
+	if err != nil || skip {
+		return err
+	}
+
+	hash, err := extractHashFromTorrentLink(item.TorrentLink)
+	if err != nil {
+		return fmt.Errorf("提取哈希值失败 [%s]: %w", item.GUID, err)
+	}
+
+	if err := s.submitRSSDownload(ctx, bangumi, item, hash); err != nil {
+		return err
+	}
+	if err := s.rssRecord.MarkProcessed(ctx, bangumi.SubscriptionID, item.GUID); err != nil {
+		return fmt.Errorf("标记RSS条目为已处理失败 [%s]: %w", item.GUID, err)
+	}
+	log.Infof(ctx, "成功添加下载任务 [%s]", item.GUID)
+	return nil
+}
+
 func (s *Subscriber) handleBangumiSubscription(ctx context.Context, bangumi *Bangumi) error {
-	// 解析RSS
 	rss, err := s.rssParser.Parse(ctx, bangumi.RSSLink)
 	if err != nil {
 		return fmt.Errorf("解析RSS失败 [%s]: %w", bangumi.Name, err)
 	}
 
 	var errs *multierror.Error
-	// 处理RSS中的每个item
 	for _, item := range rss.Items {
-		// 根据包含和排除规则过滤
-		if !s.matchesFilters(ctx, item.GUID, bangumi.IncludeRegs, bangumi.ExcludeRegs) {
-			continue
+		if err := s.processRSSItem(ctx, bangumi, item); err != nil {
+			errs = multierror.Append(errs, err)
 		}
-
-		// 检查是否已经下载过
-		downloaded, err := s.isAlreadyDownloaded(ctx, bangumi.SubscriptionID, item.GUID)
-		if err != nil {
-			errs = multierror.Append(errs, fmt.Errorf("检查下载状态失败 [%s]: %w", item.GUID, err))
-			continue
-		}
-
-		if downloaded {
-			log.Infof(ctx, "种子已经处理，跳过 [%s]", item.GUID)
-			continue
-		}
-
-		hash, err := extractHashFromTorrentLink(item.TorrentLink)
-		if err != nil {
-			errs = multierror.Append(errs, fmt.Errorf("提取哈希值失败 [%s]: %w", item.GUID, err))
-			continue
-		}
-
-		// 执行下载
-		err = s.downloader.Download(ctx, downloader.DownloadReq{
-			TorrentLink:    item.TorrentLink,
-			SavePath:       filepath.Join(bangumi.Name, fmt.Sprintf("Season %d", bangumi.Season)),
-			DownloadType:   downloader.DownloadTypeTV,
-			SubscriptionID: bangumi.SubscriptionID,
-			Hash:           hash,
-			RSSGUID:        item.GUID,
-		})
-		if nerr := s.notifier.NoticeSubscriptionUpdated(ctx, notice.NoticeSubscriptionUpdatedReq{
-			BangumiName:  bangumi.Name,
-			Season:       bangumi.Season,
-			ReleaseGroup: bangumi.ReleaseGroup,
-			RSSGUID:      item.GUID,
-			Poster:       bangumi.PosterURL,
-			Error:        err,
-		}); nerr != nil {
-			log.Warnf(ctx, "通知订阅更新失败 [%s]: %v", item.GUID, nerr)
-		}
-		if err != nil {
-			errs = multierror.Append(errs, fmt.Errorf("下载失败 [%s]: %w", item.GUID, err))
-			continue
-		}
-
-		// 标记RSS条目为已处理
-		if err := s.rssRecord.MarkProcessed(ctx, bangumi.SubscriptionID, item.GUID); err != nil {
-			errs = multierror.Append(errs, fmt.Errorf("标记RSS条目为已处理失败 [%s]: %w", item.GUID, err))
-			continue
-		}
-
-		log.Infof(ctx, "成功添加下载任务 [%s]", item.GUID)
 	}
 	return errs.ErrorOrNil()
 }
@@ -445,7 +444,15 @@ func (s *Subscriber) UpdateLastAirEpisode(ctx context.Context, subscriptionID st
 	return s.repo.UpdateLastAirEpisode(ctx, subscriptionID, episode)
 }
 
-func (s *Subscriber) HandleEpisodeTransferred(ctx context.Context, subscriptionID string, episode int) error {
+func (b Bangumi) EventMedia() events.Media {
+	return events.Media{Name: b.Name, TMDBID: b.TMDBID, Season: b.Season, ReleaseGroup: b.ReleaseGroup, PosterURL: b.PosterURL}
+}
+
+func (s *Subscriber) OnSubscriptionFileProcessed(ctx context.Context, file events.SubscriptionFileProcessed) error {
+	if file.Episode <= 0 || (file.Outcome != events.FileTransferred && file.Outcome != events.FileSkippedByPriority) {
+		return nil
+	}
+	subscriptionID, episode := file.SubscriptionID, file.Episode
 	if subscriptionID == "" {
 		return errs.NewBadRequest("订阅ID不能为空")
 	}

@@ -3,6 +3,7 @@ package log
 import (
 	"bytes"
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -85,9 +86,7 @@ func TestZapLogger(t *testing.T) {
 	writer, log := newTestLog(t)
 	ctx := NewContextWithTraceID("traceID")
 
-	log.Debug(ctx, "aaaa")
 	log.Info(ctx, "bbb")
-	log.Warn(ctx, "ccc")
 	log.Error(ctx, "ddd")
 
 	log.Debugf(ctx, "msg: %v", "aaaa")
@@ -95,15 +94,10 @@ func TestZapLogger(t *testing.T) {
 	log.Warnf(ctx, "msg: %v", "ccc")
 	log.Errorf(ctx, "msg: %v", "ddd")
 
-	log.Debug(context.Background(), "aaa")
-
-	log.SetLevel(zap.ErrorLevel)
-	log.Debug(context.Background(), "bbb")
+	log.Debugf(context.Background(), "%s", "aaa")
 
 	writer.AssertMessages(
-		`DEBUG	aaaa	{"traceID": "traceID"}`,
 		`INFO	bbb	{"traceID": "traceID"}`,
-		`WARN	ccc	{"traceID": "traceID"}`,
 		`ERROR	ddd	{"traceID": "traceID"}`,
 		`DEBUG	msg: aaaa	{"traceID": "traceID"}`,
 		`INFO	msg: bbb	{"traceID": "traceID"}`,
@@ -116,9 +110,8 @@ func TestZapLogger(t *testing.T) {
 func newTestLog(t *testing.T) (*testWriter, *ZapLogger) {
 	writer := newTestWriter(t)
 	enc := zapcore.NewConsoleEncoder(zap.NewDevelopmentEncoderConfig())
-	lv := zap.NewAtomicLevelAt(zapcore.DebugLevel)
-	core := zapcore.NewCore(enc, zapcore.Lock(zapcore.AddSync(writer)), lv)
-	log := NewZapLogger(core, &lv, "stdio")
+	core := zapcore.NewCore(enc, zapcore.Lock(zapcore.AddSync(writer)), zapcore.DebugLevel)
+	log := newZapLogger(core, "stdio")
 	return writer, log
 }
 
@@ -143,4 +136,22 @@ func (w *testWriter) Write(p []byte) (n int, err error) {
 
 func (w *testWriter) AssertMessages(msgs ...string) {
 	assert.Equal(w.t, msgs, w.buf, "logged messages did not match")
+}
+
+func TestConfiguredLogLevel(t *testing.T) {
+	config := Config{Level: zap.WarnLevel, Filename: filepath.Join(t.TempDir(), "app.log")}
+	logger, err := config.Build()
+	require.NoError(t, err)
+	previous := defaultLogger
+	SetLogger(logger)
+	t.Cleanup(func() { SetLogger(previous) })
+
+	ctx := context.Background()
+	Debugf(ctx, "debug %d", 1)
+	Warnf(ctx, "warn %d", 2)
+	entries, err := ReadEntries(Query{})
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "warn", entries[0].Level)
+	assert.Equal(t, "warn 2", entries[0].Message)
 }

@@ -85,6 +85,8 @@ func TestRepository_List(t *testing.T) {
 			IncludeRegs:    []string{".*1080p.*"},
 			Season:         1,
 			Year:           "2021",
+			ReleaseGroup:   "ANi",
+			Priority:       10,
 		},
 		{
 			SubscriptionID: "sub2",
@@ -115,6 +117,15 @@ func TestRepository_List(t *testing.T) {
 	got, err := repo.List(ctx, subscriber.ListBangumiReq{})
 	assert.NoError(t, err)
 	assert.Len(t, got, 3)
+
+	summaries, err := repo.List(ctx, subscriber.ListBangumiReq{
+		SubscriptionIDs: []string{"sub1"}, SummaryOnly: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []subscriber.Bangumi{{
+		SubscriptionID: "sub1", Name: "番剧1", Season: 1, Active: true,
+		ReleaseGroup: "ANi", Priority: 10,
+	}}, summaries)
 }
 
 func TestRepository_UpdateEpisodeTotalNum(t *testing.T) {
@@ -164,7 +175,7 @@ func TestRepository_UpdateEpisodeTotalNum(t *testing.T) {
 
 func TestRepository_RSSRecord(t *testing.T) {
 	db := setupTestDB(t)
-	repo := NewRepository(db)
+	repo := New(db)
 	ctx := context.Background()
 
 	subscriptionID := "test-subscription-id"

@@ -1,144 +1,85 @@
-import { useState } from "react";
-import { Label } from "@/components/ui/label";
+import { useEffect, useState } from "react";
+import { ListTodo } from "lucide-react";
 import { Switch } from "@/components/ui/switch";
-import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import {
-  HybridTooltip,
-  HybridTooltipContent,
-  HybridTooltipTrigger,
-} from "@/components/common/tooltip";
-import { TooltipProvider } from "@/components/ui/tooltip";
-import { Info, ListTodo } from "lucide-react";
+import { CronInput } from "@/components/common/cron-input";
+import { SettingLabel } from "@/components/common/setting-label";
 import type { ScraperConfig } from "@/api/config";
 import { ScraperTaskListDialog } from "./scraper-task-list-dialog";
 
-interface ScraperConfigProps {
+export interface ScraperConfigSectionProps {
   scraperConfig: ScraperConfig;
-  setScraperConfig: React.Dispatch<React.SetStateAction<ScraperConfig>>;
-  loading: boolean;
+  focusCheckCron: boolean;
+  checkCronError: string;
+  onUpdateScraperConfig: <K extends keyof ScraperConfig>(
+    field: K,
+    value: ScraperConfig[K]
+  ) => void;
 }
 
-export function ScraperConfigComponent({
+export function ScraperConfigSection({
   scraperConfig,
-  setScraperConfig,
-  loading,
-}: ScraperConfigProps) {
+  focusCheckCron,
+  checkCronError,
+  onUpdateScraperConfig,
+}: ScraperConfigSectionProps) {
   const [taskDialogOpen, setTaskDialogOpen] = useState(false);
 
+  useEffect(() => {
+    if (focusCheckCron && scraperConfig.enable) {
+      document.getElementById("scraper-check-cron")?.focus();
+    }
+  }, [focusCheckCron, scraperConfig.enable]);
+
   return (
-    <div className="space-y-4">
-      <div className="flex items-center gap-2">
-        <h3 className="text-lg font-semibold">媒体库刮削配置</h3>
-      </div>
+    <div className="space-y-4 border-t border-primary/10 pt-5">
+      <h3 className="text-lg font-semibold">媒体库元数据补全</h3>
 
-      <div className="space-y-4 pl-4 border-l-2 border-primary/10">
-        {/* 缺失元数据填充开关 */}
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Label htmlFor="scraper-enable">缺失元数据填充</Label>
-            <TooltipProvider>
-              <HybridTooltip>
-                <HybridTooltipTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="h-5 w-5 rounded-full"
-                  >
-                    <Info className="h-3.5 w-3.5 text-muted-foreground" />
-                  </Button>
-                </HybridTooltipTrigger>
-                <HybridTooltipContent>
-                  <p>
-                    当前只对订阅番剧生效（用于新番添加到媒体库时tmdb数据不全而刮削错误或缺失数据），
-                    <br />
-                    会定时去检查媒体库刮削生成的nfo文件，如果标题、剧情简介和图片与tmdb数据不一致则更新，
-                    <br />
-                    只对打开后的新增番剧生效，并且当上述数据都更新成功后不再检查更新。
-                  </p>
-                </HybridTooltipContent>
-              </HybridTooltip>
-            </TooltipProvider>
-          </div>
-          <Switch
-            id="scraper-enable"
-            checked={scraperConfig.enable}
-            onCheckedChange={(checked) =>
-              setScraperConfig((prev) => ({
-                ...prev,
-                enable: checked,
-              }))
-            }
-            disabled={loading}
+      <div className="space-y-3 pl-4 border-l-2 border-primary/10">
+        <div className="flex flex-wrap items-center gap-3">
+          <SettingLabel
+            htmlFor="scraper-enable"
+            label="缺失元数据补全"
+            description="只对开启后新入库的订阅剧集生效。按设定时间检查媒体库刮削生成的 NFO 文件，标题、剧情简介或图片与 TMDB 不一致时更新，全部补全后不再检查"
           />
-        </div>
-
-        {/* 检查时间间隔配置 - 只在启用时显示 */}
-        {scraperConfig.enable && (
-          <div className="space-y-4 pl-4 border-l-2 border-primary/20">
-            <div className="space-y-2">
-              <div className="flex items-center gap-2">
-                <Label htmlFor="check-interval">检查时间间隔（小时）</Label>
-                <TooltipProvider>
-                  <HybridTooltip>
-                    <HybridTooltipTrigger asChild>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="h-5 w-5 rounded-full"
-                      >
-                        <Info className="h-3.5 w-3.5 text-muted-foreground" />
-                      </Button>
-                    </HybridTooltipTrigger>
-                    <HybridTooltipContent>
-                      <p>
-                        设置检查元数据的时间间隔，单位为小时。
-                        <br />
-                        建议设置为24小时（即1天）
-                      </p>
-                    </HybridTooltipContent>
-                  </HybridTooltip>
-                </TooltipProvider>
-              </div>
-              <Input
-                id="check-interval"
-                type="number"
-                min="1"
-                value={scraperConfig.checkInterval}
-                onChange={(e) => {
-                  const hours = parseInt(e.target.value, 10);
-                  if (!isNaN(hours) && hours > 0) {
-                    setScraperConfig((prev) => ({
-                      ...prev,
-                      checkInterval: hours,
-                    }));
-                  }
-                }}
-                disabled={loading}
-                className="w-full"
-              />
-            </div>
-
-            {/* 查看待刮削任务按钮 */}
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Label>待刮削任务</Label>
-              </div>
+          <div className="flex items-center gap-3">
+            <Switch
+              id="scraper-enable"
+              checked={scraperConfig.enable}
+              onCheckedChange={(checked) =>
+                onUpdateScraperConfig("enable", checked)
+              }
+            />
+            {scraperConfig.enable && (
               <Button
+                type="button"
                 variant="outline"
                 size="sm"
-                className="rounded-lg flex items-center gap-1.5"
+                className="h-7 gap-1 rounded-lg px-2.5 text-xs"
                 onClick={() => setTaskDialogOpen(true)}
-                disabled={loading}
               >
-                <ListTodo/>
+                <ListTodo className="h-3 w-3" />
+                待补全任务
               </Button>
-            </div>
+            )}
+          </div>
+        </div>
+
+        {scraperConfig.enable && (
+          <div className="pl-4 border-l-2 border-primary/10">
+            <CronInput
+              id="scraper-check-cron"
+              label="检查时间"
+              value={scraperConfig.checkCron}
+              error={checkCronError}
+              onChange={(nextValue) =>
+                onUpdateScraperConfig("checkCron", nextValue)
+              }
+            />
           </div>
         )}
       </div>
 
-      {/* 刮削任务列表弹窗 */}
       <ScraperTaskListDialog
         open={taskDialogOpen}
         onOpenChange={setTaskDialogOpen}

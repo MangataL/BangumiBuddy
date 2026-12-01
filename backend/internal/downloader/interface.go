@@ -46,6 +46,9 @@ type TorrentOperator interface {
 	// filter 可以指定过滤条件，如状态、番剧名等
 	List(ctx context.Context, filter TorrentFilter) ([]Torrent, int, error)
 
+	// SummarizeTransferAttemptedSubscriptions 只返回普通种子都经过转移处理的订阅及其种子数量，包括零种子订阅。
+	SummarizeTransferAttemptedSubscriptions(ctx context.Context, subscriptionIDs []string, includeNames bool) (map[string]SubscriptionTorrentSummary, error)
+
 	// Delete 删除种子文件
 	Delete(ctx context.Context, hash string) error
 

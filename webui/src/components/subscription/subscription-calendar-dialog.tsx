@@ -9,7 +9,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { subscriptionAPI, CalendarItem } from "@/api/subscription";
-import { toast } from "@/components/ui/use-toast";
+import { toast } from "@/hooks/useToast";
 import { getWeekDayText, getSortedWeekDays } from "@/utils/time";
 import { useMobile } from "@/hooks/useMobile";
 

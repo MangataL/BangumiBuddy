@@ -1,6 +1,7 @@
 import type React from "react";
 
 import { useState } from "react";
+import { UpgradeDialog } from "./version-updates";
 import { useLocation, Link } from "react-router-dom";
 import {
   Rss,
@@ -46,6 +47,7 @@ export default function MainLayout({ children }: MainLayoutProps) {
   const [fadeOut, setFadeOut] = useState(false);
   const { theme, setTheme } = useTheme();
   const { toast } = useToast();
+
   const navigation = [
     { name: "订阅管理", href: "/", icon: Rss },
     { name: "发现", href: "/discover", icon: Compass },
@@ -140,6 +142,7 @@ export default function MainLayout({ children }: MainLayoutProps) {
 
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:ml-64">
           <header className="sticky top-0 z-10 flex h-16 flex-none items-center justify-end border-b bg-background/80 px-6 backdrop-blur-md">
+            <UpgradeDialog />
             <Button
               variant="ghost"
               size="icon"

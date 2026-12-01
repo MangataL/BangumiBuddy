@@ -1,7 +1,10 @@
 package scrape
 
 import (
+	"github.com/robfig/cron/v3"
+
 	"github.com/MangataL/BangumiBuddy/internal/downloader"
+	"github.com/MangataL/BangumiBuddy/pkg/cronexpr"
 	"github.com/MangataL/BangumiBuddy/pkg/errs"
 )
 
@@ -21,18 +24,19 @@ const (
 	ScrapeStatusMissingImage ScrapeStatus = "missingImage"
 )
 
-type AddMetadataFillTaskReq struct {
-	TMDBID      int
-	FilePath    string
-	BangumiName string
-	PosterURL   string
-	Season      int
-	Episode     int
-}
+const DefaultCheckCron = "0 1 * * *"
 
 type Config struct {
-	Enable        bool `mapstructure:"enable" json:"enable" default:"false"`
-	CheckInterval int  `mapstructure:"check_interval" json:"checkInterval" default:"24"` // 默认1天
+	Enable    bool   `mapstructure:"enable" json:"enable" default:"false"`
+	CheckCron string `mapstructure:"check_cron" json:"checkCron" default:"0 1 * * *"`
+}
+
+func (c Config) schedule() (cron.Schedule, error) {
+	sched, err := cronexpr.Parse(c.CheckCron)
+	if err != nil {
+		return nil, errs.NewBadRequest("元数据补全 Cron 表达式格式错误，应为标准 5 段格式（分 时 日 月 周，如 " + DefaultCheckCron + "）")
+	}
+	return sched, nil
 }
 
 type MetadataCheckTask struct {

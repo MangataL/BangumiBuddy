@@ -51,6 +51,26 @@ func NewQBittorrent(config Config) *QBittorrent {
 	}
 }
 
+func CheckConnection(ctx context.Context, config Config) error {
+	client := NewQBittorrent(config).client
+	if config.Username == "" && config.Password == "" {
+		// LoginCtx skips the network request for a trusted, passwordless subnet.
+		_, err := client.GetAppVersionCtx(ctx)
+		return err
+	}
+	if err := client.LoginCtx(ctx); err != nil {
+		return fmt.Errorf("qbittorrent 登录失败，请检查配置的账号密码是否正确: %w", err)
+	}
+	return nil
+}
+
+func (q *QBittorrent) login() error {
+	if err := q.client.Login(); err != nil {
+		return fmt.Errorf("qbittorrent 登录失败，请检查配置的账号密码是否正确: %w", err)
+	}
+	return nil
+}
+
 func (q *QBittorrent) init() error {
 	q.initMu.Lock()
 	defer q.initMu.Unlock()
@@ -58,8 +78,8 @@ func (q *QBittorrent) init() error {
 	if q.initialized {
 		return nil
 	}
-	if err := q.client.Login(); err != nil {
-		return fmt.Errorf("qbittorrent 登录失败，请检查配置的账号密码是否正确: %w", err)
+	if err := q.login(); err != nil {
+		return err
 	}
 	tags, err := q.client.GetTags()
 	if err != nil {
@@ -163,40 +183,38 @@ func (q *QBittorrent) SetTorrentFilePriorities(ctx context.Context, hash string,
 	return nil
 }
 
+func (q *QBittorrent) convertSingleTorrentStatus(ctx context.Context, t qbittorrent.Torrent) downloader.DownloadStatus {
+	status := downloader.DownloadStatus{
+		Hash:          t.Hash,
+		Name:          t.Name,
+		SavePath:      t.SavePath,
+		Progress:      t.Progress,
+		DownloadSpeed: t.DlSpeed,
+		Size:          t.Size,
+	}
+	switch {
+	case t.State == qbittorrent.TorrentStateError || t.State == qbittorrent.TorrentStateMissingFiles:
+		status.Status = downloader.TorrentStatusDownloadError
+		if props, err := q.client.GetTorrentPropertiesCtx(ctx, t.Hash); err == nil {
+			status.Error = props.Comment
+		}
+	case t.State == qbittorrent.TorrentStateStoppedDl:
+		status.Status = downloader.TorrentStatusDownloadPaused
+	case t.AmountLeft == 0 && t.State != qbittorrent.TorrentStateMoving:
+		status.Status = downloader.TorrentStatusDownloaded
+		status.Cost = time.Duration(t.CompletionOn-t.AddedOn) * time.Second
+	default:
+		status.Status = downloader.TorrentStatusDownloading
+	}
+	return status
+}
+
 // convertTorrentsToDownloadStatuses 将qbittorrent的种子信息转换为DownloadStatus
 func (q *QBittorrent) convertTorrentsToDownloadStatuses(ctx context.Context, torrents []qbittorrent.Torrent) []downloader.DownloadStatus {
-	// 转换为DownloadStatus
 	statuses := make([]downloader.DownloadStatus, 0, len(torrents))
 	for _, t := range torrents {
-		status := downloader.DownloadStatus{
-			Hash:          t.Hash,
-			Name:          t.Name,
-			Progress:      t.Progress,
-			DownloadSpeed: t.DlSpeed,
-			Size:          t.Size,
-		}
-
-		switch {
-		case t.State == qbittorrent.TorrentStateError || t.State == qbittorrent.TorrentStateMissingFiles:
-			// 如果状态是error，获取错误信息
-			status.Status = downloader.TorrentStatusDownloadError
-			props, err := q.client.GetTorrentPropertiesCtx(ctx, t.Hash)
-			if err == nil {
-				status.Error = props.Comment
-			}
-		case t.State == qbittorrent.TorrentStateStoppedDl:
-			status.Status = downloader.TorrentStatusDownloadPaused
-		case t.AmountLeft == 0 && t.State != qbittorrent.TorrentStateMoving:
-			// 如果amount_left为0并且种子未处于移动中，则表示下载已完成
-			status.Status = downloader.TorrentStatusDownloaded
-			status.Cost = time.Duration(t.CompletionOn-t.AddedOn) * time.Second
-		default:
-			// 其他情况为下载中
-			status.Status = downloader.TorrentStatusDownloading
-		}
-		statuses = append(statuses, status)
+		statuses = append(statuses, q.convertSingleTorrentStatus(ctx, t))
 	}
-
 	return statuses
 }
 

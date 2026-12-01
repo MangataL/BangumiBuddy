@@ -13,6 +13,7 @@ import (
 	noticeadapter "github.com/MangataL/BangumiBuddy/internal/notice/adapter"
 	"github.com/MangataL/BangumiBuddy/internal/scrape"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
+	"github.com/MangataL/BangumiBuddy/internal/subscriber/washer"
 	"github.com/MangataL/BangumiBuddy/internal/transfer"
 	"github.com/MangataL/BangumiBuddy/pkg/subtitle/ass"
 )
@@ -115,6 +116,32 @@ func (r *Router) SetSubscriberConfig(ctx *gin.Context) {
 		return
 	}
 	if err := r.repo.SetSubscriberConfig(&config); err != nil {
+		writeError(ctx, err)
+		return
+	}
+	ctx.Status(http.StatusOK)
+}
+
+// GetWashConfig 获取自动洗版配置
+// GET /apis/v1/config/wash
+func (r *Router) GetWashConfig(ctx *gin.Context) {
+	config, err := r.repo.GetWashConfig()
+	if err != nil {
+		writeError(ctx, err)
+		return
+	}
+	ctx.JSON(http.StatusOK, config)
+}
+
+// SetWashConfig 设置自动洗版配置
+// PUT /apis/v1/config/wash
+func (r *Router) SetWashConfig(ctx *gin.Context) {
+	var config washer.Config
+	if err := ctx.ShouldBindJSON(&config); err != nil {
+		writeError(ctx, err)
+		return
+	}
+	if err := r.repo.SetWashConfig(&config); err != nil {
 		writeError(ctx, err)
 		return
 	}

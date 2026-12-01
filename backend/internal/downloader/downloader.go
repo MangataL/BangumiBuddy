@@ -4,44 +4,38 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
-	"github.com/MangataL/BangumiBuddy/internal/notice"
+	"github.com/MangataL/BangumiBuddy/internal/events"
 	"github.com/MangataL/BangumiBuddy/pkg/log"
 )
 
 var _ Interface = (*Manager)(nil)
 
 func NewManager(dep Dependency) *Manager {
-	ctx, cancel := context.WithCancel(context.Background())
-	m := &Manager{
+	return &Manager{
 		downloader: dep.Downloader,
 		torrentOp:  dep.TorrentOperator,
-		stop:       cancel,
 		config:     dep.Config,
-		notifier:   dep.Notifier,
+		events:     dep.Events,
 	}
-
-	go m.runMonitor(ctx)
-	return m
 }
 
 type Manager struct {
 	downloader Downloader
 	torrentOp  TorrentOperator
-	notifier   notice.Notifier
+	events     *events.Bus
 	config     Config
-
-	stop func()
 }
 
 type Dependency struct {
 	Downloader
 	TorrentOperator
 	Config
-	notice.Notifier
+	Events *events.Bus
 }
 
 type Config struct {
@@ -89,6 +83,9 @@ func (m *Manager) Download(ctx context.Context, req DownloadReq) error {
 	if err != nil {
 		return fmt.Errorf("更新种子保存路径后，获取种子状态失败: %w", err)
 	}
+	if len(statuses) == 0 {
+		return fmt.Errorf("更新种子保存路径后未找到种子状态: %s", req.Hash)
+	}
 	status := statuses[0]
 
 	// 创建种子信息
@@ -99,6 +96,7 @@ func (m *Manager) Download(ctx context.Context, req DownloadReq) error {
 		TaskID:         req.TaskID,
 		Name:           status.Name,
 		RSSGUID:        req.RSSGUID,
+		RSSPublishedAt: req.RSSPublishedAt,
 	}
 
 	// 根据下载状态设置种子状态
@@ -149,6 +147,7 @@ func (m *Manager) addNewTorrent(ctx context.Context, req DownloadReq) error {
 		TaskID:         req.TaskID,
 		Name:           name,
 		RSSGUID:        req.RSSGUID,
+		RSSPublishedAt: req.RSSPublishedAt,
 	}
 
 	// 保存种子信息
@@ -175,6 +174,10 @@ func (m *Manager) GetDownloadStatuses(ctx context.Context, hashes []string) ([]D
 	return m.downloader.GetDownloadStatuses(ctx, hashes)
 }
 
+func (m *Manager) Start(ctx context.Context) {
+	go m.runMonitor(ctx)
+}
+
 // runMonitor 启动监控任务
 func (m *Manager) runMonitor(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
@@ -190,23 +193,12 @@ func (m *Manager) runMonitor(ctx context.Context) {
 	}
 }
 
-// Close 关闭监控任务
-func (m *Manager) Close() {
-	m.stop()
+var downloadStatusTranslate = map[TorrentStatus]struct{}{
+	TorrentStatusDownloading:    {},
+	TorrentStatusDownloadError:  {},
+	TorrentStatusDownloaded:     {},
+	TorrentStatusDownloadPaused: {},
 }
-
-var (
-	downloadStatusTranslate = map[TorrentStatus]struct{}{
-		TorrentStatusDownloading:    {},
-		TorrentStatusDownloadError:  {},
-		TorrentStatusDownloaded:     {},
-		TorrentStatusDownloadPaused: {},
-	}
-	needNoticeStatus = map[TorrentStatus]struct{}{
-		TorrentStatusDownloadError: {},
-		TorrentStatusDownloaded:    {},
-	}
-)
 
 // checkDownloadStatus 检查下载状态并更新数据库
 func (m *Manager) checkDownloadStatus() {
@@ -259,19 +251,14 @@ func (m *Manager) checkDownloadStatus() {
 					FileNames: fileNames,
 				}); err != nil {
 					log.Errorf(ctx, "更新种子状态失败 [%s]: %v", status.Hash, err)
+					return
 				}
-				if _, ok := needNoticeStatus[currentStatus]; ok {
-					if err := m.notifier.NoticeDownloaded(ctx, notice.NoticeDownloadedReq{
-						RSSGUID:     torrent.RSSGUID,
-						TorrentName: torrent.Name,
-						Failed:      currentStatus == TorrentStatusDownloadError,
-						FailDetail:  statusDetail,
-						Cost:        status.Cost,
-						Size:        status.Size,
-					}); err != nil {
-						log.Errorf(ctx, "通知种子状态失败 [%s-%s]: %v", status.Hash, torrent.Name, err)
-					}
-				}
+				m.events.TorrentDownloadStatusChanged.Publish(ctx, events.TorrentDownloadStatusChanged{
+					Hash: torrent.Hash, TorrentName: torrent.Name, RSSGUID: torrent.RSSGUID,
+					PreviousStatus: torrent.Status, Status: currentStatus,
+					PreviousDetail: torrent.StatusDetail, Detail: statusDetail,
+					Cost: status.Cost, Size: status.Size,
+				})
 			}
 		}(status)
 	}
@@ -286,6 +273,48 @@ func (m *Manager) DeleteTorrent(ctx context.Context, hash string) error {
 		return fmt.Errorf("删除种子文件失败: %w", err)
 	}
 	return m.torrentOp.Delete(ctx, hash)
+}
+
+// DeleteTorrentOrCleanup 删除下载任务。如果任务已不存在，确认已知旧文件都已消失后清理记录。
+func (m *Manager) DeleteTorrentOrCleanup(ctx context.Context, torrent Torrent) error {
+	statuses, err := m.GetDownloadStatuses(ctx, []string{torrent.Hash})
+	if err != nil {
+		return fmt.Errorf("查询下载器种子状态失败: %w", err)
+	}
+	if len(statuses) > 0 {
+		if err := m.DeleteTorrent(ctx, torrent.Hash); err != nil {
+			return fmt.Errorf("通过下载器删除种子失败: %w", err)
+		}
+		return nil
+	}
+
+	if err := ensureAbsentTorrentFilesGone(torrent); err != nil {
+		return err
+	}
+	if err := m.torrentOp.Delete(ctx, torrent.Hash); err != nil {
+		return fmt.Errorf("删除种子记录失败: %w", err)
+	}
+	return nil
+}
+
+func ensureAbsentTorrentFilesGone(torrent Torrent) error {
+	if torrent.Path == "" {
+		return nil
+	}
+	for _, fileName := range torrent.FileNames {
+		if fileName == "" {
+			continue
+		}
+		filePath := filepath.Join(torrent.Path, fileName)
+		_, err := os.Lstat(filePath)
+		if err == nil {
+			return errors.New("种子已不在下载器中但旧路径仍存在文件，无法确认归属，已停止自动删除")
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("检查旧路径文件状态失败(%s): %w", filePath, err)
+		}
+	}
+	return nil
 }
 
 func (m *Manager) Reload(config interface{}) error {
