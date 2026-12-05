@@ -2672,7 +2672,7 @@ export default function SettingsCenter() {
 
                       <div className="flex items-center justify-between">
                         <Label htmlFor="notice-version-updated" className="flex-1">
-                          版本升级
+                          版本更新
                         </Label>
                         <Switch
                           id="notice-version-updated"
