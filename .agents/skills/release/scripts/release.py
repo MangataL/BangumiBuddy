@@ -47,7 +47,7 @@ class SemVer:
     def parse(cls, value: str) -> "SemVer":
         if not isinstance(value, str):
             raise ReleaseError(f"version must be a string, got {type(value).__name__}")
-        match = SEMVER_RE.match(value)
+        match = SEMVER_RE.fullmatch(value)
         if not match:
             raise ReleaseError(
                 f"invalid canonical semver {value!r}; expected format like 'v1.2.6' or 'v1.2.6-rc.1'"
@@ -624,6 +624,9 @@ def cmd_submit(args: argparse.Namespace) -> int:
     root = repo_root()
     entry = read_entry_input(args.entry)
     version = entry["version"]
+    target_version = SemVer.parse(version)
+    if target_version.pre or target_version.build:
+        raise ReleaseError("release PRs require a stable vX.Y.Z version")
     branch = f"release/{version}"
     base_branch = base_branch_name(args.base)
 
@@ -639,7 +642,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
 
     if version in existing_tags:
         raise ReleaseError(f"version {version} already exists as a git tag on origin")
-    if latest_tag is not None and SemVer.parse(version).compare(latest_tag) <= 0:
+    if latest_tag is not None and target_version.compare(latest_tag) <= 0:
         raise ReleaseError(
             f"version {version} must be strictly higher than latest tag {latest_tag.raw}"
         )

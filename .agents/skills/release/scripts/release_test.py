@@ -52,7 +52,7 @@ class SemVerTests(unittest.TestCase):
         )
 
     def test_invalid_semver_rejected(self) -> None:
-        for bad in ("1.2.6", "v1.2", "v01.2.6", "v1.2.6-01", "v1.2.6-", ""):
+        for bad in ("1.2.6", "v1.2", "v01.2.6", "v1.2.6-01", "v1.2.6-", "v1.2.6\n", ""):
             with self.subTest(bad=bad):
                 with self.assertRaises(release.ReleaseError):
                     release.SemVer.parse(bad)

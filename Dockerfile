@@ -1,10 +1,10 @@
 # 前端构建
-FROM node:20-alpine AS frontend-builder
+FROM node:22-alpine AS frontend-builder
 
 WORKDIR /app
 COPY webui/ ./
-RUN npm install -g pnpm && \
-    pnpm install && \
+RUN npm install -g pnpm@10.7.0 && \
+    pnpm install --frozen-lockfile && \
     pnpm build && \
     rm -rf node_modules
 
