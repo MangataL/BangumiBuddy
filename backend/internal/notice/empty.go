@@ -34,3 +34,7 @@ func (e *Empty) NoticeTaskTransferred(ctx context.Context, req NoticeTaskTransfe
 func (e *Empty) NoticeWashed(ctx context.Context, req NoticeWashedReq) error {
 	return ErrNofierNotSet
 }
+
+func (n *Empty) NoticeVersionUpdated(ctx context.Context, req VersionUpdate) error {
+	return ErrNofierNotSet
+}

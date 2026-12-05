@@ -249,6 +249,7 @@ export default function SettingsCenter() {
       downloaded: false,
       transferred: true,
       washed: true,
+      versionUpdated: true,
       error: true,
     },
   });
@@ -2608,6 +2609,7 @@ export default function SettingsCenter() {
                             <p>下载完成: 当下载任务完成时通知</p>
                             <p>转移媒体库: 当文件成功转移到媒体库时通知</p>
                             <p>自动洗版: 当自动洗版执行清理或出错时通知</p>
+                            <p>版本升级后发送本次更新摘要</p>
                             <p>异常通知: 当系统发生错误时通知</p>
                           </HybridTooltipContent>
                         </HybridTooltip>
@@ -2664,6 +2666,19 @@ export default function SettingsCenter() {
                           checked={noticeConfig.noticePoints.washed}
                           onCheckedChange={(checked) =>
                             updateNoticePoints("washed", checked)
+                          }
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between">
+                        <Label htmlFor="notice-version-updated" className="flex-1">
+                          版本升级
+                        </Label>
+                        <Switch
+                          id="notice-version-updated"
+                          checked={noticeConfig.noticePoints.versionUpdated}
+                          onCheckedChange={(checked) =>
+                            updateNoticePoints("versionUpdated", checked)
                           }
                         />
                       </div>

@@ -251,7 +251,7 @@ func main() {
 	conf.RegisterReloadable(viper.ComponentNameTMDB, metaParser)
 
 	noticeConfig := mustLoad(ctx, "get notice config", conf.GetNoticeConfig)
-	noticeAdapter := noticeadapter.NewAdapter(noticeConfig, networkManager)
+	noticeAdapter := noticeadapter.NewAdapter(noticeConfig, networkManager, upgrades.DiscardPendingNotice)
 	conf.RegisterReloadable(viper.ComponentNameNotice, noticeAdapter)
 
 	downloaderConfig := mustLoad(ctx, "get downloader config", conf.GetDownloaderConfig)
@@ -401,9 +401,10 @@ func main() {
 		r.Any(mcprouter.Path, gin.WrapH(http.NotFoundHandler()))
 	}
 
-	if err := upgrades.RecordStartup(); err != nil {
+	if err := upgrades.RecordStartup(noticeConfig.VersionUpdatesEnabled()); err != nil {
 		log.Fatalf(ctx, "record running version failed %s", err)
 	}
+	go upgrades.DeliverPendingNotice(ctx, noticeAdapter.NoticeVersionUpdated)
 	if err := http.Serve(listener, handler); err != nil {
 		log.Fatalf(ctx, "run server failed %s", err)
 	}

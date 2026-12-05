@@ -240,3 +240,7 @@ func (n *notifier) NoticeWashed(ctx context.Context, req notice.NoticeWashedReq)
 	}
 	return nil
 }
+
+func (n *notifier) NoticeVersionUpdated(ctx context.Context, req notice.VersionUpdate) error {
+	return n.sendNotification(req.Title, req.Body)
+}

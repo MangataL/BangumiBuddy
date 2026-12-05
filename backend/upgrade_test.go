@@ -37,7 +37,7 @@ func TestUpgradeEndpointsAndLegacySchedule(t *testing.T) {
 	require.NoError(t, db.Exec("CREATE TABLE torrents (id INTEGER PRIMARY KEY)").Error)
 	upgrades, err := upgrade.Prepare(db)
 	require.NoError(t, err)
-	require.NoError(t, upgrades.RecordStartup())
+	require.NoError(t, upgrades.RecordStartup(true))
 	authenticator := auth.New(auth.Dependencies{Config: conf, Cipher: pbkdf2.NewCipher(), TokenOperator: jwt.NewTokenOperator()})
 	engine := gin.New()
 	registerRoutes(engine, ginrouter.New(ginrouter.Dependency{ConfigRepo: conf, Upgrade: upgrades, Authenticator: authenticator}))

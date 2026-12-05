@@ -115,6 +115,7 @@ func instanceSections() []instanceSection {
 				field("subscriptionUpdated", "subscription_updated", "boolean", "订阅更新通知"),
 				field("downloaded", "downloaded", "boolean", "下载完成通知"),
 				field("transferred", "transferred", "boolean", "转移完成通知"),
+				field("versionUpdated", "version_updated", "boolean", "版本升级通知"),
 				field("washed", "washed", "boolean", "洗版完成通知"),
 				field("error", "error", "boolean", "错误通知")),
 		}, nil, nil),

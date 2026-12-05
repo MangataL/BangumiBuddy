@@ -107,6 +107,7 @@ function mockSettingsAPI(overrides?: {
       downloaded: true,
       transferred: true,
       washed: true,
+      versionUpdated: true,
       error: true,
     },
   };
@@ -773,6 +774,9 @@ describe("自动洗版设置与手动洗版弹窗", () => {
     });
     expect(washedSwitch.getAttribute("aria-checked")).toBe("true");
 
+    const versionSwitch = screen.getByRole("switch", { name: "版本升级" });
+    expect(versionSwitch.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(versionSwitch);
     fireEvent.click(washedSwitch);
     expect(washedSwitch.getAttribute("aria-checked")).toBe("false");
 
@@ -802,6 +806,7 @@ describe("自动洗版设置与手动洗版弹窗", () => {
         downloaded: false,
         transferred: true,
         washed: false,
+        versionUpdated: false,
         error: true,
       },
     });
@@ -817,6 +822,7 @@ describe("自动洗版设置与手动洗版弹窗", () => {
           downloaded: false,
           transferred: true,
           washed: false,
+          versionUpdated: false,
           error: true,
         }),
       })
@@ -852,6 +858,7 @@ describe("自动洗版设置与手动洗版弹窗", () => {
       downloaded: false,
       transferred: true,
       washed: true,
+      versionUpdated: true,
       error: true,
     });
 

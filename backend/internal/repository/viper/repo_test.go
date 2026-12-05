@@ -167,6 +167,17 @@ scraper:
 	require.NoError(t, err)
 	require.NotNil(t, noticeCfg.NoticePoints.Washed)
 	assert.True(t, *noticeCfg.NoticePoints.Washed)
+	require.NotNil(t, noticeCfg.NoticePoints.VersionUpdated)
+	assert.True(t, *noticeCfg.NoticePoints.VersionUpdated)
+	disabled := false
+	noticeCfg.NoticePoints.VersionUpdated = &disabled
+	require.NoError(t, repo.SetNoticeConfig(&noticeCfg))
+	reopened, err := NewRepo(tmpFile)
+	require.NoError(t, err)
+	noticeCfg, err = reopened.GetNoticeConfig()
+	require.NoError(t, err)
+	require.NotNil(t, noticeCfg.NoticePoints.VersionUpdated)
+	assert.False(t, *noticeCfg.NoticePoints.VersionUpdated)
 }
 
 func TestRepo_ScraperCheckCron(t *testing.T) {

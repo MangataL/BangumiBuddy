@@ -296,3 +296,11 @@ func (t *notifier) NoticeWashed(ctx context.Context, req notice.NoticeWashedReq)
 	}
 	return nil
 }
+
+func (n *notifier) NoticeVersionUpdated(ctx context.Context, req notice.VersionUpdate) error {
+	if err := n.init(); err != nil {
+		return err
+	}
+	_, err := n.bot.Send(tgbotapi.NewMessage(n.cfg.ChatID, req.Title+"\n"+req.Body))
+	return err
+}

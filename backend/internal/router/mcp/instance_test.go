@@ -103,6 +103,9 @@ scraper:
 			require.NotContains(t, string(payload), sensitive)
 		}
 		switch section {
+		case "notice":
+			points := envelope["settings"].(map[string]any)["noticePoints"].(map[string]any)
+			require.Equal(t, true, points["versionUpdated"])
 		case "download.downloader":
 			got := envelope["settings"].(map[string]any)["qbittorrent"]
 			require.Equal(t, map[string]any{"host": "https://qb.example:8080", "username": "qb-user"}, got)
@@ -118,6 +121,7 @@ scraper:
 		section  string
 		settings map[string]any
 	}{
+		{"notice", map[string]any{"noticePoints": map[string]any{"versionUpdated": false}}},
 		{"notice", map[string]any{"bark": map[string]any{"autoSave": false}}},
 		{"notice", map[string]any{"telegram": map[string]any{"chatID": int64(9007199254740993)}}},
 		{"tmdb", map[string]any{"alternateURL": true}},
@@ -150,6 +154,8 @@ scraper:
 	require.Equal(t, "telegram-secret", n.Telegram.Token)
 	require.Equal(t, "smtp-secret", n.Email.Password)
 	require.Equal(t, "https://bark.example/bark-secret", n.Bark.ServerPath)
+	require.NotNil(t, n.NoticePoints.VersionUpdated)
+	require.False(t, *n.NoticePoints.VersionUpdated)
 	require.NotNil(t, n.Bark.AutoSave)
 	require.False(t, *n.Bark.AutoSave)
 	tmdbConfig, err := disk.GetTMDBConfig()
