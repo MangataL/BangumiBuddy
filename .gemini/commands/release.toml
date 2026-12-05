@@ -1,0 +1,6 @@
+description = "整理 BangumiBuddy 版本说明并创建或更新发布 PR"
+prompt = """
+用户已手动调用 /release。按以下仓库流程执行，调用参数为 {{args}}。
+
+@{.agents/skills/release/SKILL.md}
+"""
