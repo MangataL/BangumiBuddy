@@ -1,5 +1,6 @@
 """Publish the tested archives from one merged release PR."""
 
+import argparse
 import json
 import re
 import subprocess
@@ -119,6 +120,15 @@ def publish(version, revision, artifacts, store, image=IMAGE):
 
 
 if __name__ == "__main__":
-    version, revision, archives = sys.argv[1:]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("version")
+    parser.add_argument("revision")
+    parser.add_argument("archives", type=Path)
+    parser.add_argument("--verify-only", action="store_true", help="Assemble the local index without publishing")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
-        publish(version, revision, Path(archives), f"ocidir://{temp}/images")
+        store = f"ocidir://{temp}/images"
+        if args.verify_only:
+            print(assemble(args.archives, store, args.version, args.revision))
+        else:
+            publish(args.version, args.revision, args.archives, store)
