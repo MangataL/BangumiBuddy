@@ -148,6 +148,8 @@ type MagnetTask struct {
 	DownloadStatusDetail string                   `json:"downloadStatusDetail"`
 	DownloadSpeed        int64                    `json:"downloadSpeed"`
 	Progress             float64                  `json:"progress"`
+	MediaCandidates      []string                 `json:"mediaCandidates,omitempty"`
+	TransferableFiles    []string                 `json:"transferableFiles,omitempty"`
 }
 
 type ListMagnetTasksReq struct {

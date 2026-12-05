@@ -32,6 +32,10 @@ func (e *Empty) GetTorrentFileNames(ctx context.Context, hash string) ([]string,
 	return nil, ErrDownloaderNotSet
 }
 
+func (e *Empty) GetCompletedTorrentFileNames(ctx context.Context, hash string) ([]string, error) {
+	return nil, ErrDownloaderNotSet
+}
+
 // SetTorrentFilePriorities implements Downloader.
 func (e *Empty) SetTorrentFilePriorities(ctx context.Context, hash string, files []TorrentFileSelection) error {
 	return ErrDownloaderNotSet

@@ -1,10 +1,15 @@
 package magnet
 
 import (
+	"io/fs"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/MangataL/BangumiBuddy/internal/downloader"
 	"github.com/MangataL/BangumiBuddy/internal/types"
+	"github.com/MangataL/BangumiBuddy/pkg/errs"
+	"github.com/MangataL/BangumiBuddy/pkg/utils"
 )
 
 // ParseTorrentRsp 解析种子响应
@@ -30,6 +35,58 @@ type TorrentFile struct {
 	Download bool             `json:"download"`
 	LinkFile string           `json:"linkFile"`
 	Meta     *TorrentFileMeta `json:"meta,omitempty"` // 文件级别元数据，为空时使用任务级别
+}
+
+// IsMediaCandidate 判断种子中的相对路径是否可标记为入库视频。
+func IsMediaCandidate(name string) bool {
+	return utils.IsMediaFile(name) && fs.ValidPath(name) && filepath.IsLocal(name) && !strings.ContainsRune(name, '\x00')
+}
+
+func (f TorrentFile) MediaType(defaultType downloader.DownloadType) downloader.DownloadType {
+	if f.Meta != nil {
+		return f.Meta.MediaType
+	}
+	return defaultType
+}
+
+func (f *TorrentFile) NormalizeMedia() {
+	if !IsMediaCandidate(f.FileName) {
+		f.Media = false
+		f.LinkFile = ""
+	}
+}
+
+// TransferableFiles 按下载清单顺序返回已勾选的主视频，每个文件只出现一次。
+func (t Task) TransferableFiles(torrent downloader.Torrent) ([]TorrentFile, error) {
+	if t.TaskID == "" || t.TaskID != torrent.TaskID || torrent.SubscriptionID != "" || t.Torrent.Hash != torrent.Hash {
+		return nil, errs.NewBadRequest("种子不属于此磁力任务")
+	}
+	if t.Status != TaskStatusInitSuccess {
+		return nil, errs.NewBadRequest("请先确认下载任务")
+	}
+	switch torrent.Status {
+	case downloader.TorrentStatusDownloaded, downloader.TorrentStatusTransferred, downloader.TorrentStatusTransferredError:
+	default:
+		return nil, errs.NewBadRequest("请等待下载完成后再转移")
+	}
+	if len(torrent.FileNames) == 0 || torrent.Path == "" {
+		return nil, errs.NewBadRequest("请等待同步下载目录和文件列表后再转移")
+	}
+	selected := make(map[string]TorrentFile, len(t.Torrent.Files))
+	for _, f := range t.Torrent.Files {
+		kind := f.MediaType(t.DownloadType)
+		if (kind == downloader.DownloadTypeTV || kind == downloader.DownloadTypeMovie) && f.Download && f.Media && IsMediaCandidate(f.FileName) {
+			selected[f.FileName] = f
+		}
+	}
+	var files []TorrentFile
+	for _, name := range torrent.FileNames {
+		if f, ok := selected[name]; ok {
+			files = append(files, f)
+			delete(selected, name)
+		}
+	}
+	return files, nil
 }
 
 // TorrentFileMeta 文件级别元数据

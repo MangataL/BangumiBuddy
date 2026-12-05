@@ -28,6 +28,9 @@ type stubDownloader struct {
 func (s *stubDownloader) GetTorrentFileNames(context.Context, string) ([]string, error) {
 	return nil, nil
 }
+func (s *stubDownloader) GetCompletedTorrentFileNames(context.Context, string) ([]string, error) {
+	return nil, nil
+}
 func (s *stubDownloader) GetDownloadStatuses(_ context.Context, hashes []string) ([]DownloadStatus, error) {
 	if s.statusErr != nil {
 		return nil, s.statusErr
@@ -142,6 +145,8 @@ type monitoredDownload struct {
 	stubDownloader
 	report          DownloadStatus
 	beforeFileNames func()
+	completedFiles  []string
+	completedErr    error
 }
 
 func (m *monitoredDownload) ListTorrentsStatus(context.Context) ([]DownloadStatus, error) {
@@ -149,10 +154,14 @@ func (m *monitoredDownload) ListTorrentsStatus(context.Context) ([]DownloadStatu
 }
 
 func (m *monitoredDownload) GetTorrentFileNames(context.Context, string) ([]string, error) {
+	return []string{"ep.mkv", "unselected.mkv"}, nil
+}
+
+func (m *monitoredDownload) GetCompletedTorrentFileNames(context.Context, string) ([]string, error) {
 	if m.beforeFileNames != nil {
 		m.beforeFileNames()
 	}
-	return []string{"ep.mkv"}, nil
+	return m.completedFiles, m.completedErr
 }
 
 func TestMonitorPublishesPersistedStatusChanges(t *testing.T) {
@@ -161,7 +170,10 @@ func TestMonitorPublishesPersistedStatusChanges(t *testing.T) {
 	db, err := gorm.Open(sqlitedriver.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
 	op := NewTorrentOperator(db)
-	dl := &monitoredDownload{report: DownloadStatus{Hash: hash, Size: 12, Cost: time.Minute}}
+	dl := &monitoredDownload{
+		report:         DownloadStatus{Hash: hash, Size: 12, Cost: time.Minute},
+		completedFiles: []string{"ep.mkv"},
+	}
 	bus := &events.Bus{}
 	m := NewManager(Dependency{Downloader: dl, TorrentOperator: op, Events: bus})
 	var changes []events.TorrentDownloadStatusChanged
@@ -207,4 +219,57 @@ func TestMonitorPublishesPersistedStatusChanges(t *testing.T) {
 	m.checkDownloadStatus()
 	require.Len(t, changes, 4)
 	require.Equal(t, TorrentStatusDownloaded, changes[3].Status)
+}
+
+func TestMonitorRequiresCompletedSelectedFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		completedFiles []string
+		completedErr   error
+		wantStatus     TorrentStatus
+		wantFiles      []string
+		wantEvents     int
+	}{
+		{
+			name: "only completed selected files are saved", completedFiles: []string{"ep.mkv"},
+			wantStatus: TorrentStatusDownloaded, wantFiles: []string{"ep.mkv"}, wantEvents: 1,
+		},
+		{
+			name: "selected file incomplete", completedErr: errors.New("selected file is 50% complete"),
+			wantStatus: TorrentStatusDownloading,
+		},
+		{
+			name: "empty completed file list", completedFiles: []string{},
+			wantStatus: TorrentStatusDownloading,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const hash = "episode"
+			ctx := t.Context()
+			db, err := gorm.Open(sqlitedriver.Open(":memory:"), &gorm.Config{})
+			require.NoError(t, err)
+			op := NewTorrentOperator(db)
+			require.NoError(t, op.Save(ctx, Torrent{Hash: hash, Status: TorrentStatusDownloading}))
+			dl := &monitoredDownload{
+				report:         DownloadStatus{Hash: hash, Status: TorrentStatusDownloaded},
+				completedFiles: tc.completedFiles,
+				completedErr:   tc.completedErr,
+			}
+			bus := &events.Bus{}
+			eventCount := 0
+			bus.TorrentDownloadStatusChanged.Subscribe(func(context.Context, events.TorrentDownloadStatusChanged) error {
+				eventCount++
+				return nil
+			})
+			m := NewManager(Dependency{Downloader: dl, TorrentOperator: op, Events: bus})
+
+			m.checkDownloadStatus()
+
+			row, err := op.Get(ctx, hash)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantStatus, row.Status)
+			assert.ElementsMatch(t, tc.wantFiles, row.FileNames)
+			assert.Equal(t, tc.wantEvents, eventCount)
+		})
+	}
 }

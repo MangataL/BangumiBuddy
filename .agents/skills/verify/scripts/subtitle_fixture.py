@@ -153,7 +153,7 @@ class Boundaries(BaseHTTPRequestHandler):
             "/api/v2/torrents/info": [torrent] if self.server.added else [],
             "/api/v2/torrents/properties": torrent,
             "/api/v2/torrents/files": [
-                {"index": i, "name": n, "size": 50, "priority": 1}
+                {"index": i, "name": n, "size": 50, "priority": 1, "progress": 1 if self.server.started else 0}
                 for i, n in enumerate((VIDEO, SIDECAR, SECOND))
             ],
             "/api/v2/app/webapiVersion": "2.11.0",

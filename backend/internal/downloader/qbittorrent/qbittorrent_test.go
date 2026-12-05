@@ -2,16 +2,110 @@ package qbittorrent
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 
 	"github.com/autobrr/go-qbittorrent"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 
 	"github.com/MangataL/BangumiBuddy/internal/downloader"
 )
+
+func TestAdoptCompletedTorrentInventory(t *testing.T) {
+	const selected = `[{"name":"episode.mkv","priority":1,"progress":1},{"name":"episode.srt","priority":6,"progress":1},{"name":"skipped.mkv","priority":0,"progress":0}]`
+	for _, tc := range []struct {
+		name         string
+		state        string
+		previous     downloader.TorrentStatus
+		saved        []string
+		files        string
+		wantStatus   downloader.TorrentStatus
+		wantFiles    []string
+		wantRequests int32
+		wantErr      bool
+	}{
+		{name: "new", files: selected, wantStatus: downloader.TorrentStatusDownloaded, wantFiles: []string{"episode.mkv", "episode.srt"}, wantRequests: 1},
+		{name: "empty saved inventory", previous: downloader.TorrentStatusDownloading, files: selected, wantStatus: downloader.TorrentStatusDownloaded, wantFiles: []string{"episode.mkv", "episode.srt"}, wantRequests: 1},
+		{name: "saved inventory", previous: downloader.TorrentStatusDownloading, saved: []string{"saved.mkv"}, wantStatus: downloader.TorrentStatusDownloaded, wantFiles: []string{"saved.mkv"}},
+		{name: "transferred", previous: downloader.TorrentStatusTransferred, saved: []string{"saved.mkv"}, wantStatus: downloader.TorrentStatusTransferred, wantFiles: []string{"saved.mkv"}},
+		{name: "downloading", state: "downloading", wantStatus: downloader.TorrentStatusDownloading},
+		{name: "finishes during move", state: "finishing", wantStatus: downloader.TorrentStatusDownloading},
+		{name: "empty response", files: "[]", wantRequests: 1, wantErr: true},
+		{name: "request error", wantRequests: 1, wantErr: true},
+		{name: "existing row on request error", previous: downloader.TorrentStatusDownloading, wantStatus: downloader.TorrentStatusDownloading, wantRequests: 1, wantErr: true},
+		{name: "all skipped", files: `[{"name":"skipped.mkv","priority":0,"progress":1}]`, wantRequests: 1, wantErr: true},
+		{name: "selected file still downloading", files: `[{"name":"episode.mkv","priority":1,"progress":1},{"name":"other.mkv","priority":1,"progress":0.5}]`, wantRequests: 1, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "tasks.db")))
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = sqlDB.Close() })
+			op := downloader.NewTorrentOperator(db)
+			if tc.previous != "" {
+				require.NoError(t, op.Save(ctx, downloader.Torrent{Hash: "h", Status: tc.previous, FileNames: tc.saved}))
+			}
+			var fileRequests, moves atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v2/torrents/tags":
+					fmt.Fprint(w, `["BangumiBuddy"]`)
+				case "/api/v2/torrents/setLocation":
+					moves.Add(1)
+					w.WriteHeader(http.StatusOK)
+				case "/api/v2/torrents/addTags":
+					w.WriteHeader(http.StatusOK)
+				case "/api/v2/torrents/info":
+					if tc.state == "downloading" || (tc.state == "finishing" && moves.Load() == 0) {
+						fmt.Fprint(w, `[{"hash":"h","state":"downloading","amount_left":12}]`)
+					} else {
+						fmt.Fprint(w, `[{"hash":"h","state":"uploading","amount_left":0}]`)
+					}
+				case "/api/v2/torrents/files":
+					fileRequests.Add(1)
+					if tc.files == "" {
+						http.Error(w, "files unavailable", http.StatusServiceUnavailable)
+					} else {
+						fmt.Fprint(w, tc.files)
+					}
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(server.Close)
+			manager := downloader.NewManager(downloader.Dependency{Downloader: NewQBittorrent(Config{Host: server.URL}), TorrentOperator: op})
+			err = manager.Download(ctx, downloader.DownloadReq{Hash: "h", TaskID: "adopt"})
+			if tc.wantErr {
+				require.Error(t, err)
+				require.Zero(t, moves.Load())
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.wantRequests, fileRequests.Load())
+			row, err := op.Get(ctx, "h")
+			if tc.wantStatus == "" {
+				require.ErrorIs(t, err, downloader.ErrTorrentNotFound)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tc.wantStatus, row.Status)
+				require.Equal(t, tc.wantFiles, row.FileNames)
+				if tc.wantErr {
+					require.Empty(t, row.TaskID)
+				} else {
+					require.Equal(t, "adopt", row.TaskID)
+				}
+			}
+		})
+	}
+}
 
 func TestInitLogsInOnlyOnce(t *testing.T) {
 	var loginCount atomic.Int32

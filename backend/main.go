@@ -176,6 +176,7 @@ func registerRoutes(r *gin.Engine, router *ginrouter.Router) {
 	apisRouter.GET("/magnets", router.ListMagnetTasks)
 	apisRouter.GET("/magnets/:id", router.GetMagnetTask)
 	apisRouter.PUT("/magnet/init/:id", router.InitMagnetTask)
+	apisRouter.POST("/magnets/:id/transfer", router.TransferMagnetFiles)
 	apisRouter.PUT("/magnets/:id", router.UpdateMagnetTask)
 	apisRouter.DELETE("/magnets/:id", router.DeleteMagnetTask)
 	apisRouter.POST("/magnets/:id/subtitles", router.AddSubtitles)

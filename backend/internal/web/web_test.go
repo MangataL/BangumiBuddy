@@ -2,6 +2,9 @@ package web
 
 import (
 	"context"
+
+	"github.com/MangataL/BangumiBuddy/internal/downloader"
+	"github.com/MangataL/BangumiBuddy/internal/magnet"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,6 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
+	"github.com/MangataL/BangumiBuddy/internal/transfer"
+	"github.com/pkg/errors"
 )
 
 func TestListBangumisGroupsSubscriptionsByNameAndSeason(t *testing.T) {
@@ -195,4 +200,79 @@ func TestWeb_ListDirs(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMagnetDownloadCompletionProgress(t *testing.T) {
+	for _, status := range []downloader.TorrentStatus{downloader.TorrentStatusDownloading, downloader.TorrentStatusDownloaded} {
+		t.Run(string(status), func(t *testing.T) {
+			ctx := t.Context()
+			ctrl := gomock.NewController(t)
+			torrents := downloader.NewMockTorrentOperator(ctrl)
+			client := downloader.NewMockInterface(ctrl)
+			torrents.EXPECT().Get(ctx, "hash").Return(downloader.Torrent{Hash: "hash", Status: status}, nil)
+			client.EXPECT().GetDownloadStatuses(ctx, []string{"hash"}).Return([]downloader.DownloadStatus{
+				{Status: downloader.TorrentStatusDownloaded, Progress: 1},
+			}, nil)
+			w := Web{torrentOperator: torrents, downloader: client}
+			task, err := w.getMagnetTask(ctx, magnet.Task{Status: magnet.TaskStatusInitSuccess, Torrent: magnet.Torrent{Hash: "hash"}})
+			require.NoError(t, err)
+			assert.Equal(t, downloader.TorrentStatusDownloaded, task.DownloadStatus)
+			assert.Equal(t, 1.0, task.Progress)
+		})
+	}
+}
+
+func TestRecentUpdatesEmptyPageSkipsSubscriptionLookup(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	torrents := downloader.NewMockTorrentOperator(ctrl)
+	torrents.EXPECT().List(gomock.Any(), gomock.Any()).Return([]downloader.Torrent{}, 7, nil)
+	w := New(Dependency{TorrentOperator: torrents, Subscriber: subscriber.NewMockInterface(ctrl)})
+	page, err := w.ListRecentUpdatedTorrents(t.Context(), ListRecentUpdatedTorrentsReq{Page: 2, PageSize: 10})
+	require.NoError(t, err)
+	require.Equal(t, 7, page.Total)
+	require.Equal(t, []RecentUpdatedTorrent{}, page.Torrents)
+}
+
+type stubTransferLookup struct {
+	transfer.Interface
+	files map[string]string
+}
+
+func (s stubTransferLookup) GetTransferFile(_ context.Context, filePath string) (string, error) {
+	if dst, ok := s.files[filePath]; ok {
+		return dst, nil
+	}
+	return "", errors.WithMessage(transfer.ErrFileTransferredNotFound, "获取转移文件失败")
+}
+
+func TestFillLinkFileClearsStaleLinkWhenRecordMissing(t *testing.T) {
+	ctx := t.Context()
+	ctrl := gomock.NewController(t)
+	torrents := downloader.NewMockTorrentOperator(ctrl)
+	torrents.EXPECT().Get(ctx, "hash").Return(downloader.Torrent{
+		Hash: "hash", TaskID: "task-1", Path: "/downloads",
+		Status: downloader.TorrentStatusTransferred, FileNames: []string{"ep1.mkv", "ep2.mkv"},
+	}, nil)
+
+	w := &Web{
+		torrentOperator: torrents,
+		transfer: stubTransferLookup{files: map[string]string{
+			filepath.Join("/downloads", "ep2.mkv"): "/library/S01E01.mkv",
+		}},
+	}
+	got, err := w.fillLinkFile(ctx, MagnetTask{
+		Task: magnet.Task{
+			TaskID: "task-1", Status: magnet.TaskStatusInitSuccess, DownloadType: downloader.DownloadTypeTV,
+			Torrent: magnet.Torrent{
+				Hash: "hash",
+				Files: []magnet.TorrentFile{
+					{FileName: "ep1.mkv", Media: true, Download: true, LinkFile: "/library/S01E01.mkv"},
+					{FileName: "ep2.mkv", Media: true, Download: true},
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, got.Torrent.Files[0].LinkFile)
+	assert.Equal(t, "/library/S01E01.mkv", got.Torrent.Files[1].LinkFile)
 }

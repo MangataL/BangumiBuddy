@@ -6,7 +6,7 @@ import {
   CircleX,
   UserRoundCheck,
 } from "lucide-react";
-import { TaskStatusSet, DownloadTask } from "@/api/magnet";
+import { TaskStatusSet, type DownloadTask, type TorrentFile } from "@/api/magnet";
 import { torrentCanTransfer } from "@/utils/util";
 import { renderDownloadStatus } from "@/utils/status";
 
@@ -65,3 +65,23 @@ export const canTransfer = (task: DownloadTask) => {
     torrentCanTransfer(task.downloadStatus)
   );
 };
+
+export function hasFileEdits(files: TorrentFile[], saved: TorrentFile[]) {
+  if (files === saved) return false;
+  if (files.length !== saved.length) return true;
+  return files.some((file, i) => {
+    const original = saved[i];
+    if (file === original) return false;
+    return (
+      file.fileName !== original.fileName ||
+      file.download !== original.download ||
+      file.media !== original.media ||
+      file.season !== original.season ||
+      file.episode !== original.episode ||
+      file.meta?.tmdbID !== original.meta?.tmdbID ||
+      file.meta?.mediaType !== original.meta?.mediaType ||
+      file.meta?.chineseName !== original.meta?.chineseName ||
+      file.meta?.year !== original.meta?.year
+    );
+  });
+}

@@ -280,18 +280,18 @@ func (w *Web) subscriptionTransfers(ctx context.Context, id string) (map[string]
 }
 
 func (w *Web) torrentPreview(ctx context.Context, bangumi subscriber.Bangumi, torrent downloader.Torrent, transferred map[string]transfer.FileTransferred) (bool, EpisodePreview) {
-	mediaFiles := w.mediaFiles(ctx, torrent)
+	mediaFiles := w.mediaFileNames(ctx, torrent)
 	if len(mediaFiles) > 1 {
 		return true, EpisodePreview{}
 	}
 	if len(mediaFiles) == 1 {
-		path := mediaFiles[0]
+		path := filepath.Join(torrent.Path, mediaFiles[0])
 		return false, w.episodePreview(ctx, bangumi, path, transferred[path])
 	}
 	return false, EpisodePreview{}
 }
 
-func (w *Web) mediaFiles(ctx context.Context, torrent downloader.Torrent) []string {
+func (w *Web) mediaFileNames(ctx context.Context, torrent downloader.Torrent) []string {
 	names := torrent.FileNames
 	if len(names) == 0 && (torrent.Status.IsDownloading() || torrent.Status == downloader.TorrentStatusDownloaded) {
 		// 下载完成前，文件清单可能只在下载器里。
@@ -305,22 +305,29 @@ func (w *Web) mediaFiles(ctx context.Context, torrent downloader.Torrent) []stri
 	var media []string
 	for _, name := range names {
 		if utils.IsMediaFile(name) {
-			media = append(media, filepath.Join(torrent.Path, name))
+			media = append(media, name)
 		}
 	}
 	return media
 }
 
 func (w *Web) episodePreview(ctx context.Context, bangumi subscriber.Bangumi, path string, record transfer.FileTransferred) EpisodePreview {
-	preview := EpisodePreview{TransferredEpisode: record.SubscriptionEpisode()}
+	return EpisodePreview{SeasonEpisode: w.previewSeasonEpisode(ctx, bangumi, path), TransferredEpisode: record.SubscriptionEpisode()}
+}
+
+func (w *Web) previewSeasonEpisode(ctx context.Context, bangumi subscriber.Bangumi, path string) *transfer.SeasonEpisode {
 	bf, err := w.bfParser.Parse(ctx, filepath.Base(path),
 		bangumifile.WithEpisodeLocation(bangumi.EpisodeLocation),
 		bangumifile.WithEpisodeOffset(bangumi.EpisodeOffset),
 	)
-	if err == nil {
-		preview.SeasonEpisode = &transfer.SeasonEpisode{Season: bangumi.Season, Episode: bf.Episode}
+	if err != nil {
+		return nil
 	}
-	return preview
+	return &transfer.SeasonEpisode{Season: bangumi.Season, Episode: bf.Episode}
+}
+
+func (w *Web) TransferMagnetFiles(ctx context.Context, taskID string, req transfer.MagnetTransferReq) (transfer.MagnetTransferResult, error) {
+	return w.transfer.TransferMagnetFiles(context.WithoutCancel(ctx), taskID, req)
 }
 
 func (w *Web) TransferTorrent(ctx context.Context, hash string) error {
@@ -335,14 +342,7 @@ func (w *Web) DeleteTorrent(ctx context.Context, req DeleteTorrentReq) error {
 	}
 	for _, name := range torrent.FileNames {
 		filePath := filepath.Join(torrent.Path, name)
-		transferFile, err := w.transfer.GetTransferFile(ctx, filePath)
-		if err != nil {
-			if errors.Is(errors.Unwrap(err), transfer.ErrFileTransferredNotFound) {
-				continue
-			}
-			return err
-		}
-		if err := w.transfer.DeleteTransferFile(ctx, transferFile); err != nil {
+		if err := w.transfer.DeleteByOriginFile(ctx, filePath); err != nil {
 			return fmt.Errorf("删除转移文件失败: %w", err)
 		}
 	}
@@ -406,9 +406,10 @@ func (w *Web) GetBangumiTorrentFiles(ctx context.Context, hash string) ([]File, 
 	if err != nil {
 		return nil, err
 	}
-	mediaFiles := w.mediaFiles(ctx, torrent)
+	mediaFiles := w.mediaFileNames(ctx, torrent)
 	files := make([]File, 0, len(mediaFiles))
-	for _, path := range mediaFiles {
+	for _, name := range mediaFiles {
+		path := filepath.Join(torrent.Path, name)
 		record := transferred[path]
 		files = append(files, File{
 			FileName: path, LinkName: record.NewFile,
@@ -445,6 +446,9 @@ func (w *Web) ListRecentUpdatedTorrents(ctx context.Context, req ListRecentUpdat
 	})
 	if err != nil {
 		return ListRecentUpdatedTorrentsResp{}, err
+	}
+	if len(torrents) == 0 {
+		return ListRecentUpdatedTorrentsResp{Total: total, Torrents: []RecentUpdatedTorrent{}}, nil
 	}
 	subscriptionIDSet := make(map[string]struct{})
 	for _, t := range torrents {
@@ -583,11 +587,22 @@ func (w *Web) fillLinkFile(ctx context.Context, mt MagnetTask) (MagnetTask, erro
 	if err != nil {
 		return MagnetTask{}, err
 	}
+
+	// 尚未确认或完成下载的任务仍可编辑文件，两种状态都没有可转移文件。
+	available, _ := mt.Task.TransferableFiles(torrent)
+	for _, file := range available {
+		mt.TransferableFiles = append(mt.TransferableFiles, file.FileName)
+	}
 	for i, file := range mt.Torrent.Files {
+		if !magnet.IsMediaCandidate(file.FileName) {
+			continue
+		}
+		mt.MediaCandidates = append(mt.MediaCandidates, file.FileName)
 		if file.Media && file.Download {
 			linkFile, err := w.transfer.GetTransferFile(ctx, filepath.Join(torrent.Path, file.FileName))
 			if err != nil {
-				if errors.Is(errors.Unwrap(err), transfer.ErrFileTransferredNotFound) {
+				if errors.Is(err, transfer.ErrFileTransferredNotFound) {
+					mt.Torrent.Files[i].LinkFile = ""
 					continue
 				}
 				return MagnetTask{}, err
@@ -615,6 +630,25 @@ func (w *Web) DeleteMagnetTask(ctx context.Context, taskID string, deleteFiles b
 			}
 		}
 	} else {
+		torrents, _, err := w.torrentOperator.List(ctx, downloader.TorrentFilter{
+			TaskID: taskID,
+		})
+		if err != nil {
+			return err
+		}
+		var originFiles []string
+		for _, t := range torrents {
+			for _, name := range t.FileNames {
+				originFiles = append(originFiles, filepath.Join(t.Path, name))
+			}
+		}
+		if len(originFiles) > 0 {
+			if err := w.transfer.DeleteTransferCache(ctx, transfer.DeleteFileTransferredReq{
+				OriginFiles: originFiles,
+			}); err != nil {
+				return err
+			}
+		}
 		if err := w.torrentOperator.DeleteByTaskID(ctx, taskID); err != nil {
 			return err
 		}

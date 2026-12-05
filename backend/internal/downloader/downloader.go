@@ -45,6 +45,7 @@ type Config struct {
 
 type Downloader interface {
 	GetTorrentFileNames(ctx context.Context, hash string) ([]string, error)
+	GetCompletedTorrentFileNames(ctx context.Context, hash string) ([]string, error)
 	GetDownloadStatuses(ctx context.Context, hashes []string) ([]DownloadStatus, error)
 	AddTorrent(ctx context.Context, torrentLink, savePath, stopCondition string) error
 	SetLocation(ctx context.Context, hash, savePath string) error
@@ -57,6 +58,17 @@ type Downloader interface {
 
 func (m *Manager) GetTorrentFileNames(ctx context.Context, hash string) ([]string, error) {
 	return m.downloader.GetTorrentFileNames(ctx, hash)
+}
+
+func (m *Manager) completedTorrentFileNames(ctx context.Context, hash string) ([]string, error) {
+	fileNames, err := m.downloader.GetCompletedTorrentFileNames(ctx, hash)
+	if err != nil {
+		return nil, fmt.Errorf("获取已下载文件清单失败: %w", err)
+	}
+	if len(fileNames) == 0 {
+		return nil, errors.New("下载器尚未返回已下载文件")
+	}
+	return fileNames, nil
 }
 
 func (m *Manager) SetTorrentFilePriorities(ctx context.Context, hash string, files []TorrentFileSelection) error {
@@ -74,6 +86,21 @@ func (m *Manager) Download(ctx context.Context, req DownloadReq) error {
 	if len(statuses) == 0 {
 		return m.addNewTorrent(ctx, req)
 	}
+	var fileNames []string
+	if statuses[0].Status == TorrentStatusDownloaded {
+		saved, err := m.torrentOp.Get(ctx, req.Hash)
+		if err != nil && !errors.Is(err, ErrTorrentNotFound) {
+			return fmt.Errorf("读取已有种子清单失败: %w", err)
+		}
+		fileNames = saved.FileNames
+		if len(fileNames) == 0 {
+			fileNames, err = m.completedTorrentFileNames(ctx, req.Hash)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
 	savePath := m.getSavePath(req.SavePath, req.DownloadType)
 	if err := m.downloader.SetLocation(ctx, req.Hash, savePath); err != nil {
 		return fmt.Errorf("更新种子保存路径失败: %w", err)
@@ -95,12 +122,17 @@ func (m *Manager) Download(ctx context.Context, req DownloadReq) error {
 		SubscriptionID: req.SubscriptionID,
 		TaskID:         req.TaskID,
 		Name:           status.Name,
+		FileNames:      fileNames,
 		RSSGUID:        req.RSSGUID,
 		RSSPublishedAt: req.RSSPublishedAt,
 	}
 
 	// 根据下载状态设置种子状态
 	torrent.Status = status.Status
+	if status.Status == TorrentStatusDownloaded && len(fileNames) == 0 {
+		// 移动期间刚刚完成，交给下一轮下载状态同步同时保存清单和完成状态。
+		torrent.Status = TorrentStatusDownloading
+	}
 	if status.Status == TorrentStatusDownloadError {
 		torrent.StatusDetail = status.Error
 	}
@@ -241,9 +273,9 @@ func (m *Manager) checkDownloadStatus() {
 				(currentStatus == TorrentStatusDownloadError && torrent.StatusDetail != statusDetail) {
 				var fileNames []string
 				if currentStatus == TorrentStatusDownloaded {
-					fileNames, err = m.downloader.GetTorrentFileNames(ctx, torrent.Hash)
+					fileNames, err = m.completedTorrentFileNames(ctx, torrent.Hash)
 					if err != nil {
-						log.Errorf(ctx, "获取种子文件名失败 [%s]: %v", status.Hash, err)
+						log.Errorf(ctx, "确认种子下载完成失败 [%s]: %v", status.Hash, err)
 						return
 					}
 				}

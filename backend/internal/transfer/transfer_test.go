@@ -520,67 +520,149 @@ func TestTransfer_getFontPath(t *testing.T) {
 	}
 }
 
-func TestTransfer_checkPriority(t *testing.T) {
-	type args struct {
-		newFilePriority newFilePriority
-	}
-	testCases := []struct {
-		name string
-		args args
-	}{
-	{
-			name: "when new file has higher priority then keep nfo only",
-			args: args{
-				newFilePriority: newFilePriority{
-					newFileID: "new-file-id",
-					fileName:  "new-file.mkv",
-					priority:  2,
-				},
-			},
-		},
-	}
+func TestTransfer_PriorityTakeoverKeepsMetadataAndCleansOldCompanions(t *testing.T) {
+	sourceDir, libDir := t.TempDir(), t.TempDir()
+	newSrc := filepath.Join(sourceDir, "new-file.mp4")
+	require.NoError(t, os.WriteFile(newSrc, []byte("new-video"), 0644))
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			tempDir := t.TempDir()
-			basePath := filepath.Join(tempDir, "episode")
-			oldMediaFile := basePath + ".mkv"
-			oldSubtitleFile := basePath + ".ass"
-			oldNFOFile := basePath + ".nfo"
-			require.NoError(t, os.WriteFile(oldMediaFile, []byte("video"), 0644))
-			require.NoError(t, os.WriteFile(oldSubtitleFile, []byte("subtitle"), 0644))
-			require.NoError(t, os.WriteFile(oldNFOFile, []byte("nfo"), 0644))
+	basePath := filepath.Join(libDir, "episode")
+	oldMediaFile := basePath + ".mkv"
+	oldSubtitleFile := basePath + ".ass"
+	oldNFOFile := basePath + ".nfo"
+	oldThumbFile := basePath + "-thumb.jpg"
+	require.NoError(t, os.WriteFile(oldMediaFile, []byte("old-video"), 0644))
+	require.NoError(t, os.WriteFile(oldSubtitleFile, []byte("old-subtitle"), 0644))
+	require.NoError(t, os.WriteFile(oldNFOFile, []byte("nfo"), 0644))
+	require.NoError(t, os.WriteFile(oldThumbFile, []byte("thumb"), 0644))
 
-			ctrl := gomock.NewController(t)
-			t.Cleanup(ctrl.Finish)
+	ctrl := gomock.NewController(t)
+	t.Cleanup(ctrl.Finish)
 
-			mockSubscriber := subscriber.NewMockInterface(ctrl)
-			mockSubscriber.EXPECT().Get(gomock.Any(), "sub-1").Return(subscriber.Bangumi{Priority: 1}, nil)
+	mockSubscriber := subscriber.NewMockInterface(ctrl)
+	mockSubscriber.EXPECT().Get(gomock.Any(), "sub-1").Return(subscriber.Bangumi{Priority: 1}, nil)
 
-			mockTransferRepo := NewMockTransferFilesRepo(ctrl)
-			mockTransferRepo.EXPECT().Get(gomock.Any(), GetFileTransferredReq{
-				NewFileID: tc.args.newFilePriority.newFileID,
-			}).Return(FileTransferred{
-					SubscriptionID: "sub-1",
-					NewFile:        oldMediaFile,
-					NewFileID:      tc.args.newFilePriority.newFileID,
-			}, nil)
-			mockTransferRepo.EXPECT().Del(gomock.Any(), DeleteFileTransferredReq{
-				NewFile: oldMediaFile,
-			}).Return(nil)
+	mockTransferRepo := NewMockTransferFilesRepo(ctrl)
+	mockTransferRepo.EXPECT().Get(gomock.Any(), GetFileTransferredReq{OriginFile: newSrc}).Return(FileTransferred{}, ErrFileTransferredNotFound)
+	mockTransferRepo.EXPECT().Get(gomock.Any(), GetFileTransferredReq{NewFileID: "Show/1/1"}).Return(FileTransferred{
+		OriginFile:     filepath.Join(sourceDir, "old-file.mkv"),
+		SubscriptionID: "sub-1",
+		NewFile:        oldMediaFile,
+		NewFileID:      "Show/1/1",
+	}, nil)
+	mockTransferRepo.EXPECT().Get(gomock.Any(), GetFileTransferredReq{NewFile: basePath + ".mp4"}).Return(FileTransferred{}, ErrFileTransferredNotFound)
+	mockTransferRepo.EXPECT().Set(gomock.Any(), gomock.Any()).Return(nil)
 
-			transfer := &Transfer{
-				subscriber:    mockSubscriber,
-				transferFiles: mockTransferRepo,
-			}
+	RegisterFileTransfer(t.Name(), taskTestLink{})
+	tr := NewTransfer(Dependency{
+		Config:        Config{TransferType: t.Name()},
+		Subscriber:    mockSubscriber,
+		TransferFiles: mockTransferRepo,
+	})
 
-			shouldTransfer, err := transfer.checkPriority(context.Background(), tc.args.newFilePriority)
+	_, dst, outcome, err := tr.reconcileOneMedia(
+		context.Background(),
+		Meta{FileName: "new-file.mp4", FilePath: newSrc, SubscriptionID: "sub-2", ChineseName: "Show", Season: 1},
+		basePath,
+		"Show/1/1",
+		2,
+		false,
+	)
 
-			require.NoError(t, err)
-			assert.True(t, shouldTransfer)
-			assert.NoFileExists(t, oldMediaFile)
-			assert.NoFileExists(t, oldSubtitleFile)
-			assert.FileExists(t, oldNFOFile)
-		})
-	}
+	require.NoError(t, err)
+	assert.Equal(t, reconcileTransferred, outcome)
+	assert.Equal(t, basePath+".mp4", dst)
+	assert.FileExists(t, basePath+".mp4")
+	assert.NoFileExists(t, oldMediaFile)
+	assert.NoFileExists(t, oldSubtitleFile)
+	assert.FileExists(t, oldNFOFile)
+	assert.FileExists(t, oldThumbFile)
+}
+
+func TestCleanupUnownedOldPathSkipsReclaimedOwner(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	libDir := t.TempDir()
+	oldMedia := filepath.Join(libDir, "Show S01E01.mkv")
+	oldNFO := filepath.Join(libDir, "Show S01E01.nfo")
+	oldSub := filepath.Join(libDir, "Show S01E01.zh.ass")
+	require.NoError(t, os.WriteFile(oldMedia, []byte("reclaimed"), 0644))
+	require.NoError(t, os.WriteFile(oldNFO, []byte("nfo"), 0644))
+	require.NoError(t, os.WriteFile(oldSub, []byte("sub"), 0644))
+
+	mockTransferRepo := NewMockTransferFilesRepo(ctrl)
+	// 模拟释放新目标锁后、清理旧路径前，另一个并发任务已重新认领 oldMedia。
+	mockTransferRepo.EXPECT().Get(gomock.Any(), GetFileTransferredReq{NewFile: oldMedia}).Return(FileTransferred{
+		OriginFile: "/dl/new-owner.mkv",
+		NewFile:    oldMedia,
+	}, nil)
+
+	tr := NewTransfer(Dependency{TransferFiles: mockTransferRepo})
+	tr.cleanupUnownedOldPath(context.Background(), oldMedia, map[string]struct{}{})
+
+	assert.FileExists(t, oldMedia)
+	assert.FileExists(t, oldNFO)
+	assert.FileExists(t, oldSub)
+}
+
+func TestCleanupUnownedOldPathPreservesCompanionsWhenAnotherVideoRemains(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	libDir := t.TempDir()
+	oldMedia := filepath.Join(libDir, "Show S01E01.mkv")
+	otherMedia := filepath.Join(libDir, "Show S01E01.mp4")
+	sharedSub := filepath.Join(libDir, "Show S01E01.zh.ass")
+	sharedNFO := filepath.Join(libDir, "Show S01E01.nfo")
+	require.NoError(t, os.WriteFile(oldMedia, []byte("old"), 0644))
+	require.NoError(t, os.WriteFile(otherMedia, []byte("other"), 0644))
+	require.NoError(t, os.WriteFile(sharedSub, []byte("sub"), 0644))
+	require.NoError(t, os.WriteFile(sharedNFO, []byte("nfo"), 0644))
+
+	mockTransferRepo := NewMockTransferFilesRepo(ctrl)
+	mockTransferRepo.EXPECT().Get(gomock.Any(), GetFileTransferredReq{NewFile: oldMedia}).Return(FileTransferred{}, ErrFileTransferredNotFound)
+
+	tr := NewTransfer(Dependency{TransferFiles: mockTransferRepo})
+	tr.cleanupUnownedOldPath(context.Background(), oldMedia, map[string]struct{}{})
+
+	assert.NoFileExists(t, oldMedia)
+	assert.FileExists(t, otherMedia)
+	assert.FileExists(t, sharedSub)
+	assert.FileExists(t, sharedNFO)
+}
+
+func TestDeleteByOriginFileRetriesWhenNewFileChangesBeforeLock(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	libDir := t.TempDir()
+	oldMedia := filepath.Join(libDir, "Show S01E01.mkv")
+	newMedia := filepath.Join(libDir, "Show S01E02.mkv")
+	newNFO := filepath.Join(libDir, "Show S01E02.nfo")
+	require.NoError(t, os.WriteFile(oldMedia, []byte("ep1"), 0644))
+	require.NoError(t, os.WriteFile(newMedia, []byte("ep2"), 0644))
+	require.NoError(t, os.WriteFile(newNFO, []byte("ep2-nfo"), 0644))
+
+	origin := filepath.Clean("/dl/ep.mkv")
+	mockTransferRepo := NewMockTransferFilesRepo(ctrl)
+	gomock.InOrder(
+		// 第一次无锁预读看到旧路径 oldMedia；
+		mockTransferRepo.EXPECT().Get(gomock.Any(), GetFileTransferredReq{OriginFile: origin}).Return(FileTransferred{
+			OriginFile: origin, NewFile: oldMedia,
+		}, nil),
+		// 加 oldKey 锁后二次读取发现并发迁到了 newMedia，触发释放 oldKey 并重试；
+		mockTransferRepo.EXPECT().Get(gomock.Any(), GetFileTransferredReq{OriginFile: origin}).Return(FileTransferred{
+			OriginFile: origin, NewFile: newMedia,
+		}, nil),
+		// 第二轮无锁预读看到 newMedia；
+		mockTransferRepo.EXPECT().Get(gomock.Any(), GetFileTransferredReq{OriginFile: origin}).Return(FileTransferred{
+			OriginFile: origin, NewFile: newMedia,
+		}, nil),
+		// 加 newKey 锁后二次读取一致，删除 newMedia 并清库。
+		mockTransferRepo.EXPECT().Get(gomock.Any(), GetFileTransferredReq{OriginFile: origin}).Return(FileTransferred{
+			OriginFile: origin, NewFile: newMedia,
+		}, nil),
+		mockTransferRepo.EXPECT().Del(gomock.Any(), DeleteFileTransferredReq{OriginFile: origin}).Return(nil),
+	)
+
+	tr := NewTransfer(Dependency{TransferFiles: mockTransferRepo})
+	require.NoError(t, tr.DeleteByOriginFile(context.Background(), origin))
+
+	assert.FileExists(t, oldMedia)
+	assert.NoFileExists(t, newMedia)
+	assert.NoFileExists(t, newNFO)
 }

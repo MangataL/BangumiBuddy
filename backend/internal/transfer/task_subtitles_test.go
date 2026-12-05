@@ -44,9 +44,11 @@ func TestGenerateSubsetWhenCompanionExists(t *testing.T) {
 			media := []taskMedia{{meta: Meta{FilePath: filepath.Join(root, tc.stem+".mkv")}}}
 			require.Empty(t, prepareTaskSubtitles(ctx, root, media, subsetter))
 			RegisterFileTransfer(t.Name(), taskTestLink{})
-			tr := Transfer{config: Config{EnableSubtitleSubset: true, TransferType: t.Name()}, fontSubsetter: subsetter}
-			_, err := tr.transferRelatedFiles(ctx, media[0].meta, filepath.Join(library, "S01E01"))
+			tr := NewTransfer(Dependency{Config: Config{EnableSubtitleSubset: true, TransferType: t.Name()}, FontOperator: subsetter})
+			stage := newStageTracker()
+			_, err := tr.transferRelatedFiles(ctx, media[0].meta, filepath.Join(library, "S01E01"), stage)
 			require.NoError(t, err)
+			stage.commit(ctx)
 			data, err := os.ReadFile(filepath.Join(library, "S01E01.subset"+tc.suffix))
 			require.NoError(t, err)
 			require.Contains(t, string(data), "Dialogue: Default,A")
@@ -54,6 +56,10 @@ func TestGenerateSubsetWhenCompanionExists(t *testing.T) {
 			require.NotEqual(t, tc.companion, string(data))
 		})
 	}
+}
+
+func (m taskManagerStub) ListTasks(context.Context, magnet.ListTasksReq) ([]magnet.Task, int, error) {
+	return []magnet.Task{m.task}, 1, nil
 }
 
 func (m taskManagerStub) GetTask(context.Context, string) (magnet.Task, error) { return m.task, nil }
@@ -94,8 +100,8 @@ func TestMagnetTaskMissingFonts(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(fontDir, "font.ttf"), font, 0600))
 			global := ass.NewFontMetaSet(fontDir, ass.NewMemoryRepository())
 			require.NoError(t, global.Init(ctx, false))
-			torrent := downloader.Torrent{Path: root, Hash: "task", FileNames: []string{"03.mkv", "01.mkv", "02.mkv", "skip.mkv"}}
-			task := magnet.Task{DownloadType: downloader.DownloadTypeTV}
+			torrent := downloader.Torrent{Path: root, Hash: "task", TaskID: "task", Status: downloader.TorrentStatusDownloaded, FileNames: []string{"03.mkv", "01.mkv", "02.mkv", "skip.mkv"}}
+			task := magnet.Task{TaskID: "task", Status: magnet.TaskStatusInitSuccess, Torrent: magnet.Torrent{Hash: torrent.Hash}, DownloadType: downloader.DownloadTypeTV}
 			for i, n := range torrent.FileNames {
 				task.Torrent.Files = append(task.Torrent.Files, magnet.TorrentFile{FileName: n, Episode: i + 1, Media: true, Download: n != "skip.mkv"})
 			}
@@ -106,13 +112,13 @@ func TestMagnetTaskMissingFonts(t *testing.T) {
 			wantStatus := downloader.TorrentStatusTransferredError
 			if mode != "strict" {
 				wantStatus = downloader.TorrentStatusTransferred
-				registry.EXPECT().Get(gomock.Any(), gomock.Any()).Return(FileTransferred{}, ErrFileTransferredNotFound).Times(3)
 				successes := 3
 				if mode == "partial" {
 					successes = 2
 					wantStatus = downloader.TorrentStatusTransferredError
 					require.NoError(t, os.Remove(filepath.Join(root, "02.mkv")))
 				}
+				registry.EXPECT().Get(gomock.Any(), gomock.Any()).Return(FileTransferred{}, ErrFileTransferredNotFound).AnyTimes()
 				registry.EXPECT().Set(gomock.Any(), gomock.Any()).Return(nil).Times(successes)
 			}
 			var detail string
@@ -129,11 +135,14 @@ func TestMagnetTaskMissingFonts(t *testing.T) {
 				return nil
 			})
 			RegisterFileTransfer(t.Name(), taskTestLink{})
-			tr := &Transfer{
-				config:        Config{EnableSubtitleSubset: mode != "disabled", IgnoreSubsetError: mode == "ignore" || mode == "partial", TransferType: t.Name(), TVPath: library, MoviePath: library, TVFormat: "{origin_name}", MovieFormat: "{origin_name}"},
-				fontSubsetter: ass.NewSubsetter(global, ass.FontSubsetterConfig{GenerateNewFile: true}),
-				magnetManager: taskManagerStub{task: task}, events: bus, transferFiles: registry, torrentOperator: operator,
-			}
+			tr := NewTransfer(Dependency{
+				Config:          Config{EnableSubtitleSubset: mode != "disabled", IgnoreSubsetError: mode == "ignore" || mode == "partial", TransferType: t.Name(), TVPath: library, MoviePath: library, TVFormat: "{origin_name}", MovieFormat: "{origin_name}"},
+				FontOperator:    ass.NewSubsetter(global, ass.FontSubsetterConfig{GenerateNewFile: true}),
+				MagnetManager:   taskManagerStub{task: task},
+				Events:          bus,
+				TransferFiles:   registry,
+				TorrentOperator: operator,
+			})
 			err = tr.transferTorrent(ctx, torrent, true)
 			require.Len(t, results, 1)
 			contents, readErr := os.ReadDir(library)
@@ -187,4 +196,80 @@ func TestMagnetTaskMissingFonts(t *testing.T) {
 			require.NotContains(t, detail, "Unselected")
 		})
 	}
+}
+
+func TestSingleMagnetFileReturnsMissingFontWarning(t *testing.T) {
+	ctx := t.Context()
+	root, library := t.TempDir(), t.TempDir()
+	const assText = "[V4+ Styles]\nFormat: Name, Fontname, Bold, Italic\nStyle: Default,Missing Face,0,0\n[Events]\nFormat: Style, Text\nDialogue: Default,A"
+	for _, name := range []string{"01.mkv", "02.mkv"} {
+		require.NoError(t, os.WriteFile(filepath.Join(root, name), []byte(name), 0600))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(root, "01.ass"), []byte(assText), 0600))
+	global := ass.NewFontMetaSet("../../pkg/subtitle/ass/testdata", ass.NewMemoryRepository())
+	require.NoError(t, global.Init(ctx, false))
+	task := magnet.Task{TaskID: "task", Status: magnet.TaskStatusInitSuccess, DownloadType: downloader.DownloadTypeTV,
+		Torrent: magnet.Torrent{Hash: "hash", Files: []magnet.TorrentFile{
+			{FileName: "01.mkv", Download: true, Media: true}, {FileName: "02.mkv", Download: true, Media: true},
+		}},
+	}
+	ctrl := gomock.NewController(t)
+	torrents := downloader.NewMockTorrentOperator(ctrl)
+	torrents.EXPECT().Get(ctx, "hash").Return(downloader.Torrent{Hash: "hash", TaskID: "task", Status: downloader.TorrentStatusDownloaded, Path: root, FileNames: []string{"01.mkv", "02.mkv"}}, nil)
+	records := NewMockTransferFilesRepo(ctrl)
+	records.EXPECT().Get(ctx, gomock.Any()).Return(FileTransferred{}, ErrFileTransferredNotFound).AnyTimes()
+	records.EXPECT().Set(ctx, gomock.Any()).Return(nil)
+	RegisterFileTransfer(t.Name(), taskTestLink{})
+	tr := NewTransfer(Dependency{Config: Config{EnableSubtitleSubset: true, IgnoreSubsetError: true, TransferType: t.Name(), TVPath: library, TVFormat: "{origin_name}"}, MagnetManager: taskManagerStub{task}, TorrentOperator: torrents, TransferFiles: records, Events: &events.Bus{}, FontOperator: ass.NewSubsetter(global, ass.FontSubsetterConfig{})})
+	files, err := tr.TransferMagnetFiles(ctx, "task", MagnetTransferReq{FileNames: []string{"01.mkv"}})
+	require.NoError(t, err)
+	require.Contains(t, files.Warning, "Missing Face")
+	require.Equal(t, []string{"01.mkv"}, files.Succeeded)
+	require.Empty(t, files.Failed)
+	require.FileExists(t, filepath.Join(library, "01.ass"))
+	require.NoFileExists(t, filepath.Join(library, "02.mkv"))
+}
+
+func TestAutomaticMagnetRetrySkipsCurrentFilesAndRestoresMissingTarget(t *testing.T) {
+	ctx := t.Context()
+	source, library := t.TempDir(), t.TempDir()
+	name := "video.mkv"
+	origin, dest := filepath.Join(source, name), filepath.Join(library, name)
+	require.NoError(t, os.WriteFile(origin, []byte("video"), 0644))
+	torrent := downloader.Torrent{Hash: "hash", TaskID: "task", Status: downloader.TorrentStatusTransferredError,
+		Path: source, FileNames: []string{name, name, "extra.webm"}}
+	task := magnet.Task{TaskID: "task", Status: magnet.TaskStatusInitSuccess, DownloadType: downloader.DownloadTypeTV,
+		Torrent: magnet.Torrent{Hash: "hash", Files: []magnet.TorrentFile{{FileName: name, Media: true, Download: true}, {FileName: "extra.webm", Media: true, Download: true}}}}
+	ctrl := gomock.NewController(t)
+	torrents := downloader.NewMockTorrentOperator(ctrl)
+	torrents.EXPECT().List(ctx, gomock.Any()).Return([]downloader.Torrent{torrent}, 1, nil).Times(2)
+	torrents.EXPECT().Get(ctx, "hash").Return(torrent, nil).Times(2)
+	torrents.EXPECT().SetTorrentStatus(ctx, "hash", downloader.TorrentStatusTransferred, "", gomock.Any()).Return(nil).Times(2)
+	records := NewMockTransferFilesRepo(ctrl)
+	record := FileTransferred{OriginFile: origin, NewFile: dest}
+	records.EXPECT().Get(ctx, GetFileTransferredReq{OriginFile: origin}).Return(record, nil).AnyTimes()
+	records.EXPECT().Get(ctx, GetFileTransferredReq{NewFile: dest}).Return(record, nil).AnyTimes()
+	records.EXPECT().Set(ctx, gomock.Any()).Return(nil).Times(1)
+	RegisterFileTransfer(t.Name(), taskTestLink{})
+	bus := &events.Bus{}
+	var processed []events.MagnetTaskTransferProcessed
+	bus.MagnetTaskTransferProcessed.Subscribe(func(_ context.Context, event events.MagnetTaskTransferProcessed) error {
+		processed = append(processed, event)
+		return nil
+	})
+	tr := NewTransfer(Dependency{Config: Config{TransferType: t.Name(), TVPath: library, TVFormat: "{origin_name}"}, MagnetManager: taskManagerStub{task}, TorrentOperator: torrents, TransferFiles: records, Events: bus})
+
+	require.NoError(t, os.Link(origin, dest))
+	tr.transferDownloaded(ctx)
+	require.Len(t, processed, 1)
+	require.NoError(t, processed[0].Err)
+	require.Empty(t, processed[0].Transferred)
+	require.NoError(t, os.Remove(dest))
+	tr.transferDownloaded(ctx)
+	require.Len(t, processed, 2)
+	require.NoError(t, processed[1].Err)
+	require.Equal(t, map[string]string{origin: dest}, processed[1].Transferred)
+	got, err := os.ReadFile(dest)
+	require.NoError(t, err)
+	require.Equal(t, "video", string(got))
 }

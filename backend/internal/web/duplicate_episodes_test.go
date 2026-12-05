@@ -17,11 +17,12 @@ import (
 )
 
 type stubTransfer struct {
+	transfer.Interface
 	files []transfer.FileTransferred
 }
 
 func (s *stubTransfer) Transfer(context.Context, string) error { return nil }
-func (s *stubTransfer) DeleteTransferFile(context.Context, string) error {
+func (s *stubTransfer) DeleteByOriginFile(context.Context, string) error {
 	return nil
 }
 func (s *stubTransfer) GetTransferFile(context.Context, string) (string, error) {
@@ -237,9 +238,9 @@ func TestGetBangumiEpisodes(t *testing.T) {
 				{
 					Hash:           "a-ep3",
 					SubscriptionID: "sub-a",
-					Name:           "[A] Frieren - 03.mkv",
+					Name:           "[A] Frieren 01-12",
 					Path:           "/dl/a",
-					FileNames:      []string{"[A] Frieren - 03.mkv"},
+					FileNames:      []string{"[A] Frieren - 03.mkv", "info.txt"},
 					Status:         downloader.TorrentStatusTransferred,
 					CreatedAt:      t1,
 				},
@@ -267,7 +268,6 @@ func TestGetBangumiEpisodes(t *testing.T) {
 					SubscriptionID: "sub-a",
 					Name:           "[A] Frieren - 05.mkv",
 					Path:           "/dl/a",
-					FileNames:      []string{""},
 					Status:         downloader.TorrentStatusDownloading,
 					CreatedAt:      t2,
 				},
@@ -312,7 +312,9 @@ func TestGetBangumiEpisodes(t *testing.T) {
 		},
 	}
 
-	w := New(Dependency{
+	dl := downloader.NewMockInterface(ctrl)
+	dl.EXPECT().GetTorrentFileNames(gomock.Any(), "a-ep5").Return([]string{"[A] Frieren - 05.mkv"}, nil)
+	w := New(Dependency{Downloader: dl,
 		Subscriber:        subMock,
 		TorrentOperator:   torrentMock,
 		Transfer:          tr,
@@ -341,6 +343,7 @@ func TestGetBangumiEpisodes(t *testing.T) {
 	assert.Equal(t, "字幕组A", ep3.ActiveReleaseGroup)
 	require.Len(t, ep3.Files, 2)
 	assert.Equal(t, "a-ep3", ep3.Files[0].TorrentHash)
+	assert.False(t, ep3.Files[0].Collection)
 	assert.Equal(t, EpisodeFileStatusActive, ep3.Files[0].EffectiveStatus)
 	assert.Equal(t, "/tv/葬送的芙莉莲/Season 1/葬送的芙莉莲 S01E03.mkv", ep3.Files[0].LinkName)
 	assert.Equal(t, "b-ep3", ep3.Files[1].TorrentHash)
@@ -604,7 +607,7 @@ func TestMultiEpisodeFileDuplicateDetectionAndOverview(t *testing.T) {
 		assert.False(t, got[0].HasDuplicateEpisodes)
 	})
 
-	t.Run("GetBangumiTorrents marks multi-episode torrent as duplicated", func(t *testing.T) {
+	t.Run("GetBangumiTorrents uses the primary episode for duplicate detection", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
@@ -625,11 +628,11 @@ func TestMultiEpisodeFileDuplicateDetectionAndOverview(t *testing.T) {
 		got, err := w.GetBangumiTorrents(t.Context(), "sub-a")
 		require.NoError(t, err)
 		require.Len(t, got, 1)
-		assert.True(t, got[0].Duplicated)
+		assert.False(t, got[0].Duplicated)
 		assert.Equal(t, TorrentEffectiveStatusActive, got[0].EffectiveStatus)
 	})
 
-	t.Run("GetBangumiEpisodes lists multi-episode file under both episodes and marks ep2 duplicated", func(t *testing.T) {
+	t.Run("GetBangumiEpisodes lists each file under its primary episode", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
@@ -648,7 +651,7 @@ func TestMultiEpisodeFileDuplicateDetectionAndOverview(t *testing.T) {
 
 		resp, err := w.GetBangumiEpisodes(t.Context(), "sub-a")
 		require.NoError(t, err)
-		assert.Equal(t, 1, resp.DuplicateEpisodeCount)
+		assert.Zero(t, resp.DuplicateEpisodeCount)
 		require.Len(t, resp.Episodes, 2)
 
 		ep1 := resp.Episodes[0]
@@ -657,21 +660,15 @@ func TestMultiEpisodeFileDuplicateDetectionAndOverview(t *testing.T) {
 		require.Len(t, ep1.Files, 1)
 		assert.Equal(t, "a-ep1-2", ep1.Files[0].TorrentHash)
 		assert.Equal(t, "[A] Frieren - 01+02.mkv", ep1.Files[0].FileName)
-		assert.True(t, ep1.Files[0].Collection, "single multi-episode file must set Collection=true on ep1")
+		assert.False(t, ep1.Files[0].Collection)
 
 		ep2 := resp.Episodes[1]
 		assert.Equal(t, 2, ep2.Episode)
-		assert.True(t, ep2.Duplicated)
+		assert.False(t, ep2.Duplicated)
 		assert.Equal(t, "字幕组B", ep2.ActiveReleaseGroup)
-		require.Len(t, ep2.Files, 2)
-		assert.ElementsMatch(t, []string{"a-ep1-2", "b-ep2"}, []string{ep2.Files[0].TorrentHash, ep2.Files[1].TorrentHash})
-		for _, f := range ep2.Files {
-			if f.TorrentHash == "a-ep1-2" {
-				assert.True(t, f.Collection, "single multi-episode file must set Collection=true on ep2")
-			} else {
-				assert.False(t, f.Collection)
-			}
-		}
+		require.Len(t, ep2.Files, 1)
+		assert.Equal(t, "b-ep2", ep2.Files[0].TorrentHash)
+		assert.False(t, ep2.Files[0].Collection)
 	})
 
 	t.Run("GetBangumiEpisodes handles multi-episode file with custom EpisodeLocation", func(t *testing.T) {
@@ -737,7 +734,7 @@ func TestMultiEpisodeFileDuplicateDetectionAndOverview(t *testing.T) {
 
 		resp, err := w.GetBangumiEpisodes(t.Context(), "sub-a")
 		require.NoError(t, err)
-		assert.Equal(t, 1, resp.DuplicateEpisodeCount)
+		assert.Zero(t, resp.DuplicateEpisodeCount)
 		require.Len(t, resp.Episodes, 2)
 
 		ep1 := resp.Episodes[0]
@@ -745,19 +742,13 @@ func TestMultiEpisodeFileDuplicateDetectionAndOverview(t *testing.T) {
 		assert.False(t, ep1.Duplicated)
 		require.Len(t, ep1.Files, 1)
 		assert.Equal(t, "a-custom-1-2", ep1.Files[0].TorrentHash)
-		assert.True(t, ep1.Files[0].Collection)
+		assert.False(t, ep1.Files[0].Collection)
 
 		ep2 := resp.Episodes[1]
 		assert.Equal(t, 2, ep2.Episode)
-		assert.True(t, ep2.Duplicated)
-		require.Len(t, ep2.Files, 2)
-		assert.ElementsMatch(t, []string{"a-custom-1-2", "b-custom-2"}, []string{ep2.Files[0].TorrentHash, ep2.Files[1].TorrentHash})
-		for _, f := range ep2.Files {
-			if f.TorrentHash == "a-custom-1-2" {
-				assert.True(t, f.Collection)
-			} else {
-				assert.False(t, f.Collection)
-			}
-		}
+		assert.False(t, ep2.Duplicated)
+		require.Len(t, ep2.Files, 1)
+		assert.Equal(t, "b-custom-2", ep2.Files[0].TorrentHash)
+		assert.False(t, ep2.Files[0].Collection)
 	})
 }

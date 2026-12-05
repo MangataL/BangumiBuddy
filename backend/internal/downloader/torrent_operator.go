@@ -38,6 +38,8 @@ func (torrentSchema) TableName() string {
 
 const fileNamesSeparator = "|#"
 
+var ErrTorrentNotFound = errors.New("torrent not found")
+
 // ToTorrent 将数据库模型转换为业务模型
 func (m *torrentSchema) ToTorrent() Torrent {
 	var fileNames []string
@@ -132,6 +134,7 @@ func (t *torrentOperator) Save(ctx context.Context, torrent Torrent) error {
 			"name":         model.Name,
 			"bangumi_name": model.BangumiName,
 			"path":         model.Path,
+			"file_names":   gorm.Expr("COALESCE(NULLIF(file_names, ''), excluded.file_names)"),
 			"status": gorm.Expr(`CASE 
 				WHEN status IN (?, ?) THEN status 
 				ELSE ? 
@@ -156,7 +159,7 @@ func (t *torrentOperator) Get(ctx context.Context, hash string) (Torrent, error)
 	err := t.db.WithContext(ctx).Where("hash = ?", hash).First(&model).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return Torrent{}, fmt.Errorf("torrent with hash %s not found", hash)
+			return Torrent{}, fmt.Errorf("%w: %s", ErrTorrentNotFound, hash)
 		}
 		return Torrent{}, err
 	}

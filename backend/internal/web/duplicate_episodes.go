@@ -127,18 +127,17 @@ func (w *Web) findDuplicateEpisodes(ctx context.Context, subByID map[string]subs
 		groupKey := episode.ReleaseGroupKey(sub)
 		parsedFiles, _ := episode.ParseTorrentMediaFiles(ctx, w.bfParser, sub, t)
 		for _, pf := range parsedFiles {
-			for _, ep := range pf.AllEpisodes() {
-				if ep <= 0 || duplicates[ep] {
-					continue
-				}
-				firstGroup, seen := firstGroupByEp[ep]
-				if !seen {
-					firstGroupByEp[ep] = groupKey
-					continue
-				}
-				if firstGroup != groupKey {
-					duplicates[ep] = true
-				}
+			ep := pf.Episode
+			if ep <= 0 || duplicates[ep] {
+				continue
+			}
+			firstGroup, seen := firstGroupByEp[ep]
+			if !seen {
+				firstGroupByEp[ep] = groupKey
+				continue
+			}
+			if firstGroup != groupKey {
+				duplicates[ep] = true
 			}
 		}
 	}
@@ -244,10 +243,8 @@ func resolveParsedFileStatus(
 
 func hasDuplicateParsedEpisode(parsedFiles []episode.ParsedTorrentFile, duplicateEpisodes map[int]bool) bool {
 	for _, pf := range parsedFiles {
-		for _, ep := range pf.AllEpisodes() {
-			if ep > 0 && duplicateEpisodes[ep] {
-				return true
-			}
+		if pf.Episode > 0 && duplicateEpisodes[pf.Episode] {
+			return true
 		}
 	}
 	return false
@@ -370,21 +367,6 @@ func buildReleaseGroupSummary(
 	return releaseGroups, subByID, subIDs
 }
 
-func isTorrentCollection(torrentName string, parsedFiles []episode.ParsedTorrentFile, mediaFileCount int) bool {
-	if episode.IsCollection(torrentName) || mediaFileCount > 1 {
-		return true
-	}
-	epSet := make(map[int]struct{})
-	for _, pf := range parsedFiles {
-		for _, ep := range pf.AllEpisodes() {
-			if ep > 0 {
-				epSet[ep] = struct{}{}
-			}
-		}
-	}
-	return len(epSet) > 1
-}
-
 func addParsedFileToBuckets(
 	sub subscriber.Bangumi,
 	t downloader.Torrent,
@@ -395,39 +377,29 @@ func addParsedFileToBuckets(
 	activeByNewFileID map[string]transfer.FileTransferred,
 	buckets map[int]*episodeBucket,
 ) {
-	seenEp := make(map[int]struct{})
-	for _, ep := range pf.AllEpisodes() {
-		if ep <= 0 {
-			continue
-		}
-		if _, dup := seenEp[ep]; dup {
-			continue
-		}
-		seenEp[ep] = struct{}{}
-
-		bucket := buckets[ep]
-		if bucket == nil {
-			bucket = &episodeBucket{groups: make(map[string]struct{})}
-			buckets[ep] = bucket
-		}
-		bucket.groups[groupKey] = struct{}{}
-
-		effectiveStatus, linkName, _ := resolveFileStatus(sub, t, pf, ep, activeByOrigin, activeByNewFileID)
-		bucket.files = append(bucket.files, EpisodeFile{
-			SubscriptionID:  sub.SubscriptionID,
-			ReleaseGroup:    sub.ReleaseGroup,
-			Priority:        sub.Priority,
-			TorrentHash:     t.Hash,
-			TorrentName:     t.Name,
-			RSSGUID:         t.RSSGUID,
-			Collection:      isCollection,
-			FileName:        pf.FileName,
-			LinkName:        linkName,
-			TorrentStatus:   t.Status,
-			EffectiveStatus: effectiveStatus,
-			CreatedAt:       t.CreatedAt,
-		})
+	ep := pf.Episode
+	bucket := buckets[ep]
+	if bucket == nil {
+		bucket = &episodeBucket{groups: make(map[string]struct{})}
+		buckets[ep] = bucket
 	}
+	bucket.groups[groupKey] = struct{}{}
+
+	effectiveStatus, linkName, _ := resolveFileStatus(sub, t, pf, ep, activeByOrigin, activeByNewFileID)
+	bucket.files = append(bucket.files, EpisodeFile{
+		SubscriptionID:  sub.SubscriptionID,
+		ReleaseGroup:    sub.ReleaseGroup,
+		Priority:        sub.Priority,
+		TorrentHash:     t.Hash,
+		TorrentName:     t.Name,
+		RSSGUID:         t.RSSGUID,
+		Collection:      isCollection,
+		FileName:        pf.FileName,
+		LinkName:        linkName,
+		TorrentStatus:   t.Status,
+		EffectiveStatus: effectiveStatus,
+		CreatedAt:       t.CreatedAt,
+	})
 }
 
 func activeStatusRank(status EpisodeFileStatus) int {
@@ -527,11 +499,16 @@ func (w *Web) GetBangumiEpisodes(ctx context.Context, subscriptionID string) (Ba
 		if !ok {
 			continue
 		}
-		parsedFiles, mediaFileCount := episode.ParseTorrentMediaFiles(ctx, w.bfParser, sub, t)
-		isCollection := isTorrentCollection(t.Name, parsedFiles, mediaFileCount)
+		names := w.mediaFileNames(ctx, t)
 		groupKey := episode.ReleaseGroupKey(sub)
-		for _, pf := range parsedFiles {
-			addParsedFileToBuckets(sub, t, pf, isCollection, groupKey, activeByOrigin, activeByNewFileID, buckets)
+		for _, name := range names {
+			path := filepath.Join(t.Path, name)
+			preview := w.previewSeasonEpisode(ctx, sub, path)
+			if preview == nil || preview.Episode <= 0 {
+				continue
+			}
+			pf := episode.ParsedTorrentFile{FileName: name, OriginPath: path, Episode: preview.Episode}
+			addParsedFileToBuckets(sub, t, pf, len(names) > 1, groupKey, activeByOrigin, activeByNewFileID, buckets)
 		}
 	}
 

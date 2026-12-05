@@ -64,6 +64,8 @@ export interface Task {
 }
 
 export interface DownloadTask {
+  mediaCandidates?: string[];
+  transferableFiles?: string[];
   taskID: string;
   torrent: Torrent;
   magnetLink: string;
@@ -75,6 +77,13 @@ export interface DownloadTask {
   downloadStatusDetail: string;
   downloadSpeed: number;
   progress: number;
+}
+
+export interface MagnetTransferResult {
+  warning?: string;
+  succeeded: string[];
+  skipped: string[];
+  failed: { fileName: string; message: string }[];
 }
 
 export interface AddTaskRequest {
@@ -140,8 +149,8 @@ const magnetAPI = {
   },
 
   // 获取磁力任务
-  getTask: async (taskID: string): Promise<DownloadTask> => {
-    return http.get(`/magnets/${taskID}`);
+  getTask: async (taskID: string, signal?: AbortSignal): Promise<DownloadTask> => {
+    return http.get(`/magnets/${taskID}`, { signal });
   },
 
   // 初始化磁力任务
@@ -161,6 +170,11 @@ const magnetAPI = {
   ) => {
     return http.put<void>(`/magnets/${taskID}`, data);
   },
+
+  transferFiles: (taskID: string, fileNames: string[]) =>
+    http.post<MagnetTransferResult>(`/magnets/${taskID}/transfer`, {
+      fileNames,
+    }),
 
   // 删除磁力任务
   deleteTask: (taskID: string, deleteFiles: boolean = false) => {

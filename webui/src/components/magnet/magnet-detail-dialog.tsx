@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import {
   Loader2,
   Film,
@@ -11,7 +11,6 @@ import {
   FolderTree,
   Download,
   Calendar,
-  ArrowUpFromLine,
   Info,
   Search,
 } from "lucide-react";
@@ -36,10 +35,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
-  Tooltip,
-  TooltipContent,
   TooltipProvider,
-  TooltipTrigger,
 } from "@/components/ui/tooltip";
 import magnetAPI, {
   DownloadTask,
@@ -49,12 +45,17 @@ import magnetAPI, {
   DownloadTypeSet,
 } from "@/api/magnet";
 import { Meta } from "@/api/meta";
-import subscriptionAPI, { TorrentStatusSet } from "@/api/subscription";
+import { TorrentStatusSet } from "@/api/subscription";
 import { useToast } from "@/hooks/useToast";
 import { useMobile } from "@/hooks/useMobile";
 import { extractErrorMessage } from "@/utils/error";
 import { FileTree } from "./file-tree";
-import { renderTypeIcon, getTaskStatus, canTransfer } from "./magnet-utils";
+import {
+  renderTypeIcon,
+  getTaskStatus,
+  canTransfer,
+  hasFileEdits,
+} from "./magnet-utils";
 import { TMDBInput } from "@/components/tmdb";
 import { formatFileSize } from "@/utils/util";
 
@@ -65,7 +66,11 @@ interface MagnetDetailDialogProps {
   onUpdated?: () => void;
 }
 
-export function MagnetDetailDialog({
+export function MagnetDetailDialog(props: MagnetDetailDialogProps) {
+  return <TaskDetail key={props.taskID} {...props} />;
+}
+
+function TaskDetail({
   taskID,
   open,
   onOpenChange,
@@ -74,39 +79,48 @@ export function MagnetDetailDialog({
   const { toast } = useToast();
   const isMobile = useMobile();
   const [task, setTask] = useState<DownloadTask | null>(null);
+  const [savedTask, setSavedTask] = useState<DownloadTask | null>(null);
   const [loading, setLoading] = useState(false);
   const [updating, setUpdating] = useState(false);
   const [transferring, setTransferring] = useState(false);
   const [editedReleaseGroup, setEditedReleaseGroup] = useState("");
   const [editedTmdbID, setEditedTmdbID] = useState(0);
 
+  const detailController = useRef<AbortController | null>(null);
+
   // 获取任务详情
-  const fetchTaskDetail = async () => {
-    if (!taskID) return;
+  const fetchTaskDetail = async (background = false) => {
+    const signal = detailController.current?.signal;
+    if (!taskID || !signal || signal.aborted) return;
 
     try {
-      setLoading(true);
-      const data = await magnetAPI.getTask(taskID);
+      if (!background) setLoading(true);
+      const data = await magnetAPI.getTask(taskID, signal);
+      if (signal.aborted) return;
       setTask(data);
+      setSavedTask(data);
       setEditedReleaseGroup(data.meta.releaseGroup || "");
       setEditedTmdbID(data.meta.tmdbID || 0);
     } catch (error) {
+      if (signal.aborted) return;
       const description = extractErrorMessage(error);
       toast({
         title: "获取任务详情失败",
         description,
         variant: "destructive",
       });
-      onOpenChange(false);
+      if (!background) onOpenChange(false);
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
   };
 
   useEffect(() => {
-    if (open && taskID) {
-      fetchTaskDetail();
-    }
+    if (!open || !taskID) return;
+    const controller = new AbortController();
+    detailController.current = controller;
+    fetchTaskDetail();
+    return () => controller.abort();
   }, [open, taskID]);
 
   // 处理文件变更
@@ -233,27 +247,22 @@ export function MagnetDetailDialog({
     }
   };
 
-  // 转移文件
-  const handleTransfer = async () => {
-    if (!task) return;
+  const unsaved =
+    !!task &&
+    !!savedTask &&
+    (hasFileEdits(task.torrent.files ?? [], savedTask.torrent.files ?? []) ||
+      editedReleaseGroup !== savedTask.meta.releaseGroup ||
+      editedTmdbID !== savedTask.meta.tmdbID);
 
+  const handleTransfer = async (fileNames: string[]) => {
+    if (!task || unsaved || !canTransfer(task))
+      throw new Error("请先保存任务，并等待下载完成");
+    setTransferring(true);
     try {
-      setTransferring(true);
-      await subscriptionAPI.transferTorrent(task.torrent.hash);
-      toast({
-        title: "转移成功",
-        description: "文件转移已完成",
-      });
-    } catch (error) {
-      const description = extractErrorMessage(error);
-      toast({
-        title: "转移失败",
-        description: description,
-        variant: "destructive",
-      });
+      return await magnetAPI.transferFiles(task.taskID, fileNames);
     } finally {
+      await fetchTaskDetail(true);
       onUpdated?.();
-      fetchTaskDetail(); // 刷新详情
       setTransferring(false);
     }
   };
@@ -294,7 +303,12 @@ export function MagnetDetailDialog({
     task?.downloadStatus === TorrentStatusSet.Downloading;
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!transferring && !updating) onOpenChange(next);
+      }}
+    >
       <DialogContent
         className={`${
           isMobile
@@ -318,7 +332,11 @@ export function MagnetDetailDialog({
             <Loader2 className="h-8 w-8 animate-spin text-primary" />
           </div>
         ) : task ? (
-          <div className={isMobile ? "space-y-4" : "space-y-6"}>
+          <div
+            inert={transferring || updating}
+            aria-busy={transferring || updating}
+            className={isMobile ? "space-y-4" : "space-y-6"}
+          >
             {/* 第一部分：基础信息 */}
             <div className={isMobile ? "space-y-3" : "space-y-4"}>
               <h3
@@ -681,40 +699,6 @@ export function MagnetDetailDialog({
                         {status.text}
                       </Badge>
                     </div>
-                    {/* 转移按钮 */}
-                    {task && canTransfer(task) && (
-                      <TooltipProvider>
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <Button
-                              size={isMobile ? "sm" : "sm"}
-                              onClick={handleTransfer}
-                              disabled={updating || transferring}
-                              className={`rounded-lg flex-shrink-0 ${
-                                isMobile ? "text-xs px-2 h-7" : ""
-                              }`}
-                            >
-                              {transferring && (
-                                <Loader2
-                                  className={`animate-spin ${
-                                    isMobile ? "mr-1 h-3 w-3" : "mr-2 h-4 w-4"
-                                  }`}
-                                />
-                              )}
-                              {!transferring && (
-                                <ArrowUpFromLine
-                                  className={
-                                    isMobile ? "mr-1 h-3 w-3" : "mr-2 h-4 w-4"
-                                  }
-                                />
-                              )}
-                              转移文件
-                            </Button>
-                          </TooltipTrigger>
-                          <TooltipContent>转移文件到媒体库</TooltipContent>
-                        </Tooltip>
-                      </TooltipProvider>
-                    )}
                   </div>
                 </CardContent>
               </Card>
@@ -888,7 +872,22 @@ export function MagnetDetailDialog({
                 </div>
               ) : (
                 <FileTree
+                  transferDisabled={
+                    unsaved || transferring || updating || !canTransfer(task)
+                  }
+                  transferHint={
+                    transferring
+                      ? "正在转移…"
+                      : unsaved
+                        ? "请先保存更改再转移"
+                        : !canTransfer(task)
+                          ? "下载完成后可转移"
+                          : ""
+                  }
+                  onTransfer={handleTransfer}
                   files={task.torrent.files || []}
+                  mediaCandidates={task.mediaCandidates ?? []}
+                  transferableFiles={task.transferableFiles ?? []}
                   downloadType={task.downloadType}
                   taskID={task.taskID}
                   onFileChange={handleFileChange}

@@ -100,7 +100,7 @@ func getMediaFileMap(fileNames []string) map[string]bool {
 
 	// 找出所有媒体文件并计算它们的目录深度
 	for _, fileName := range fileNames {
-		if !utils.IsMediaFile(fileName) {
+		if !IsMediaCandidate(fileName) {
 			continue
 		}
 
@@ -551,6 +551,7 @@ func (m *Manager) UpdateTask(ctx context.Context, req UpdateTaskReq) error {
 	// 处理文件级别的元数据
 	for i := range req.Torrent.Files {
 		file := &req.Torrent.Files[i]
+		file.NormalizeMedia()
 		if file.Meta == nil {
 			continue
 		}
@@ -584,7 +585,7 @@ func (m *Manager) UpdateTask(ctx context.Context, req UpdateTaskReq) error {
 	if err != nil {
 		return err
 	}
-	task.Torrent = req.Torrent
+	task.Torrent.Files = req.Torrent.Files
 	if torrentSize != 0 {
 		task.Torrent.Size = torrentSize
 	}

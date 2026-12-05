@@ -94,8 +94,7 @@ func (q *QBittorrent) init() error {
 	return nil
 }
 
-// GetTorrentContents implements downloader.Downloader.
-func (q *QBittorrent) GetTorrentFileNames(ctx context.Context, hash string) ([]string, error) {
+func (q *QBittorrent) torrentFiles(ctx context.Context, hash string) (qbittorrent.TorrentFiles, error) {
 	if err := q.init(); err != nil {
 		return nil, err
 	}
@@ -104,12 +103,37 @@ func (q *QBittorrent) GetTorrentFileNames(ctx context.Context, hash string) ([]s
 		return nil, fmt.Errorf("获取种子文件列表失败: %w", err)
 	}
 
-	fileNames := make([]string, 0, len(*files))
-	for _, file := range *files {
+	return *files, nil
+}
+
+func (q *QBittorrent) GetTorrentFileNames(ctx context.Context, hash string) ([]string, error) {
+	files, err := q.torrentFiles(ctx, hash)
+	if err != nil {
+		return nil, err
+	}
+	fileNames := make([]string, 0, len(files))
+	for _, file := range files {
 		fileNames = append(fileNames, file.Name)
 	}
-
 	return fileNames, nil
+}
+
+func (q *QBittorrent) GetCompletedTorrentFileNames(ctx context.Context, hash string) ([]string, error) {
+	files, err := q.torrentFiles(ctx, hash)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, file := range files {
+		if file.Priority == 0 {
+			continue
+		}
+		if file.Progress < 1 || file.Name == "" {
+			return nil, fmt.Errorf("选中的文件 %q 尚未就绪", file.Name)
+		}
+		names = append(names, file.Name)
+	}
+	return names, nil
 }
 
 // GetDownloadStatuses 实现Downloader接口的GetDownloadStatuses方法

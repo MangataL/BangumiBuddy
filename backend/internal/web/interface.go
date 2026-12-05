@@ -5,10 +5,12 @@ import (
 
 	"github.com/MangataL/BangumiBuddy/internal/discovery"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
+	"github.com/MangataL/BangumiBuddy/internal/transfer"
 )
 
 type Interface interface {
 	ParseDiscoveryCandidateRSS(ctx context.Context, req discovery.CandidateRSSReq) (subscriber.ParseRSSRsp, error)
+	TransferMagnetFiles(ctx context.Context, taskID string, req transfer.MagnetTransferReq) (transfer.MagnetTransferResult, error)
 	TransferTorrent(ctx context.Context, hash string) error
 	ListBangumis(ctx context.Context, req subscriber.ListBangumiReq) ([]BangumiBase, error)
 	GetBangumiTorrents(ctx context.Context, subscriptionID string) ([]Torrent, error)

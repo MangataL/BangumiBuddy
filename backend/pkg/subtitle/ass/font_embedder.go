@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 )
@@ -23,7 +24,7 @@ func (fe *FontEmbedder) EmbedFonts(
 	filePath, outputPath string,
 	fonts map[Font][]byte) (string, error) {
 	if len(fonts) == 0 {
-		return filePath, nil
+		return "", nil
 	}
 
 	// 读取原始字幕文件
@@ -211,20 +212,45 @@ func (fe *FontEmbedder) mergeContent(originalLines []string, fontEmbedLines []st
 	return result
 }
 
-// writeToFile 写入文件
+// writeToFile 原子写入文件
 func (fe *FontEmbedder) writeToFile(filePath string, content []string) error {
-	file, err := os.Create(filePath)
+	dir := filepath.Dir(filePath)
+	if err := os.MkdirAll(dir, 0777); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(filePath)+".bbtmp-*")
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 
-	writer := bufio.NewWriter(file)
+	writer := bufio.NewWriter(tmp)
 	for _, line := range content {
 		if _, err := writer.WriteString(line + "\n"); err != nil {
+			_ = tmp.Close()
 			return err
 		}
 	}
-
-	return writer.Flush()
+	if err := writer.Flush(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, filePath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

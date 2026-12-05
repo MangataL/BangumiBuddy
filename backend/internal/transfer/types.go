@@ -68,9 +68,11 @@ func (f FileTransferred) SubscriptionEpisode() *SeasonEpisode {
 type GetFileTransferredReq struct {
 	OriginFile string
 	NewFileID  string
+	NewFile    string
 }
 
 type ListFileTransferredReq struct {
+	NewFile        string
 	SubscriptionID string
 	BangumiName    string
 	Season         int
@@ -78,6 +80,7 @@ type ListFileTransferredReq struct {
 
 type DeleteFileTransferredReq struct {
 	OriginFile     string
+	OriginFiles    []string
 	NewFile        string
 	NewFileID      string
 	SubscriptionID string

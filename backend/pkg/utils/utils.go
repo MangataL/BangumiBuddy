@@ -36,6 +36,17 @@ var fontExtensions = map[string]struct{}{
 	".otc": {},
 }
 
+var audioExtensions = map[string]struct{}{
+	".aac":  {},
+	".ac3":  {},
+	".dts":  {},
+	".flac": {},
+	".m4a":  {},
+	".mka":  {},
+	".mp3":  {},
+	".ogg":  {},
+}
+
 func IsMediaFile(file string) bool {
 	_, ok := mediaExtensions[strings.ToLower(filepath.Ext(file))]
 	return ok
@@ -43,6 +54,11 @@ func IsMediaFile(file string) bool {
 
 func IsSubtitleFile(file string) bool {
 	_, ok := subtitleExtensions[strings.ToLower(filepath.Ext(file))]
+	return ok
+}
+
+func IsAudioFile(file string) bool {
+	_, ok := audioExtensions[strings.ToLower(filepath.Ext(file))]
 	return ok
 }
 
@@ -165,7 +181,7 @@ func ParseEpisodeWithLocation(name string, location string) (int, error) {
 }
 
 func EpisodeNameInvalid(name string) bool {
-	return name == "" || isInvalidTitle(name) 
+	return name == "" || isInvalidTitle(name)
 }
 
 var (

@@ -15,18 +15,18 @@ type preparedSubtitle struct {
 	err   error
 }
 
-func (t *Transfer) subsetSubtitle(ctx context.Context, meta Meta, file, subsetPath string) (string, error) {
+func (t *Transfer) subsetSubtitle(ctx context.Context, meta Meta, file, replacePath, newPath string) (string, error) {
 	if prepared, ok := meta.preparedSubsets[file]; ok {
 		if prepared.err != nil {
 			return "", prepared.err
 		}
-		return prepared.write(subsetPath)
+		return prepared.write(replacePath, newPath)
 	}
 	subsetter := meta.FontSubsetter
 	if subsetter == nil {
 		subsetter = t.fontSubsetter
 	}
-	return subsetter.SubsetFont(ctx, file, subsetPath)
+	return subsetter.SubsetFont(ctx, file, replacePath, newPath)
 }
 
 func prepareTaskSubtitles(ctx context.Context, root string, media []taskMedia, subsetter subtitle.Subsetter) subtitle.MissingFonts {

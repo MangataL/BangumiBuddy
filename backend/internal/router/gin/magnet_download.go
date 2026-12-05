@@ -7,7 +7,9 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/MangataL/BangumiBuddy/internal/magnet"
+	"github.com/MangataL/BangumiBuddy/internal/transfer"
 	"github.com/MangataL/BangumiBuddy/internal/web"
+	"github.com/MangataL/BangumiBuddy/pkg/errs"
 )
 
 // AddTorrentTask 添加磁力任务
@@ -152,4 +154,18 @@ func (r *Router) FindTaskSimilarFiles(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, files)
+}
+
+func (r *Router) TransferMagnetFiles(c *gin.Context) {
+	var req transfer.MagnetTransferReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, errs.NewBadRequest("请指定要转移的文件"))
+		return
+	}
+	result, err := r.web.TransferMagnetFiles(c.Request.Context(), c.Param("id"), req)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, result)
 }

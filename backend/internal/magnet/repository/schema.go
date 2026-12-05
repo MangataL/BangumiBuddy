@@ -67,6 +67,10 @@ func toTask(model taskSchema) (magnet.Task, error) {
 		}
 	}
 
+	for i := range files {
+		files[i].NormalizeMedia()
+	}
+
 	return magnet.Task{
 		TaskID: model.TaskID,
 		Torrent: magnet.Torrent{

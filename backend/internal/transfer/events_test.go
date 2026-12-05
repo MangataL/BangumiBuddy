@@ -95,7 +95,9 @@ func TestTransfer_SkippedEpisodeUpdatesSubscriptionAndCompletesTorrent(t *testin
 	subMock.EXPECT().Get(gomock.Any(), "sub-high").Return(subHigh, nil)
 
 	tfRepo := NewMockTransferFilesRepo(ctrl)
+	tfRepo.EXPECT().Get(gomock.Any(), GetFileTransferredReq{OriginFile: filepath.Join(root, fileName)}).Return(FileTransferred{}, ErrFileTransferredNotFound)
 	tfRepo.EXPECT().Get(gomock.Any(), GetFileTransferredReq{NewFileID: "Frieren/1/12"}).Return(FileTransferred{
+		OriginFile:     "/dl/high/Frieren - 12.mkv",
 		SubscriptionID: "sub-high",
 		NewFile:        "/tv/Frieren/Season 1/Frieren S01E12.mkv",
 		NewFileID:      "Frieren/1/12",
@@ -103,6 +105,7 @@ func TestTransfer_SkippedEpisodeUpdatesSubscriptionAndCompletesTorrent(t *testin
 
 	torrentOp := downloader.NewMockTorrentOperator(ctrl)
 	torrentOp.EXPECT().List(gomock.Any(), gomock.Any()).Return([]downloader.Torrent{torrent}, 1, nil)
+	torrentOp.EXPECT().Get(gomock.Any(), torrent.Hash).Return(torrent, nil)
 	torrentOp.EXPECT().SetTorrentStatus(gomock.Any(), "low-ep12", downloader.TorrentStatusTransferred, "", gomock.Any()).Return(nil)
 
 	seen := observeTransfers()
@@ -122,14 +125,14 @@ func TestTransfer_SkippedEpisodeUpdatesSubscriptionAndCompletesTorrent(t *testin
 	t.Cleanup(scraper.Close)
 	seen.bus.SubscriptionFileProcessed.Subscribe(scraper.OnSubscriptionFileProcessed)
 
-	tr := &Transfer{
-		config:          Config{TransferType: "hardlink"},
-		torrentOperator: torrentOp,
-		subscriber:      subMock,
-		bfParser:        anito.NewParser(),
-		transferFiles:   tfRepo,
-		events:          &seen.bus,
-	}
+	tr := NewTransfer(Dependency{
+		Config:            Config{TransferType: "hardlink"},
+		TorrentOperator:   torrentOp,
+		Subscriber:        subMock,
+		BangumiFileParser: anito.NewParser(),
+		TransferFiles:     tfRepo,
+		Events:            &seen.bus,
+	})
 
 	tr.transferDownloaded(t.Context())
 
@@ -160,7 +163,7 @@ func TestTransfer_TorrentEventScope(t *testing.T) {
 		subMock.EXPECT().Get(gomock.Any(), "sub-a").Return(sub, nil)
 
 		tfRepo := NewMockTransferFilesRepo(ctrl)
-		tfRepo.EXPECT().Get(gomock.Any(), gomock.Any()).Return(FileTransferred{}, ErrFileTransferredNotFound).Times(2)
+		tfRepo.EXPECT().Get(gomock.Any(), gomock.Any()).Return(FileTransferred{}, ErrFileTransferredNotFound).AnyTimes()
 		tfRepo.EXPECT().Set(gomock.Any(), gomock.Any()).Return(nil)
 
 		torrentOp := downloader.NewMockTorrentOperator(ctrl)
@@ -168,14 +171,14 @@ func TestTransfer_TorrentEventScope(t *testing.T) {
 		torrentOp.EXPECT().SetTorrentStatus(gomock.Any(), "h-manual", downloader.TorrentStatusTransferred, "", gomock.Any()).Return(nil)
 
 		seen := observeTransfers()
-		tr := &Transfer{
-			config:          Config{TransferType: t.Name(), TVPath: library, TVFormat: "{origin_name}"},
-			torrentOperator: torrentOp,
-			subscriber:      subMock,
-			bfParser:        anito.NewParser(),
-			transferFiles:   tfRepo,
-			events:          &seen.bus,
-		}
+		tr := NewTransfer(Dependency{
+			Config:            Config{TransferType: t.Name(), TVPath: library, TVFormat: "{origin_name}"},
+			TorrentOperator:   torrentOp,
+			Subscriber:        subMock,
+			BangumiFileParser: anito.NewParser(),
+			TransferFiles:     tfRepo,
+			Events:            &seen.bus,
+		})
 
 		require.NoError(t, tr.Transfer(t.Context(), "h-manual"))
 		require.Len(t, seen.torrents, 1)
@@ -199,11 +202,11 @@ func TestTransfer_TorrentEventScope(t *testing.T) {
 		torrentOp.EXPECT().SetTorrentStatus(gomock.Any(), "h-err", downloader.TorrentStatusTransferredError, gomock.Any(), gomock.Any()).Return(nil)
 
 		seen := observeTransfers()
-		tr := &Transfer{
-			torrentOperator: torrentOp,
-			subscriber:      subMock,
-			events:          &seen.bus,
-		}
+		tr := NewTransfer(Dependency{
+			TorrentOperator: torrentOp,
+			Subscriber:      subMock,
+			Events:          &seen.bus,
+		})
 
 		err := tr.transferTorrent(t.Context(), torrent, true)
 		require.Error(t, err)
@@ -216,18 +219,18 @@ func TestTransfer_TorrentEventScope(t *testing.T) {
 
 		torrent := downloader.Torrent{
 			Hash: "h-magnet", TaskID: "task-1", SubscriptionID: "", Path: t.TempDir(),
-			FileNames: []string{}, Status: downloader.TorrentStatusDownloaded,
+			FileNames: []string{"readme.txt"}, Status: downloader.TorrentStatusDownloaded,
 		}
 
 		torrentOp := downloader.NewMockTorrentOperator(ctrl)
 		torrentOp.EXPECT().SetTorrentStatus(gomock.Any(), "h-magnet", downloader.TorrentStatusTransferred, "", gomock.Any()).Return(nil)
 
 		seen := observeTransfers()
-		tr := &Transfer{
-			torrentOperator: torrentOp,
-			magnetManager:   taskManagerStub{task: magnet.Task{DownloadType: downloader.DownloadTypeTV}},
-			events:          &seen.bus,
-		}
+		tr := NewTransfer(Dependency{
+			TorrentOperator: torrentOp,
+			MagnetManager:   taskManagerStub{task: magnet.Task{TaskID: torrent.TaskID, Status: magnet.TaskStatusInitSuccess, Torrent: magnet.Torrent{Hash: torrent.Hash}, DownloadType: downloader.DownloadTypeTV}},
+			Events:          &seen.bus,
+		})
 
 		require.NoError(t, tr.transferTorrent(t.Context(), torrent, true))
 		assert.Empty(t, seen.torrents)
@@ -256,21 +259,21 @@ func TestTransfer_TorrentEventScope(t *testing.T) {
 		subMock.EXPECT().Get(gomock.Any(), "sub-a").Return(sub, nil)
 
 		tfRepo := NewMockTransferFilesRepo(ctrl)
-		tfRepo.EXPECT().Get(gomock.Any(), gomock.Any()).Return(FileTransferred{}, ErrFileTransferredNotFound).Times(2)
+		tfRepo.EXPECT().Get(gomock.Any(), gomock.Any()).Return(FileTransferred{}, ErrFileTransferredNotFound).AnyTimes()
 		tfRepo.EXPECT().Set(gomock.Any(), gomock.Any()).Return(errors.New("sqlite busy"))
 
 		torrentOp := downloader.NewMockTorrentOperator(ctrl)
 		torrentOp.EXPECT().SetTorrentStatus(gomock.Any(), "h-set-err", downloader.TorrentStatusTransferredError, gomock.Any(), gomock.Any()).Return(nil)
 
 		seen := observeTransfers()
-		tr := &Transfer{
-			config:          Config{TransferType: t.Name(), TVPath: library, TVFormat: "{origin_name}"},
-			torrentOperator: torrentOp,
-			subscriber:      subMock,
-			bfParser:        anito.NewParser(),
-			transferFiles:   tfRepo,
-			events:          &seen.bus,
-		}
+		tr := NewTransfer(Dependency{
+			Config:            Config{TransferType: t.Name(), TVPath: library, TVFormat: "{origin_name}"},
+			TorrentOperator:   torrentOp,
+			Subscriber:        subMock,
+			BangumiFileParser: anito.NewParser(),
+			TransferFiles:     tfRepo,
+			Events:            &seen.bus,
+		})
 
 		err := tr.transferTorrent(t.Context(), torrent, true)
 		require.Error(t, err)
@@ -307,20 +310,20 @@ func TestTransfer_TorrentEventScope(t *testing.T) {
 		subMock.EXPECT().Get(gomock.Any(), "sub-a").Return(sub, nil)
 
 		tfRepo := NewMockTransferFilesRepo(ctrl)
-		tfRepo.EXPECT().Get(gomock.Any(), gomock.Any()).Return(FileTransferred{}, ErrFileTransferredNotFound).Times(2)
+		tfRepo.EXPECT().Get(gomock.Any(), gomock.Any()).Return(FileTransferred{}, ErrFileTransferredNotFound).AnyTimes()
 
 		torrentOp := downloader.NewMockTorrentOperator(ctrl)
 		torrentOp.EXPECT().SetTorrentStatus(gomock.Any(), "h-rel-err", downloader.TorrentStatusTransferredError, gomock.Any(), gomock.Any()).Return(nil)
 
 		seen := observeTransfers()
-		tr := &Transfer{
-			config:          Config{TransferType: t.Name(), TVPath: library, TVFormat: "{origin_name}"},
-			torrentOperator: torrentOp,
-			subscriber:      subMock,
-			bfParser:        anito.NewParser(),
-			transferFiles:   tfRepo,
-			events:          &seen.bus,
-		}
+		tr := NewTransfer(Dependency{
+			Config:            Config{TransferType: t.Name(), TVPath: library, TVFormat: "{origin_name}"},
+			TorrentOperator:   torrentOp,
+			Subscriber:        subMock,
+			BangumiFileParser: anito.NewParser(),
+			TransferFiles:     tfRepo,
+			Events:            &seen.bus,
+		})
 
 		err := tr.transferTorrent(t.Context(), torrent, true)
 		require.Error(t, err)
@@ -385,7 +388,7 @@ func TestTransfer_PartialSubscriptionAndFailedFinalWrite(t *testing.T) {
 			seen.bus.SubscriptionFileProcessed.Subscribe(scraper.OnSubscriptionFileProcessed)
 
 			files := NewMockTransferFilesRepo(ctrl)
-			files.EXPECT().Get(gomock.Any(), gomock.Any()).Return(FileTransferred{}, ErrFileTransferredNotFound).Times(2 * len(torrent.FileNames))
+			files.EXPECT().Get(gomock.Any(), gomock.Any()).Return(FileTransferred{}, ErrFileTransferredNotFound).AnyTimes()
 			files.EXPECT().Set(gomock.Any(), gomock.Any()).Return(nil)
 			op := downloader.NewMockTorrentOperator(ctrl)
 			op.EXPECT().Get(gomock.Any(), torrent.Hash).Return(torrent, nil)

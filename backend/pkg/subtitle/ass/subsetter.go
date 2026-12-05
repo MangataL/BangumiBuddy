@@ -45,12 +45,12 @@ func (s *Subsetter) InitFontMetaSet(ctx context.Context) error {
 	return s.fontMetaSet.Init(ctx, s.config.UseSystemFontsDir)
 }
 
-func (s *Subsetter) SubsetFont(ctx context.Context, filePath, subsetPath string) (string, error) {
+func (s *Subsetter) SubsetFont(ctx context.Context, filePath, replacePath, newPath string) (string, error) {
 	write, err := s.PrepareSubset(ctx, filePath)
 	if err != nil {
 		return "", err
 	}
-	return write(subsetPath)
+	return write(replacePath, newPath)
 }
 
 func (s *Subsetter) PrepareSubset(ctx context.Context, filePath string) (subtitle.PreparedSubset, error) {
@@ -64,17 +64,18 @@ func (s *Subsetter) PrepareSubset(ctx context.Context, filePath string) (subtitl
 	}
 	if noNeedSubset {
 		log.Infof(ctx, "文件 %s 已经子集化，跳过处理", filePath)
-		return func(string) (string, error) { return filePath, nil }, nil
+		return func(string, string) (string, error) { return "", nil }, nil
 	}
 	subsetFonts, err := s.makeSubsetFonts(ctx, fontSet)
 	if err != nil {
 		return nil, fmt.Errorf("获取字体库信息失败: %w", err)
 	}
-	return func(subsetPath string) (string, error) {
-		if !s.config.GenerateNewFile {
-			subsetPath = filePath
+	return func(replacePath, newPath string) (string, error) {
+		outputPath := replacePath
+		if s.config.GenerateNewFile {
+			outputPath = newPath
 		}
-		return s.embedSubset(ctx, filePath, subsetPath, subsetFonts)
+		return s.embedSubset(ctx, filePath, outputPath, subsetFonts)
 	}, nil
 }
 

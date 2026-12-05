@@ -15,12 +15,15 @@ import {
   Film,
   Tv,
   Settings2,
+  ArrowUpFromLine,
+  RotateCw,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import {
   TorrentFile,
+  type MagnetTransferResult,
   DownloadTypeSet,
   DownloadTypeLabels,
   type DownloadType,
@@ -45,6 +48,8 @@ import {
   TooltipContent,
 } from "@/components/ui/tooltip";
 
+import { FileTransferDialog, type TransferSelection } from "./file-transfer-dialog";
+
 interface TreeNode {
   name: string;
   path: string;
@@ -54,7 +59,12 @@ interface TreeNode {
 }
 
 interface FileTreeProps {
+  transferDisabled: boolean;
+  transferHint: string;
+  onTransfer: (fileNames: string[]) => Promise<MagnetTransferResult>;
   files: TorrentFile[];
+  mediaCandidates: string[];
+  transferableFiles: string[];
   downloadType: DownloadType;
   taskID: string;
   onFileChange: (fileName: string, updates: Partial<TorrentFile>) => void;
@@ -106,6 +116,10 @@ function buildTree(files: TorrentFile[]): TreeNode {
 function TreeNodeComponent({
   node,
   allFiles,
+  mediaCandidates,
+  transferableNames,
+  transferDisabled,
+  onSelectTransfer,
   downloadType,
   taskID,
   onFileChange,
@@ -117,6 +131,10 @@ function TreeNodeComponent({
 }: {
   node: TreeNode;
   allFiles: TorrentFile[];
+  mediaCandidates: ReadonlySet<string>;
+  transferableNames: ReadonlySet<string>;
+  transferDisabled: boolean;
+  onSelectTransfer: (selection: TransferSelection) => void;
   downloadType: DownloadType;
   taskID: string;
   onFileChange: (fileName: string, updates: Partial<TorrentFile>) => void;
@@ -182,6 +200,9 @@ function TreeNodeComponent({
     const colorIndex = level % folderColors.length;
 
     const childrenFiles = getAllFiles(node);
+    const fileNames = childrenFiles
+      .map((file) => file.fileName)
+      .filter((name) => transferableNames.has(name));
     const allSelected = childrenFiles.every((f) => f.download);
     const someSelected = childrenFiles.some((f) => f.download);
     const isIndeterminate = someSelected && !allSelected;
@@ -206,7 +227,9 @@ function TreeNodeComponent({
               ? `bg-gradient-to-r ${folderColors[colorIndex]} border`
               : "hover:bg-accent border border-transparent"
           )}
-          style={{ marginLeft: `${level * 16}px` }}
+          style={{
+            marginLeft: `${isMobile ? Math.min(level, 3) * 8 : level * 16}px`,
+          }}
           onClick={() => setExpanded(!expanded)}
           onMouseEnter={() => setIsHovered(true)}
           onMouseLeave={() => setIsHovered(false)}
@@ -243,21 +266,40 @@ function TreeNodeComponent({
               />
             )}
           </div>
-          <span
+          <button
+            type="button"
+            aria-expanded={expanded}
             className={cn(
-              "text-sm font-medium transition-colors",
+              "min-w-0 truncate text-sm font-medium transition-colors",
               expanded ? "text-foreground" : "text-muted-foreground"
             )}
             title={isMobile && node.name.length > 25 ? node.name : undefined}
           >
             {truncateFolderName(node.name)}
-          </span>
+          </button>
           <Badge
             variant="secondary"
-            className="ml-auto text-xs bg-primary/10 border-0"
+            className="ml-auto shrink-0 text-xs bg-primary/10 border-0"
           >
             {node.children.length}
           </Badge>
+          {fileNames.length > 0 && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label="转移此目录"
+              title="转移此目录"
+              className="size-8 shrink-0 text-primary"
+              disabled={transferDisabled}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectTransfer({ title: node.path, fileNames });
+              }}
+            >
+              <ArrowUpFromLine className="size-4" />
+            </Button>
+          )}
         </div>
         {expanded && (
           <div className="mt-1 space-y-1">
@@ -266,6 +308,10 @@ function TreeNodeComponent({
                 key={child.path}
                 node={child}
                 allFiles={allFiles}
+                mediaCandidates={mediaCandidates}
+                transferableNames={transferableNames}
+                transferDisabled={transferDisabled}
+                onSelectTransfer={onSelectTransfer}
                 downloadType={downloadType}
                 taskID={taskID}
                 onFileChange={onFileChange}
@@ -283,9 +329,11 @@ function TreeNodeComponent({
   }
 
   // 文件节点
-  const isMediaFile = node.file?.media;
+  const supportsMedia = mediaCandidates.has(node.path);
+  const isMediaFile = supportsMedia && node.file?.media;
   const isDownload = node.file?.download;
-  const hasLinkFile = !!node.file?.linkFile;
+  const hasLinkFile = supportsMedia && !!node.file?.linkFile;
+  const transferLabel = hasLinkFile ? "重新转移此文件" : "转移此文件";
   const isLibraryFile = hasLinkFile; // 已入库
   const isPendingFile = isMediaFile && !hasLinkFile; // 待入库
 
@@ -399,7 +447,9 @@ function TreeNodeComponent({
           isLibraryFile && isDownload && "border-green-500/30 bg-green-500/5",
           isPendingFile && isDownload && "border-amber-500/30 bg-amber-500/5"
         )}
-        style={{ marginLeft: `${level * 16}px` }}
+        style={{
+          marginLeft: `${isMobile ? Math.min(level, 3) * 8 : level * 16}px`,
+        }}
       >
         <CardContent className="p-3">
           <div className="space-y-3">
@@ -422,10 +472,12 @@ function TreeNodeComponent({
               </div>
 
               {/* 可点击的图标区域 */}
-              <div
+              <button
+                type="button"
+                disabled={!supportsMedia}
                 className={cn(
-                  "p-1.5 rounded-md flex-shrink-0 cursor-pointer transition-all",
-                  "hover:scale-110 active:scale-95",
+                  "p-1.5 rounded-md flex-shrink-0 cursor-pointer disabled:cursor-default transition-all",
+                  "enabled:hover:scale-110 enabled:active:scale-95",
                   !isDownload
                     ? "bg-muted/5 opacity-50"
                     : isLibraryFile
@@ -436,13 +488,13 @@ function TreeNodeComponent({
                 )}
                 onClick={toggleMediaStatus}
                 title={
-                  !isDownload
-                    ? "未选择下载 - 点击标记为媒体文件将自动开启下载"
+                  !supportsMedia
+                    ? "此格式不能作为主视频入库"
                     : isLibraryFile
-                    ? "已入库 - 点击取消标记"
-                    : isPendingFile
-                    ? "待入库 - 点击取消标记"
-                    : "点击标记为待入库"
+                      ? "已入库 - 点击取消标记"
+                      : isPendingFile
+                        ? "点击取消待入库标记"
+                        : "点击标记为待入库"
                 }
               >
                 {(() => {
@@ -454,7 +506,7 @@ function TreeNodeComponent({
                   );
                   return <IconComponent className={className} />;
                 })()}
-              </div>
+              </button>
 
               <div className="flex-1 min-w-0">
                 <p
@@ -557,6 +609,32 @@ function TreeNodeComponent({
                             ? "编辑自定义元数据"
                             : "自定义文件元数据"}
                         </TooltipContent>
+                      </Tooltip>
+                    </TooltipProvider>
+                  )}
+                  {transferableNames.has(node.path) && (
+                    <TooltipProvider>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            aria-label={transferLabel}
+                            className="h-6 px-1.5 text-primary"
+                            disabled={transferDisabled}
+                            onClick={() =>
+                              onSelectTransfer({ title: node.path, fileNames: [node.path] })
+                            }
+                          >
+                            {hasLinkFile ? (
+                              <RotateCw className="size-3" />
+                            ) : (
+                              <ArrowUpFromLine className="size-3" />
+                            )}
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent>{transferLabel}</TooltipContent>
                       </Tooltip>
                     </TooltipProvider>
                   )}
@@ -722,7 +800,12 @@ function TreeNodeComponent({
 }
 
 export function FileTree({
+  transferDisabled,
+  transferHint,
+  onTransfer,
   files,
+  mediaCandidates,
+  transferableFiles,
   downloadType,
   taskID,
   onFileChange,
@@ -734,21 +817,19 @@ export function FileTree({
   const tree = buildTree(files);
   const [showSubtitleDialog, setShowSubtitleDialog] = useState(false);
 
-  if (!files || files.length === 0) {
-    return (
-      <Card className="border-primary/20 bg-gradient-to-br from-primary/5 to-transparent">
-        <CardContent className="p-8">
-          <div className="flex flex-col items-center justify-center gap-3">
-            <div className="p-3 rounded-full bg-primary/10">
-              <Folder className="w-8 h-8 text-primary" />
-            </div>
-            <p className="text-sm text-muted-foreground">暂无文件信息</p>
-          </div>
-        </CardContent>
-      </Card>
+  const candidates = useMemo(
+    () => new Set(mediaCandidates),
+    [mediaCandidates]
+  );
+  const transferableNames = useMemo(() => {
+    const available = new Set(transferableFiles);
+    return new Set(
+      files
+        .filter((file) => file.media && file.download && available.has(file.fileName))
+        .map((file) => file.fileName)
     );
-  }
-
+  }, [files, transferableFiles]);
+  const [selection, setSelection] = useState<TransferSelection | null>(null);
   const totalFilesCount = files.length;
 
   // 已入库：有 linkFile
@@ -756,7 +837,7 @@ export function FileTree({
 
   // 待入库：media=true 但没有 linkFile
   const pendingFilesCount = files.filter(
-    (f) => f.media && !f.linkFile && f.download
+    (f) => f.media && f.download && !f.linkFile
   ).length;
 
   // 获取文件的实际媒体类型
@@ -796,6 +877,24 @@ export function FileTree({
       .sort((a, b) => a.season - b.season);
   }, [files, downloadType]);
 
+  if (!files || files.length === 0) {
+    return (
+      <Card className="border-primary/20 bg-gradient-to-br from-primary/5 to-transparent">
+        <CardContent className="p-8">
+          <div className="flex flex-col items-center justify-center gap-3">
+            <div className="p-3 rounded-full bg-primary/10">
+              <Folder className="w-8 h-8 text-primary" />
+            </div>
+            <p className="text-sm text-muted-foreground">暂无文件信息</p>
+          </div>
+        </CardContent>
+      </Card>
+    );
+  }
+
+  const hasTransferredSelection = files.some(
+    (file) => file.linkFile && transferableNames.has(file.fileName)
+  );
   const mediaLabel = downloadType === "tv" ? "番剧" : "剧场版";
 
   return (
@@ -872,23 +971,47 @@ export function FileTree({
           ))}
         </div>
 
-        {/* 转移字幕按钮 */}
-        <Button
-          variant="outline"
-          size="sm"
-          className={cn(
-            "h-7 border-blue-500/30 hover:border-blue-500/50",
-            "text-blue-600 hover:text-blue-700 hover:bg-blue-500/10",
-            "flex items-center gap-1.5 transition-all",
-            isMobile ? "px-2" : "px-3"
-          )}
-          onClick={() => setShowSubtitleDialog(true)}
-        >
-          <FileVideo className="w-3 h-3" />
-          {!isMobile && "转移字幕"}
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8"
+            disabled={transferDisabled || transferableNames.size === 0}
+            onClick={() =>
+              setSelection({ title: "全部视频", fileNames: [...transferableNames] })
+            }
+          >
+            <ArrowUpFromLine className="size-3.5" />
+            {hasTransferredSelection ? "重新转移全部" : "转移全部"}
+          </Button>
+          {/* 转移字幕按钮 */}
+          <Button
+            variant="outline"
+            size="sm"
+            className={cn(
+              "h-7 border-blue-500/30 hover:border-blue-500/50",
+              "text-blue-600 hover:text-blue-700 hover:bg-blue-500/10",
+              "flex items-center gap-1.5 transition-all",
+              isMobile ? "px-2" : "px-3"
+            )}
+            onClick={() => setShowSubtitleDialog(true)}
+          >
+            <FileVideo className="w-3 h-3" />
+            <span className={isMobile ? "sr-only" : undefined}>转移字幕</span>
+          </Button>
+        </div>
       </div>
 
+      {transferHint && (
+        <p className="text-xs text-muted-foreground">{transferHint}</p>
+      )}
+      <FileTransferDialog
+        selection={selection}
+        onSelectionChange={setSelection}
+        transferableNames={transferableNames}
+        disabled={transferDisabled}
+        onTransfer={onTransfer}
+      />
       {/* 文件树 */}
       <div className="border border-primary/20 rounded-xl p-3 max-h-96 overflow-auto scrollbar-hide bg-gradient-to-br from-primary/5 to-transparent">
         <div className="space-y-1">
@@ -897,6 +1020,10 @@ export function FileTree({
               key={child.path}
               node={child}
               allFiles={files}
+              mediaCandidates={candidates}
+              transferableNames={transferableNames}
+              transferDisabled={transferDisabled}
+              onSelectTransfer={setSelection}
               downloadType={downloadType}
               taskID={taskID}
               onFileChange={onFileChange}

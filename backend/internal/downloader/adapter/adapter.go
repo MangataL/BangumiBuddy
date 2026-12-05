@@ -53,6 +53,10 @@ func (a *Adapter) GetTorrentFileNames(ctx context.Context, hash string) ([]strin
 	return a.currentDownloader().GetTorrentFileNames(ctx, hash)
 }
 
+func (a *Adapter) GetCompletedTorrentFileNames(ctx context.Context, hash string) ([]string, error) {
+	return a.currentDownloader().GetCompletedTorrentFileNames(ctx, hash)
+}
+
 func (a *Adapter) AddTorrent(ctx context.Context, torrentLink, savePath, stopCondition string) error {
 	return a.currentDownloader().AddTorrent(ctx, torrentLink, savePath, stopCondition)
 }
