@@ -17,9 +17,11 @@ CLAUDE.md
 !/.agents/skills/
 /.agents/skills/*
 !/.agents/skills/verify/
+!/.agents/skills/release/
 /artifacts/
 docs/
 CONTEXT.md
 AGENTS.md
 
 /.agents/skills/verify/scripts/__pycache__/
+/.agents/skills/release/scripts/__pycache__/
