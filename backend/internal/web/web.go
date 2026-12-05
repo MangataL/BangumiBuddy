@@ -347,16 +347,7 @@ func (w *Web) DeleteTorrent(ctx context.Context, req DeleteTorrentReq) error {
 		}
 	}
 	if req.DeleteOriginFiles {
-		if err := w.downloader.DeleteTorrent(ctx, req.Hash); err != nil {
-			log.Warnf(ctx, "通过下载器删除种子失败，尝试手动清理: %v", err)
-			for _, name := range torrent.FileNames {
-				filePath := filepath.Join(torrent.Path, name)
-				if err := os.Remove(filePath); err != nil && !errors.Is(err, os.ErrNotExist) {
-					return fmt.Errorf("手动清理原始文件失败: %w", err)
-				}
-			}
-			return w.torrentOperator.Delete(ctx, req.Hash)
-		}
+		return w.downloader.DeleteTorrentOrCleanup(ctx, torrent)
 	}
 	return nil
 }

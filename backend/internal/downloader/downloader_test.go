@@ -3,6 +3,8 @@ package downloader
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -64,8 +66,119 @@ func (s *stubDownloader) ListTorrentsStatus(context.Context) ([]DownloadStatus, 
 func (s *stubDownloader) SetTorrentFilePriorities(context.Context, string, []TorrentFileSelection) error {
 	return nil
 }
-func (s *stubDownloader) DeleteTorrent(context.Context, string) error    { return nil }
+func (s *stubDownloader) DeleteTorrent(_ context.Context, hash string) error {
+	delete(s.statuses, hash)
+	return nil
+}
 func (s *stubDownloader) ContinueDownload(context.Context, string) error { return nil }
+
+func TestManagerDeleteTorrentOrCleanup(t *testing.T) {
+	const hash = "episode"
+	setup := func(t *testing.T, torrent Torrent) (*Manager, *stubDownloader) {
+		t.Helper()
+		db, err := gorm.Open(sqlitedriver.Open(":memory:"), &gorm.Config{})
+		require.NoError(t, err)
+		op := NewTorrentOperator(db)
+		require.NoError(t, op.Save(t.Context(), torrent))
+		dl := &stubDownloader{statuses: make(map[string]DownloadStatus)}
+		return NewManager(Dependency{Downloader: dl, TorrentOperator: op}), dl
+	}
+	writeFile := func(t *testing.T, path string) {
+		t.Helper()
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0755))
+		require.NoError(t, os.WriteFile(path, []byte("video"), 0644))
+	}
+
+	t.Run("present torrent is removed by downloader", func(t *testing.T) {
+		torrent := Torrent{Hash: hash}
+		m, dl := setup(t, torrent)
+		dl.statuses[hash] = DownloadStatus{Hash: hash}
+		require.NoError(t, m.DeleteTorrentOrCleanup(t.Context(), torrent))
+		assert.NotContains(t, dl.statuses, hash)
+		_, err := m.torrentOp.Get(t.Context(), hash)
+		assert.ErrorIs(t, err, ErrTorrentNotFound)
+	})
+
+	t.Run("only listed files and their empty parents are removed", func(t *testing.T) {
+		base := t.TempDir()
+		torrent := Torrent{Hash: hash, Path: base, FileNames: []string{"pack/season/01.mkv", "pack/season/02.mkv", "shared/03.mkv"}}
+		m, _ := setup(t, torrent)
+		for _, name := range torrent.FileNames {
+			writeFile(t, filepath.Join(base, name))
+		}
+		writeFile(t, filepath.Join(base, "shared", "keep.mkv"))
+		require.NoError(t, os.Mkdir(filepath.Join(base, "empty-sibling"), 0755))
+
+		require.NoError(t, m.DeleteTorrentOrCleanup(t.Context(), torrent))
+		assert.NoDirExists(t, filepath.Join(base, "pack"))
+		assert.NoFileExists(t, filepath.Join(base, "shared", "03.mkv"))
+		assert.FileExists(t, filepath.Join(base, "shared", "keep.mkv"))
+		assert.DirExists(t, filepath.Join(base, "empty-sibling"))
+		assert.DirExists(t, base)
+		_, err := m.torrentOp.Get(t.Context(), hash)
+		assert.ErrorIs(t, err, ErrTorrentNotFound)
+	})
+
+	t.Run("missing files and empty names are skipped", func(t *testing.T) {
+		torrent := Torrent{Hash: hash, Path: t.TempDir(), FileNames: []string{"missing.mkv", ""}}
+		m, _ := setup(t, torrent)
+		require.NoError(t, m.DeleteTorrentOrCleanup(t.Context(), torrent))
+		assert.DirExists(t, torrent.Path)
+		_, err := m.torrentOp.Get(t.Context(), hash)
+		assert.ErrorIs(t, err, ErrTorrentNotFound)
+	})
+
+	for _, unsafe := range []string{"../escape.mkv", ".", filepath.Join(t.TempDir(), "absolute.mkv")} {
+		t.Run("invalid path "+filepath.Base(unsafe), func(t *testing.T) {
+			base := filepath.Join(t.TempDir(), "downloads")
+			torrent := Torrent{Hash: hash, Path: base, FileNames: []string{"keep.mkv", unsafe}}
+			m, _ := setup(t, torrent)
+			keep := filepath.Join(base, "keep.mkv")
+			writeFile(t, keep)
+			outside := filepath.Join(filepath.Dir(base), "escape.mkv")
+			if filepath.IsAbs(unsafe) {
+				outside = unsafe
+			}
+			writeFile(t, outside)
+
+			require.Error(t, m.DeleteTorrentOrCleanup(t.Context(), torrent))
+			assert.FileExists(t, outside)
+			assert.FileExists(t, keep)
+			_, err := m.torrentOp.Get(t.Context(), hash)
+			assert.NoError(t, err)
+		})
+	}
+
+	t.Run("status error preserves files and record", func(t *testing.T) {
+		torrent := Torrent{Hash: hash, Path: t.TempDir(), FileNames: []string{"01.mkv"}}
+		m, dl := setup(t, torrent)
+		dl.statusErr = errors.New("offline")
+		path := filepath.Join(torrent.Path, "01.mkv")
+		writeFile(t, path)
+		require.ErrorIs(t, m.DeleteTorrentOrCleanup(t.Context(), torrent), dl.statusErr)
+		assert.FileExists(t, path)
+		_, err := m.torrentOp.Get(t.Context(), hash)
+		assert.NoError(t, err)
+	})
+
+	t.Run("file removal failure keeps the record for retry", func(t *testing.T) {
+		torrent := Torrent{Hash: hash, Path: t.TempDir(), FileNames: []string{"01.mkv", "02.mkv"}}
+		m, _ := setup(t, torrent)
+		first := filepath.Join(torrent.Path, "01.mkv")
+		blocked := filepath.Join(torrent.Path, "02.mkv")
+		writeFile(t, first)
+		writeFile(t, filepath.Join(blocked, "child"))
+		require.Error(t, m.DeleteTorrentOrCleanup(t.Context(), torrent))
+		assert.NoFileExists(t, first)
+		_, err := m.torrentOp.Get(t.Context(), hash)
+		require.NoError(t, err)
+
+		require.NoError(t, os.RemoveAll(blocked))
+		require.NoError(t, m.DeleteTorrentOrCleanup(t.Context(), torrent))
+		_, err = m.torrentOp.Get(t.Context(), hash)
+		assert.ErrorIs(t, err, ErrTorrentNotFound)
+	})
+}
 
 func TestManagerDownloadNewAndExisting(t *testing.T) {
 	db, err := gorm.Open(sqlitedriver.Open(":memory:"), &gorm.Config{})

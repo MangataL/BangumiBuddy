@@ -1575,7 +1575,7 @@ func TestRegression_ReviewRound2Fixes(t *testing.T) {
 		assert.FileExists(t, filepath.Join(reassigned.Path, reassigned.FileNames[0]))
 	})
 
-	t.Run("Fix9: absent torrent refuses os.Remove on lingering local files and cleans DB only after files are gone", func(t *testing.T) {
+	t.Run("Fix9: priority wash removes the absent torrent and keeps its replacement", func(t *testing.T) {
 		subHigh := subscriber.Bangumi{SubscriptionID: "sub-hi", Name: "Frieren", Season: 1, ReleaseGroup: "ANi", Priority: 10, Active: true}
 		subLow := subscriber.Bangumi{SubscriptionID: "sub-lo", Name: "Frieren", Season: 1, ReleaseGroup: "LoliHouse", Priority: 5, Active: true}
 		env := newTestEnv(t, Config{EnablePriorityEpisodeWash: true}, nil, subHigh, subLow)
@@ -1594,14 +1594,11 @@ func TestRegression_ReviewRound2Fixes(t *testing.T) {
 		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: highT.Hash, Auto: true})
 
 		_, err := env.torrentOp.Get(t.Context(), lowT.Hash)
-		assert.NoError(t, err, "DB row must stay intact when absent torrent still has files on disk")
-		assert.FileExists(t, filepath.Join(lowT.Path, lowT.FileNames[0]), "lingering file at stale path must not be deleted by os.Remove")
-
-		require.NoError(t, os.Remove(filepath.Join(lowT.Path, lowT.FileNames[0])))
-		env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: highT.Hash, Auto: true})
-
-		_, err = env.torrentOp.Get(t.Context(), lowT.Hash)
-		assert.Error(t, err, "DB row should be cleaned up once old path files are already gone")
+		assert.ErrorIs(t, err, downloader.ErrTorrentNotFound)
+		assert.NoFileExists(t, filepath.Join(lowT.Path, lowT.FileNames[0]))
+		_, err = env.torrentOp.Get(t.Context(), highT.Hash)
+		assert.NoError(t, err)
+		assert.FileExists(t, filepath.Join(highT.Path, highT.FileNames[0]))
 	})
 }
 
@@ -1733,7 +1730,7 @@ func TestRegression_ReviewRound3Fixes(t *testing.T) {
 		}
 	})
 
-	t.Run("Fix6: torrent cleanup protects files at stale paths", func(t *testing.T) {
+	t.Run("Fix6: torrent cleanup uses the downloader status", func(t *testing.T) {
 		t.Run("present torrent in downloader never triggers os.Remove on stale DB path", func(t *testing.T) {
 			subHigh := subscriber.Bangumi{SubscriptionID: "sub-hi", Name: "Frieren", Season: 1, ReleaseGroup: "ANi", Priority: 10, Active: true}
 			subLow := subscriber.Bangumi{SubscriptionID: "sub-lo", Name: "Frieren", Season: 1, ReleaseGroup: "LoliHouse", Priority: 5, Active: true}
@@ -1758,11 +1755,11 @@ func TestRegression_ReviewRound3Fixes(t *testing.T) {
 			env.bus.SubscriptionTorrentTransferred.Publish(t.Context(), events.SubscriptionTorrentTransferred{Hash: highT.Hash, Auto: true})
 
 			_, err := env.torrentOp.Get(t.Context(), "low-moved")
-			assert.Error(t, err, "DB row should be removed by downloader.DeleteTorrent")
+			assert.ErrorIs(t, err, downloader.ErrTorrentNotFound)
 			assert.FileExists(t, unrelatedFile, "unrelated file at stale DB Path must NEVER be deleted by os.Remove")
 		})
 
-		t.Run("absent torrent preserves lingering files and DB row until files are gone from disk", func(t *testing.T) {
+		t.Run("status failure preserves files and record until absence is confirmed", func(t *testing.T) {
 			subLow := subscriber.Bangumi{SubscriptionID: "sub-lo", Name: "Frieren", Season: 1, ReleaseGroup: "LoliHouse", Priority: 5, Active: true}
 			env := newTestEnv(t, Config{}, nil, subLow)
 
@@ -1771,21 +1768,23 @@ func TestRegression_ReviewRound3Fixes(t *testing.T) {
 				FileNames: []string{"ep1.mkv"}, Status: downloader.TorrentStatusTransferred,
 			}, t1)
 			env.dl.absentHashes[tClean.Hash] = true
+			env.dl.statusErrHashes[tClean.Hash] = errors.New("offline")
 
 			outcome, err := env.svc.deleteTorrentSafely(t.Context(), tClean.Hash, subLow.SubscriptionID, downloader.TorrentStatusTransferred)
 			require.Error(t, err)
 			assert.Equal(t, deleteOutcomeFailed, outcome)
 			assert.FileExists(t, filepath.Join(tClean.Path, "ep1.mkv"))
 			preserved, getErr := env.torrentOp.Get(t.Context(), tClean.Hash)
-			require.NoError(t, getErr, "DB row must stay intact when lingering file exists on disk")
+			require.NoError(t, getErr)
 			assert.Equal(t, []string{"ep1.mkv"}, preserved.FileNames)
 
-			require.NoError(t, os.Remove(filepath.Join(tClean.Path, "ep1.mkv")))
+			delete(env.dl.statusErrHashes, tClean.Hash)
 			outcome, err = env.svc.deleteTorrentSafely(t.Context(), tClean.Hash, subLow.SubscriptionID, downloader.TorrentStatusTransferred)
 			require.NoError(t, err)
 			assert.Equal(t, deleteOutcomeDeleted, outcome)
+			assert.NoFileExists(t, filepath.Join(tClean.Path, "ep1.mkv"))
 			_, getErr = env.torrentOp.Get(t.Context(), tClean.Hash)
-			assert.Error(t, getErr)
+			assert.ErrorIs(t, getErr, downloader.ErrTorrentNotFound)
 		})
 	})
 }
@@ -1893,15 +1892,16 @@ func TestRegression_ReviewRound4Fixes(t *testing.T) {
 		assert.Error(t, err, "Season 1/Show - 01.mkv under Season 1 should wash normally")
 	})
 
-	t.Run("Fix4: cleanup of absent torrents checks for lingering files", func(t *testing.T) {
-		t.Run("absent torrent with lingering file at stale path returns WashFailure and preserves file and DB row", func(t *testing.T) {
+	t.Run("Fix4: wash cleans up absent torrents", func(t *testing.T) {
+		t.Run("removes lingering file, empty parents and DB row", func(t *testing.T) {
 			subA := subscriber.Bangumi{SubscriptionID: "sub-a", Name: "Show", Season: 1, ReleaseGroup: "ANi", Priority: 10, Active: true}
 			env := newTestEnv(t, Config{}, nil, subA)
 
-			reusedDir := t.TempDir()
+			sibling := filepath.Join(env.dlDir, "keep.mkv")
+			require.NoError(t, os.WriteFile(sibling, []byte("keep"), 0644))
 			v1 := env.addTorrent(downloader.Torrent{
-				Hash: "v1-absent-reused", SubscriptionID: subA.SubscriptionID, Name: "[ANi] Show - 01.mkv",
-				Path: reusedDir, FileNames: []string{"[ANi] Show - 01.mkv"}, Status: downloader.TorrentStatusTransferred,
+				Hash: "v1-absent", SubscriptionID: subA.SubscriptionID, Name: "[ANi] Show - 01.mkv",
+				FileNames: []string{"pack/Season 1/[ANi] Show - 01.mkv"}, Status: downloader.TorrentStatusTransferred,
 			}, t1)
 			v2 := env.addTorrent(downloader.Torrent{
 				Hash: "v2-active", SubscriptionID: subA.SubscriptionID, Name: "[ANi] Show - 01v2.mkv",
@@ -1915,13 +1915,14 @@ func TestRegression_ReviewRound4Fixes(t *testing.T) {
 				TargetHashes: []string{v1.Hash},
 			})
 			require.NoError(t, err)
-			assert.Equal(t, 0, resp.DeletedTorrents)
-			require.Len(t, resp.Failures, 1)
-			assert.Equal(t, v1.Hash, resp.Failures[0].TargetID)
-			assert.Contains(t, resp.Failures[0].Error, "无法确认归属")
-			assert.FileExists(t, filepath.Join(reusedDir, "[ANi] Show - 01.mkv"))
+			assert.Equal(t, 1, resp.DeletedTorrents)
+			assert.Empty(t, resp.Failures)
+			assert.NoDirExists(t, filepath.Join(v1.Path, "pack"))
+			assert.DirExists(t, v1.Path)
+			assert.FileExists(t, sibling)
+			assert.FileExists(t, filepath.Join(v2.Path, v2.FileNames[0]))
 			_, err = env.torrentOp.Get(t.Context(), v1.Hash)
-			assert.NoError(t, err)
+			assert.ErrorIs(t, err, downloader.ErrTorrentNotFound)
 		})
 
 		t.Run("absent torrent with files already gone on disk cleans DB row cleanly", func(t *testing.T) {
@@ -1949,7 +1950,7 @@ func TestRegression_ReviewRound4Fixes(t *testing.T) {
 			assert.Equal(t, 1, resp.DeletedTorrents)
 			assert.Empty(t, resp.Failures)
 			_, err = env.torrentOp.Get(t.Context(), v1.Hash)
-			assert.Error(t, err)
+			assert.ErrorIs(t, err, downloader.ErrTorrentNotFound)
 		})
 	})
 }

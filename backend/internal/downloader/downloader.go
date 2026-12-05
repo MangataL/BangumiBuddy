@@ -299,28 +299,16 @@ func (m *Manager) checkDownloadStatus() {
 	wg.Wait()
 }
 
-// DeleteTorrent 删除种子文件
-func (m *Manager) DeleteTorrent(ctx context.Context, hash string) error {
-	if err := m.downloader.DeleteTorrent(ctx, hash); err != nil {
-		return fmt.Errorf("删除种子文件失败: %w", err)
-	}
-	return m.torrentOp.Delete(ctx, hash)
-}
-
-// DeleteTorrentOrCleanup 删除下载任务。如果任务已不存在，确认已知旧文件都已消失后清理记录。
 func (m *Manager) DeleteTorrentOrCleanup(ctx context.Context, torrent Torrent) error {
 	statuses, err := m.GetDownloadStatuses(ctx, []string{torrent.Hash})
 	if err != nil {
 		return fmt.Errorf("查询下载器种子状态失败: %w", err)
 	}
 	if len(statuses) > 0 {
-		if err := m.DeleteTorrent(ctx, torrent.Hash); err != nil {
+		if err := m.downloader.DeleteTorrent(ctx, torrent.Hash); err != nil {
 			return fmt.Errorf("通过下载器删除种子失败: %w", err)
 		}
-		return nil
-	}
-
-	if err := ensureAbsentTorrentFilesGone(torrent); err != nil {
+	} else if err := cleanupAbsentTorrentFiles(torrent); err != nil {
 		return err
 	}
 	if err := m.torrentOp.Delete(ctx, torrent.Hash); err != nil {
@@ -329,21 +317,33 @@ func (m *Manager) DeleteTorrentOrCleanup(ctx context.Context, torrent Torrent) e
 	return nil
 }
 
-func ensureAbsentTorrentFilesGone(torrent Torrent) error {
+func cleanupAbsentTorrentFiles(torrent Torrent) error {
 	if torrent.Path == "" {
 		return nil
 	}
+	baseDir := filepath.Clean(torrent.Path)
+	files := make([]string, 0, len(torrent.FileNames))
 	for _, fileName := range torrent.FileNames {
 		if fileName == "" {
 			continue
 		}
-		filePath := filepath.Join(torrent.Path, fileName)
-		_, err := os.Lstat(filePath)
-		if err == nil {
-			return errors.New("种子已不在下载器中但旧路径仍存在文件，无法确认归属，已停止自动删除")
+		rel, err := filepath.Rel(baseDir, filepath.Join(baseDir, fileName))
+		if filepath.IsAbs(fileName) || err != nil || rel == "." || !filepath.IsLocal(rel) {
+			return fmt.Errorf("种子文件路径无效(%s): %s", baseDir, fileName)
 		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("检查旧路径文件状态失败(%s): %w", filePath, err)
+		files = append(files, rel)
+	}
+	for _, file := range files {
+		filePath := filepath.Join(baseDir, file)
+		if err := os.Remove(filePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("删除种子文件失败(%s): %w", filePath, err)
+		}
+	}
+	for _, file := range files {
+		for dir := filepath.Dir(file); dir != "."; dir = filepath.Dir(dir) {
+			if err := os.Remove(filepath.Join(baseDir, dir)); err != nil {
+				break
+			}
 		}
 	}
 	return nil
