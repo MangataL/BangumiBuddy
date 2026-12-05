@@ -774,7 +774,7 @@ describe("自动洗版设置与手动洗版弹窗", () => {
     });
     expect(washedSwitch.getAttribute("aria-checked")).toBe("true");
 
-    const versionSwitch = screen.getByRole("switch", { name: "版本升级" });
+    const versionSwitch = screen.getByRole("switch", { name: "版本更新" });
     expect(versionSwitch.getAttribute("aria-checked")).toBe("true");
     fireEvent.click(versionSwitch);
     fireEvent.click(washedSwitch);
