@@ -48,18 +48,18 @@ func (mr *MockInterfaceMockRecorder) ContinueDownload(ctx, hash interface{}) *go
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ContinueDownload", reflect.TypeOf((*MockInterface)(nil).ContinueDownload), ctx, hash)
 }
 
-// DeleteTorrent mocks base method.
-func (m *MockInterface) DeleteTorrent(ctx context.Context, hash string) error {
+// DeleteTorrentOrCleanup mocks base method.
+func (m *MockInterface) DeleteTorrentOrCleanup(ctx context.Context, torrent Torrent) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "DeleteTorrent", ctx, hash)
+	ret := m.ctrl.Call(m, "DeleteTorrentOrCleanup", ctx, torrent)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
-// DeleteTorrent indicates an expected call of DeleteTorrent.
-func (mr *MockInterfaceMockRecorder) DeleteTorrent(ctx, hash interface{}) *gomock.Call {
+// DeleteTorrentOrCleanup indicates an expected call of DeleteTorrentOrCleanup.
+func (mr *MockInterfaceMockRecorder) DeleteTorrentOrCleanup(ctx, torrent interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteTorrent", reflect.TypeOf((*MockInterface)(nil).DeleteTorrent), ctx, hash)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteTorrentOrCleanup", reflect.TypeOf((*MockInterface)(nil).DeleteTorrentOrCleanup), ctx, torrent)
 }
 
 // Download mocks base method.

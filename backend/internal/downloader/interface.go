@@ -20,8 +20,8 @@ type Interface interface {
 	// SetTorrentFilePriorities 设置种子文件下载选择
 	SetTorrentFilePriorities(ctx context.Context, hash string, files []TorrentFileSelection) error
 
-	// DeleteTorrent 删除种子文件
-	DeleteTorrent(ctx context.Context, hash string) error
+	// DeleteTorrentOrCleanup 删除下载任务、原始文件和种子记录。
+	DeleteTorrentOrCleanup(ctx context.Context, torrent Torrent) error
 
 	// ContinueDownload 继续下载种子文件
 	ContinueDownload(ctx context.Context, hash string) error
