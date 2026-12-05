@@ -13,9 +13,10 @@ import (
 	"github.com/MangataL/BangumiBuddy/pkg/log"
 )
 
-func NewAdapter(config Config, provider network.HTTPClientProvider) *Adapter {
+func NewAdapter(config Config, provider network.HTTPClientProvider, discardVersionNotice func() error) *Adapter {
 	adapter := &Adapter{
-		network: provider,
+		network:              provider,
+		discardVersionNotice: discardVersionNotice,
 	}
 	if err := adapter.Reload(&config); err != nil {
 		log.Errorf(context.Background(), "初始化消息通知器失败: %v", err)
@@ -25,10 +26,11 @@ func NewAdapter(config Config, provider network.HTTPClientProvider) *Adapter {
 }
 
 type Adapter struct {
-	mu       sync.RWMutex
-	notifier notice.Notifier
-	config   Config
-	network  network.HTTPClientProvider
+	mu                   sync.RWMutex
+	notifier             notice.Notifier
+	config               Config
+	network              network.HTTPClientProvider
+	discardVersionNotice func() error
 }
 
 type Config struct {
@@ -42,11 +44,24 @@ type Config struct {
 
 // NoticePoints 消息通知点
 type NoticePoints struct {
+	VersionUpdated      *bool `mapstructure:"version_updated" json:"versionUpdated" default:"true"`
 	SubscriptionUpdated *bool `mapstructure:"subscription_updated" json:"subscriptionUpdated"`
 	Downloaded          *bool `mapstructure:"downloaded" json:"downloaded"`
 	Transferred         *bool `mapstructure:"transferred" json:"transferred" default:"true"`
 	Washed              *bool `mapstructure:"washed" json:"washed" default:"true"`
 	Error               *bool `mapstructure:"error" json:"error" default:"true"`
+}
+
+func (c Config) VersionUpdatesEnabled() bool {
+	return c.Enabled && c.Type != "" && (c.NoticePoints.VersionUpdated == nil || *c.NoticePoints.VersionUpdated)
+}
+
+func (a *Adapter) NoticeVersionUpdated(ctx context.Context, req notice.VersionUpdate) error {
+	config, notifier := a.snapshot()
+	if !config.VersionUpdatesEnabled() {
+		return nil
+	}
+	return notifier.NoticeVersionUpdated(ctx, req)
 }
 
 func (a *Adapter) Reload(config interface{}) error {
@@ -64,9 +79,14 @@ func (a *Adapter) Reload(config interface{}) error {
 		notifier = bark.NewBarkNotifier(cfg.Bark)
 	}
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.config.VersionUpdatesEnabled() && !cfg.VersionUpdatesEnabled() {
+		if err := a.discardVersionNotice(); err != nil {
+			return err
+		}
+	}
 	a.config = *cfg
 	a.notifier = notifier
-	a.mu.Unlock()
 	return nil
 }
 

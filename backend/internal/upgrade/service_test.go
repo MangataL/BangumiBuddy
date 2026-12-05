@@ -34,7 +34,7 @@ func runVersion(t *testing.T, db *gorm.DB, v string) *Service {
 	t.Helper()
 	s, err := prepare(db, v, testReleases)
 	require.NoError(t, err)
-	require.NoError(t, s.RecordStartup())
+	require.NoError(t, s.RecordStartup(true))
 	return s
 }
 
@@ -104,6 +104,6 @@ func TestAdoptionUpgradeRestartAndRollback(t *testing.T) {
 func TestEmbeddedRelease(t *testing.T) {
 	s, err := Prepare(openDatabase(t))
 	require.NoError(t, err)
-	require.NoError(t, s.RecordStartup())
+	require.NoError(t, s.RecordStartup(true))
 	expectReleases(t, s, "", []string{s.releases[0].Version}, nil)
 }

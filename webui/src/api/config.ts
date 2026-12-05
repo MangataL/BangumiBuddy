@@ -221,6 +221,7 @@ export interface NoticeConfig {
     downloaded: boolean;
     transferred: boolean;
     washed: boolean;
+    versionUpdated: boolean;
     error: boolean;
   };
 }
@@ -259,6 +260,7 @@ export function normalizeNoticeConfig(
       downloaded: config.noticePoints?.downloaded ?? false,
       transferred: config.noticePoints?.transferred ?? true,
       washed: config.noticePoints?.washed ?? true,
+      versionUpdated: config.noticePoints?.versionUpdated ?? true,
       error: config.noticePoints?.error ?? true,
     },
   };

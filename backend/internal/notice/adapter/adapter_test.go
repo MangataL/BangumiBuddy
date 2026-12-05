@@ -2,13 +2,18 @@ package adapter
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/MangataL/BangumiBuddy/internal/notice"
+	"github.com/MangataL/BangumiBuddy/internal/notice/bark"
 )
 
 type spyNotifier struct {
@@ -102,4 +107,36 @@ func TestAdapter_NoticeWashedFiltering(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestVersionNoticeOptOut(t *testing.T) {
+	req := notice.VersionUpdate{Title: "升级", Body: "v1.3.0"}
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
+		require.Equal(t, req.Title, payload["title"])
+		require.Equal(t, req.Body, payload["body"])
+		calls.Add(1)
+	}))
+	t.Cleanup(server.Close)
+	cfg := Config{Enabled: true, Type: "bark", Bark: bark.Config{ServerPath: server.URL}}
+	discards := 0
+	a := NewAdapter(cfg, nil, func() error { discards++; return nil })
+	require.NoError(t, a.NoticeVersionUpdated(t.Context(), req))
+	require.EqualValues(t, 1, calls.Load())
+	cfg.NoticePoints.VersionUpdated = boolPtr(false)
+	require.NoError(t, a.Reload(&cfg))
+	require.NoError(t, a.NoticeVersionUpdated(t.Context(), req))
+	require.EqualValues(t, 1, calls.Load())
+	require.Equal(t, 1, discards)
+	cfg.NoticePoints.VersionUpdated = boolPtr(true)
+	require.NoError(t, a.Reload(&cfg))
+	require.NoError(t, a.NoticeVersionUpdated(t.Context(), req))
+	require.EqualValues(t, 2, calls.Load())
+	cfg.Enabled = false
+	require.NoError(t, a.Reload(&cfg))
+	require.NoError(t, a.NoticeVersionUpdated(t.Context(), req))
+	require.EqualValues(t, 2, calls.Load())
+	require.Equal(t, 2, discards)
 }

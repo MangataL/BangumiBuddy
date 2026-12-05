@@ -15,6 +15,10 @@ func (r *Repo) GetNoticeConfig() (adapter.Config, error) {
 		defaultTrue := true
 		config.NoticePoints.Washed = &defaultTrue
 	}
+	if config.NoticePoints.VersionUpdated == nil {
+		defaultTrue := true
+		config.NoticePoints.VersionUpdated = &defaultTrue
+	}
 	return config, nil
 }
 

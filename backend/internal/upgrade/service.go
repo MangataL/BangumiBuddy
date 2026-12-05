@@ -55,6 +55,8 @@ type upgradeState struct {
 	CurrentVersion      string
 	PreviousVersion     string
 	AcknowledgedVersion string
+	NoticeHighVersion   string
+	PendingNoticeFrom   *string // nil means settled; an empty version means the previous release is unknown.
 }
 
 func (state upgradeState) includes(version string) bool {
@@ -118,14 +120,15 @@ func validRelease(v string) bool {
 }
 
 // RecordStartup is called once dependencies are ready and the listener is bound.
-func (s *Service) RecordStartup() error {
+func (s *Service) RecordStartup(notify bool) error {
 	return s.db.Transaction(func(tx *gorm.DB) error {
 		var state upgradeState
 		if err := tx.First(&state, 1).Error; err != nil {
 			return err
 		}
+		state.recordNotice(s.version, notify)
 		if state.CurrentVersion == s.version {
-			return nil
+			return tx.Save(&state).Error
 		}
 		if state.FirstTrackedVersion == "" {
 			state.FirstTrackedVersion = s.version

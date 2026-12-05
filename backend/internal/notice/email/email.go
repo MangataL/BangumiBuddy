@@ -529,3 +529,7 @@ func (n *notifier) NoticeWashed(ctx context.Context, req notice.NoticeWashedReq)
 	subject, htmlBody := buildWashedEmail(req)
 	return n.sendEmail(subject, htmlBody)
 }
+
+func (n *notifier) NoticeVersionUpdated(ctx context.Context, req notice.VersionUpdate) error {
+	return n.sendEmail(req.Title, `<div style="white-space: pre-wrap">`+html.EscapeString(req.Body)+`</div>`)
+}
