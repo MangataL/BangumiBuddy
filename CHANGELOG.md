@@ -2,7 +2,11 @@
 
 ## 维护应用内更新说明
 
-发布前，在 `backend/internal/upgrade/releases.json` 顶部添加新版本，保留旧条目。用 `version` 填写完整标签（如 `v1.2.6`），用 `features`、`fixes` 和 `breakingChanges` 分别列出新的功能、缺陷修复和破坏性变更。没有内容的分组可以省略。发布脚本将传入的标签写入二进制文件，本地构建默认使用清单首项。
+在 Codex 手动选择 `$release`，或在 Cursor、Gemini CLI 中输入 `/release`。可附正式版本号（如 `v1.2.6`），也可附「仅预览」。默认递增补丁版本。命令会从上个标签起整理中文说明，创建或更新指向 `main` 的 `release/vX.Y.Z` PR。
+
+发布 PR 只在 `backend/internal/upgrade/releases.json` 顶部新增一个条目。请核对功能、修复与升级提醒。应用内「版本与更新」和 GitHub Release 共用这份清单。CI 运行前后端测试，启动 amd64 和 arm64 容器，并从应用 API 核对实际运行版本。
+
+合并发布 PR 即确认发布。GitHub Actions 验证合并提交后，将对应镜像发布到 `mangatal/bangumi-buddy:vX.Y.Z`，创建 Git 标签和 GitHub Release，最后更新 `latest`。首次发布前，在仓库 Actions 的 Variables 中配置 `DOCKERHUB_USERNAME`，在 Secrets 中配置可推送该镜像的 `DOCKERHUB_TOKEN`。若任务中断，在原 Actions 运行页面重跑失败任务。
 
 
 ### [1.1.5](https://github.com/MangataL/BangumiBuddy/compare/v1.1.4...v1.1.5) (2025-11-15)
