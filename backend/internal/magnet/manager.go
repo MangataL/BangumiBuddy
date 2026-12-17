@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/url"
 	"os"
@@ -470,45 +469,48 @@ func (m *Manager) AddSubtitles(ctx context.Context, req AddSubtitlesReq) AddSubt
 	return resp
 }
 
-// copySubtitleFile 拷贝字幕文件到目标位置
+// copySubtitleFile 原子拷贝字幕文件到目标位置，源与目标为同一文件时安全跳过。
 func (m *Manager) copySubtitleFile(sourcePath, targetPath string) error {
-	// 确保目标目录存在
-	targetDir := filepath.Dir(targetPath)
-	if err := os.MkdirAll(targetDir, 0755); err != nil {
-		return fmt.Errorf("创建目标目录失败: %w", err)
+	srcInfo, err := os.Stat(sourcePath)
+	if err != nil {
+		return fmt.Errorf("读取源文件失败: %w", err)
+	}
+	if dstInfo, statErr := os.Stat(targetPath); statErr == nil && os.SameFile(srcInfo, dstInfo) {
+		return nil
 	}
 
-	// 打开源文件
 	sourceFile, err := os.Open(sourcePath)
 	if err != nil {
 		return fmt.Errorf("打开源文件失败: %w", err)
 	}
 	defer sourceFile.Close()
 
-	// 创建目标文件
-	targetFile, err := os.Create(targetPath)
+	// 服务器目录复制不套用浏览器上传的 10MB 上限，仅在完成后校验写入字节数与源文件一致。
+	written, err := writeSubtitleAtomically(targetPath, sourceFile, 0, filepath.Base(sourcePath))
 	if err != nil {
-		return fmt.Errorf("创建目标文件失败: %w", err)
+		return err
 	}
-	defer targetFile.Close()
-
-	// 拷贝文件内容
-	if _, err := io.Copy(targetFile, sourceFile); err != nil {
-		return fmt.Errorf("拷贝文件内容失败: %w", err)
+	if written != srcInfo.Size() {
+		return fmt.Errorf("拷贝字幕文件不完整: 预期 %d 字节，实际写入 %d 字节", srcInfo.Size(), written)
 	}
-
 	return nil
 }
 
 func (m *Manager) moveSubtitleFile(ctx context.Context, src, dst string) error {
-	// 确保目标目录存在
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return fmt.Errorf("读取源文件失败: %w", err)
+	}
+	if dstInfo, statErr := os.Stat(dst); statErr == nil && os.SameFile(srcInfo, dstInfo) {
+		return nil
+	}
 	targetDir := filepath.Dir(dst)
 	if err := os.MkdirAll(targetDir, 0755); err != nil {
 		return err
 	}
 	// 尝试直接移动
 	if err := os.Rename(src, dst); err != nil {
-		// 如果移动失败（可能是跨分区），尝试先拷贝再删除
+		// 如果移动失败（可能是跨分区），尝试原子拷贝后再删除
 		if err = m.copySubtitleFile(src, dst); err != nil {
 			return err
 		}
@@ -771,16 +773,41 @@ func (m *Manager) previewMatchOneSubtitle(
 			TargetExists:  statErr == nil,
 		}
 	}
-	// 先找有没有同名文件
+	// 先按最长完整点分前缀匹配同名视频，避免短前缀（如 Film.mkv）截胡长名称（如 Film.v2.mkv）
+	subBase := filepath.Base(subtitleFile)
+	bestLen := 0
+	var matchedSameBase []TorrentFile
 	for _, mf := range mediaFiles {
-		subtitlePerfix := utils.GetFileBaseName(filepath.Base(mf.FileName)) + "."
-		if strings.HasPrefix(filepath.Base(subtitleFile), subtitlePerfix) {
-			return makeResult(mf.FileName, filepath.Base(subtitleFile))
+		prefix := utils.GetFileBaseName(filepath.Base(mf.FileName)) + "."
+		if !strings.HasPrefix(subBase, prefix) {
+			continue
+		}
+		switch {
+		case len(prefix) > bestLen:
+			bestLen = len(prefix)
+			matchedSameBase = []TorrentFile{mf}
+		case len(prefix) == bestLen:
+			matchedSameBase = append(matchedSameBase, mf)
+		}
+	}
+	if len(matchedSameBase) == 1 {
+		return makeResult(matchedSameBase[0].FileName, subBase)
+	}
+	if len(matchedSameBase) > 1 {
+		return AddSubtitlesResult{
+			SubtitleFile: subtitleFile,
+			Error:        "多个视频与该字幕前缀匹配，请直接选择具体目标视频",
 		}
 	}
 
 	makeAddSubtitlesResult := func(mf, subtitleFile string) AddSubtitlesResult {
 		newFileName := m.generateSubtitleFileName(mf, subtitleFile, extensionLevel)
+		if !utils.IsSubtitleFile(newFileName) {
+			return AddSubtitlesResult{
+				SubtitleFile: subtitleFile,
+				Error:        "扩展层级设置导致重命名后缺少有效字幕后缀，请将扩展层级设为至少 1 或留空",
+			}
+		}
 		return makeResult(mf, newFileName)
 	}
 

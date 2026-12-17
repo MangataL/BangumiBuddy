@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -401,7 +402,9 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { retu
 
 func TestMediaUploadSubtitles(t *testing.T) {
 	var uploaded map[string]string
+	var uploadCalls int
 	var syncedFiles []string
+	downloadStatus := downloader.TorrentStatusDownloaded
 	transferable := []string{"Season 1/Show - 01.mkv", "Season 1/Show - 02.mkv"}
 
 	m := mediaMagnetStub{
@@ -435,6 +438,7 @@ func TestMediaUploadSubtitles(t *testing.T) {
 			return magnet.PreviewAddSubtitlesResp{SubtileFiles: out}, nil
 		},
 		upload: func(req magnet.UploadSubtitlesReq) (magnet.AddSubtitlesResp, error) {
+			uploadCalls++
 			uploaded = make(map[string]string, len(req.Subtitles))
 			succeeded := make([]string, 0, len(req.Subtitles))
 			for _, sub := range req.Subtitles {
@@ -452,9 +456,17 @@ func TestMediaUploadSubtitles(t *testing.T) {
 			}, nil
 		},
 	}
+	taskFiles := []magnet.TorrentFile{
+		{FileName: "Season 1/Show - 01.mkv", Media: true, Download: true},
+		{FileName: "Season 1/Show - 02.mkv", Media: true, Download: true},
+	}
 	w := mediaWebStub{
 		getMagnet: func(id string) (web.MagnetTask, error) {
-			return web.MagnetTask{TransferableFiles: transferable}, nil
+			return web.MagnetTask{
+				DownloadStatus:    downloadStatus,
+				TransferableFiles: transferable,
+				Task:              magnet.Task{Torrent: magnet.Torrent{Files: taskFiles}},
+			}, nil
 		},
 		transferMagnet: func(id string, req transfer.MagnetTransferReq) (transfer.MagnetTransferResult, error) {
 			syncedFiles = req.FileNames
@@ -462,12 +474,14 @@ func TestMediaUploadSubtitles(t *testing.T) {
 		},
 	}
 
+	remoteStatus := http.StatusOK
+	remoteBody := "remote-sub-body"
 	origClient := subtitleURLClient
 	subtitleURLClient = &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			return &http.Response{
-				StatusCode: http.StatusOK,
-				Body:       io.NopCloser(strings.NewReader("remote-sub-body")),
+				StatusCode: remoteStatus,
+				Body:       io.NopCloser(strings.NewReader(remoteBody)),
 				Header:     make(http.Header),
 			}, nil
 		}),
@@ -500,7 +514,8 @@ func TestMediaUploadSubtitles(t *testing.T) {
 	require.Equal(t, "1\n00:00:01,000 --> 00:00:02,000\nhi", uploaded["Season 1/Show - 02.tc.srt"])
 	require.Equal(t, []string{"Season 1/Show - 01.mkv", "Season 1/Show - 02.mkv"}, syncedFiles)
 
-	// 3. 公网 HTTPS 直链下载 + 视频下载中跳过同步
+	// 3. 公网 HTTPS 直链下载 + 下载中（已选下载）跳过同步，准确提示等待下载完成
+	downloadStatus = downloader.TorrentStatusDownloading
 	transferable = nil
 	syncedFiles = nil
 	res = callMediaTool(t, write, "upload_subtitles", map[string]any{
@@ -510,10 +525,68 @@ func TestMediaUploadSubtitles(t *testing.T) {
 		},
 	}, false)
 	require.Contains(t, res, `"status":"skipped"`)
+	require.Contains(t, res, "正在下载中（完成后将随任务自动入库）")
+	require.Contains(t, res, "Season 1/Show - 01.mkv")
 	require.Equal(t, "remote-sub-body", uploaded["Season 1/Show - 01.sc.ass"])
 	require.Empty(t, syncedFiles)
 
-	// 4. 目标冲突拦截 & SSRF / 非 HTTPS 拦截
+	// 3a. 下载中任务但匹配到未勾选下载的视频，不得承诺自动入库；任务暂停时亦不得称正在下载
+	taskFiles[1].Download = false
+	res = callMediaTool(t, write, "upload_subtitles", map[string]any{
+		"taskID":    "task-1",
+		"subtitles": []map[string]any{{"fileName": "ep02.tc.srt", "content": "sub2"}},
+	}, false)
+	require.Contains(t, res, `"status":"skipped"`)
+	require.Contains(t, res, "未选中下载（不会自动入库）")
+	require.NotContains(t, res, "正在下载中")
+
+	downloadStatus = downloader.TorrentStatusDownloadPaused
+	res = callMediaTool(t, write, "upload_subtitles", map[string]any{
+		"taskID":    "task-1",
+		"subtitles": []map[string]any{{"fileName": "ep01.sc.ass", "content": "sub1"}},
+	}, false)
+	require.Contains(t, res, `"status":"skipped"`)
+	require.Contains(t, res, "任务暂不可入库")
+	require.NotContains(t, res, "正在下载中")
+
+	// 3b. 任务已完成但混合批次含未选下载视频：同步可转移项并在 skipped 中披露差集
+	downloadStatus = downloader.TorrentStatusDownloaded
+	transferable = []string{"Season 1/Show - 01.mkv"}
+	syncedFiles = nil
+	res = callMediaTool(t, write, "upload_subtitles", map[string]any{
+		"taskID": "task-1",
+		"subtitles": []map[string]any{
+			{"fileName": "ep01.sc.ass", "content": "sub1"},
+			{"fileName": "ep02.tc.srt", "content": "sub2"},
+		},
+	}, false)
+	require.Contains(t, res, `"status":"synced"`)
+	require.Equal(t, []string{"Season 1/Show - 01.mkv"}, syncedFiles)
+	require.Contains(t, res, `"skipped":["Season 1/Show - 02.mkv"]`)
+	require.Contains(t, res, "未选中下载（不会自动入库）")
+	taskFiles[1].Download = true
+
+	// 3c. 直链返回 204 / 206 / 空 200 均拒绝写入
+	callsBeforeEmpty := uploadCalls
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{http.StatusNoContent, ""},
+		{http.StatusPartialContent, "partial"},
+		{http.StatusOK, ""},
+	} {
+		remoteStatus, remoteBody = tc.status, tc.body
+		callMediaTool(t, write, "upload_subtitles", map[string]any{
+			"taskID":    "task-1",
+			"subtitles": []map[string]any{{"fileName": "ep01.sc.ass", "url": "https://subs.example.com/ep01.sc.ass"}},
+		}, true)
+	}
+	require.Equal(t, callsBeforeEmpty, uploadCalls)
+	remoteStatus, remoteBody = http.StatusOK, "remote-sub-body"
+
+	// 4. 目标冲突拦截（确认零写入）& SSRF / 非 HTTPS 拦截
+	callsBeforeConflict := uploadCalls
 	callMediaTool(t, write, "upload_subtitles", map[string]any{
 		"taskID": "task-1",
 		"subtitles": []map[string]any{
@@ -521,6 +594,7 @@ func TestMediaUploadSubtitles(t *testing.T) {
 			{"fileName": "dup01.sc.ass", "content": "b"},
 		},
 	}, true)
+	require.Equal(t, callsBeforeConflict, uploadCalls)
 	for _, badURL := range []string{
 		"http://subs.example.com/ep01.ass",
 		"https://127.0.0.1/ep01.ass",
@@ -534,7 +608,24 @@ func TestMediaUploadSubtitles(t *testing.T) {
 		}, true)
 	}
 
-	// 5. 公网 IP 判断边界测试
+	// 5. 生产 newSafeSubtitleHTTPClient 实际拨号拦截与重定向策略测试
+	safeClient := newSafeSubtitleHTTPClient()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	transport := safeClient.Transport.(*http.Transport)
+	_, err = transport.DialContext(t.Context(), "tcp", ln.Addr().String())
+	require.ErrorContains(t, err, "不允许访问非公网 IP")
+
+	reqOK, _ := http.NewRequest(http.MethodGet, "https://subs.example.com/hop", nil)
+	reqHTTP, _ := http.NewRequest(http.MethodGet, "http://subs.example.com/hop", nil)
+	reqPriv, _ := http.NewRequest(http.MethodGet, "https://127.0.0.1/hop", nil)
+	require.NoError(t, safeClient.CheckRedirect(reqOK, make([]*http.Request, 1)))
+	require.Error(t, safeClient.CheckRedirect(reqOK, make([]*http.Request, 5)))
+	require.Error(t, safeClient.CheckRedirect(reqHTTP, make([]*http.Request, 1)))
+	require.Error(t, safeClient.CheckRedirect(reqPriv, make([]*http.Request, 1)))
+
+	// 6. 公网 IP 判断边界测试
 	require.True(t, isPublicSubtitleAddr(netip.MustParseAddr("1.1.1.1")))
 	require.False(t, isPublicSubtitleAddr(netip.MustParseAddr("127.0.0.1")))
 	require.False(t, isPublicSubtitleAddr(netip.MustParseAddr("10.0.0.1")))

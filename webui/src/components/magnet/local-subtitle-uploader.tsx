@@ -25,6 +25,7 @@ export function isSupportedSubtitleFileName(name: string): boolean {
 export interface MergeSubtitleFilesResult {
   files: File[];
   ignoredCount: number;
+  emptyFiles: string[];
   oversizedFiles: string[];
   replacedNames: string[];
   totalExceeded: boolean;
@@ -37,6 +38,7 @@ export function mergeSubtitleFiles(
   const next = [...existing];
   let totalSize = existing.reduce((sum, f) => sum + f.size, 0);
   let ignoredCount = 0;
+  const emptyFiles: string[] = [];
   const oversizedFiles: string[] = [];
   const replacedNames: string[] = [];
   let totalExceeded = false;
@@ -44,6 +46,10 @@ export function mergeSubtitleFiles(
   for (const file of incoming) {
     if (!isSupportedSubtitleFileName(file.name)) {
       ignoredCount++;
+      continue;
+    }
+    if (file.size === 0) {
+      emptyFiles.push(file.name);
       continue;
     }
     if (file.size > MAX_SUBTITLE_FILE_SIZE) {
@@ -72,6 +78,7 @@ export function mergeSubtitleFiles(
   return {
     files: next,
     ignoredCount,
+    emptyFiles,
     oversizedFiles,
     replacedNames,
     totalExceeded,
@@ -111,6 +118,13 @@ export function LocalSubtitleUploader({
       toast({
         title: "已忽略不支持的文件",
         description: `暂仅支持直接上传字幕文件（${SUPPORTED_SUBTITLE_EXTENSIONS.join(" / ")}），已忽略 ${result.ignoredCount} 个文件`,
+      });
+    }
+    if (result.emptyFiles.length > 0) {
+      toast({
+        title: "已忽略空字幕文件",
+        description: `文件内容为空，未加入列表：${result.emptyFiles.join("、")}`,
+        variant: "destructive",
       });
     }
     if (result.oversizedFiles.length > 0) {

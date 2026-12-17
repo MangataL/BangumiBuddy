@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"strconv"
 
@@ -160,37 +161,19 @@ func (r *Router) UploadSubtitles(c *gin.Context) {
 		return
 	}
 
-	var totalSize int64
-	opened := make([]io.Closer, 0, len(files))
+	items, opened, status, err := openUploadedSubtitles(files, targets)
 	defer func() {
 		for _, closer := range opened {
 			_ = closer.Close()
 		}
 	}()
-
-	items := make([]magnet.UploadedSubtitle, 0, len(files))
-	for i, header := range files {
-		if header.Size > magnet.MaxSubtitleFileSize {
-			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": fmt.Sprintf("字幕 %s 超过单文件大小上限（10MB）", header.Filename)})
+	if err != nil {
+		if status == http.StatusRequestEntityTooLarge {
+			c.JSON(status, gin.H{"error": err.Error()})
 			return
 		}
-		totalSize += header.Size
-		if totalSize > magnet.MaxSubtitleUploadTotalSize {
-			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "单次上传字幕总大小超过上限（50MB）"})
-			return
-		}
-		f, err := header.Open()
-		if err != nil {
-			writeError(c, fmt.Errorf("读取上传文件 %s 失败: %w", header.Filename, err))
-			return
-		}
-		opened = append(opened, f)
-		items = append(items, magnet.UploadedSubtitle{
-			SourceName:    header.Filename,
-			TargetRelPath: targets[i],
-			Size:          header.Size,
-			Content:       io.LimitReader(f, magnet.MaxSubtitleFileSize+1),
-		})
+		writeError(c, err)
+		return
 	}
 
 	resp, err := r.magnet.UploadSubtitles(c.Request.Context(), magnet.UploadSubtitlesReq{
@@ -202,6 +185,36 @@ func (r *Router) UploadSubtitles(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, resp)
+}
+
+func openUploadedSubtitles(files []*multipart.FileHeader, targets []string) ([]magnet.UploadedSubtitle, []io.Closer, int, error) {
+	var totalSize int64
+	opened := make([]io.Closer, 0, len(files))
+	items := make([]magnet.UploadedSubtitle, 0, len(files))
+	for i, header := range files {
+		if header.Size == 0 {
+			return nil, opened, http.StatusBadRequest, errs.NewBadRequest(fmt.Sprintf("字幕 %s 内容为空", header.Filename))
+		}
+		if header.Size > magnet.MaxSubtitleFileSize {
+			return nil, opened, http.StatusRequestEntityTooLarge, fmt.Errorf("字幕 %s 超过单文件大小上限（10MB）", header.Filename)
+		}
+		totalSize += header.Size
+		if totalSize > magnet.MaxSubtitleUploadTotalSize {
+			return nil, opened, http.StatusRequestEntityTooLarge, errors.New("单次上传字幕总大小超过上限（50MB）")
+		}
+		f, err := header.Open()
+		if err != nil {
+			return nil, opened, http.StatusInternalServerError, fmt.Errorf("读取上传文件 %s 失败: %w", header.Filename, err)
+		}
+		opened = append(opened, f)
+		items = append(items, magnet.UploadedSubtitle{
+			SourceName:    header.Filename,
+			TargetRelPath: targets[i],
+			Size:          header.Size,
+			Content:       io.LimitReader(f, magnet.MaxSubtitleFileSize+1),
+		})
+	}
+	return items, opened, http.StatusOK, nil
 }
 
 // PreviewAddSubtitles 预览添加字幕

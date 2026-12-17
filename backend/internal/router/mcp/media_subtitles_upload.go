@@ -17,9 +17,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/MangataL/BangumiBuddy/internal/downloader"
 	"github.com/MangataL/BangumiBuddy/internal/magnet"
 	"github.com/MangataL/BangumiBuddy/internal/mcpoauth"
 	"github.com/MangataL/BangumiBuddy/internal/transfer"
+	"github.com/MangataL/BangumiBuddy/internal/web"
 )
 
 type uploadSubtitleItem struct {
@@ -70,169 +72,255 @@ func registerUploadSubtitlesTool(c *catalog, d Dependencies) {
 		"直接上传字幕内容（UTF-8 文本、Base64 或公网 HTTPS 直链）到磁力任务下载目录，目标已有同名字幕时可能覆盖；默认在视频已可入库时自动同步对应视频到媒体库。",
 		destructive,
 		func(ctx context.Context, in uploadSubtitlesInput) (uploadSubtitlesOutput, error) {
-			if strings.TrimSpace(in.TaskID) == "" {
-				return uploadSubtitlesOutput{}, errors.New("需提供磁力任务 ID")
-			}
-			if len(in.Subtitles) == 0 {
-				return uploadSubtitlesOutput{}, errors.New("需提供至少一个待上传的字幕")
-			}
-
-			fileNames := make([]string, 0, len(in.Subtitles))
-			seenNames := make(map[string]struct{}, len(in.Subtitles))
-			for _, item := range in.Subtitles {
-				if err := magnet.ValidateSubtitleFileName(item.FileName); err != nil {
-					return uploadSubtitlesOutput{}, errors.New("字幕文件名无效或格式不受支持")
-				}
-				if _, dup := seenNames[item.FileName]; dup {
-					return uploadSubtitlesOutput{}, errors.New("待上传字幕列表包含重复文件名")
-				}
-				sources := 0
-				if item.Content != "" {
-					sources++
-				}
-				if strings.TrimSpace(item.ContentBase64) != "" {
-					sources++
-				}
-				if strings.TrimSpace(item.URL) != "" {
-					sources++
-				}
-				if sources != 1 {
-					return uploadSubtitlesOutput{}, errors.New("每条字幕必须在 content、contentBase64、url 中恰选其一")
-				}
-				seenNames[item.FileName] = struct{}{}
-				fileNames = append(fileNames, item.FileName)
-			}
-
-			preview, err := d.Magnet.PreviewAddSubtitles(ctx, magnet.PreviewAddSubtitlesReq{
-				TaskID:            in.TaskID,
-				SubtitleFileNames: fileNames,
-				DstPath:           in.DstPath,
-				EpisodeLocation:   in.EpisodeLocation,
-				EpisodeOffset:     in.EpisodeOffset,
-				Season:            in.Season,
-				ExtensionLevel:    in.ExtensionLevel,
-			})
-			if err != nil {
-				return uploadSubtitlesOutput{}, errors.New("预览匹配字幕目标失败")
-			}
-
-			seenTargets := make(map[string]struct{}, len(in.Subtitles))
-			matches := make(map[string]magnet.AddSubtitlesResult, len(in.Subtitles))
-			for _, item := range in.Subtitles {
-				match, ok := preview.SubtileFiles[item.FileName]
-				if !ok || match.Error != "" || match.TargetRelPath == "" {
-					return uploadSubtitlesOutput{}, fmt.Errorf("字幕 %s 无法匹配到目标视频，请先调用 preview_subtitle_matches 检查", item.FileName)
-				}
-				cleanTarget := filepath.ToSlash(filepath.Clean(filepath.FromSlash(match.TargetRelPath)))
-				if _, dup := seenTargets[cleanTarget]; dup {
-					return uploadSubtitlesOutput{}, errors.New("多个字幕重命名后目标路径冲突，请调整筛选或扩展层级")
-				}
-				seenTargets[cleanTarget] = struct{}{}
-				matches[item.FileName] = match
-			}
-
-			var totalSize int64
-			uploadItems := make([]magnet.UploadedSubtitle, 0, len(in.Subtitles))
-			for _, item := range in.Subtitles {
-				remaining := magnet.MaxSubtitleUploadTotalSize - totalSize
-				limit := magnet.MaxSubtitleFileSize
-				if remaining < limit {
-					limit = remaining
-				}
-				data, err := readUploadSubtitleBytes(ctx, item, limit)
-				if err != nil {
-					return uploadSubtitlesOutput{}, err
-				}
-				totalSize += int64(len(data))
-				match := matches[item.FileName]
-				uploadItems = append(uploadItems, magnet.UploadedSubtitle{
-					SourceName:    item.FileName,
-					TargetRelPath: match.TargetRelPath,
-					Size:          int64(len(data)),
-					Content:       bytes.NewReader(data),
-				})
-			}
-
-			result, err := d.Magnet.UploadSubtitles(ctx, magnet.UploadSubtitlesReq{
-				TaskID:    in.TaskID,
-				Subtitles: uploadItems,
-			})
-			if err != nil {
-				return uploadSubtitlesOutput{}, errors.New("上传写入字幕失败")
-			}
-
-			out := uploadSubtitlesOutput{
-				SuccessCount:  result.SuccessCount,
-				Written:       make([]uploadedSubtitleSummary, 0, len(result.SucceededSources)),
-				FailedDetails: make(map[string]string, len(result.FailedDetails)),
-			}
-			for name := range result.FailedDetails {
-				out.FailedDetails[name] = "写入字幕失败"
-			}
-			mediaPaths := make([]string, 0, len(result.SucceededSources))
-			seenMedia := make(map[string]struct{}, len(result.SucceededSources))
-			for _, src := range result.SucceededSources {
-				match := matches[src]
-				out.Written = append(out.Written, uploadedSubtitleSummary{
-					FileName:      src,
-					NewFileName:   match.NewFileName,
-					MediaFilePath: match.MediaFilePath,
-				})
-				if match.MediaFilePath != "" {
-					if _, dup := seenMedia[match.MediaFilePath]; !dup {
-						seenMedia[match.MediaFilePath] = struct{}{}
-						mediaPaths = append(mediaPaths, match.MediaFilePath)
-					}
-				}
-			}
-
-			syncEnabled := in.SyncToLibrary == nil || *in.SyncToLibrary
-			if !syncEnabled {
-				out.Sync = subtitleLibrarySyncOutput{Status: "disabled", Message: "已跳过媒体库同步"}
-				return out, nil
-			}
-			if result.SuccessCount == 0 || len(mediaPaths) == 0 || d.Web == nil {
-				out.Sync = subtitleLibrarySyncOutput{Status: "skipped", Message: "无需要同步到媒体库的视频"}
-				return out, nil
-			}
-
-			taskInfo, err := d.Web.GetMagnetTask(ctx, in.TaskID)
-			if err != nil {
-				out.Sync = subtitleLibrarySyncOutput{Status: "partial_failed", Message: "字幕已写入下载目录，但读取任务入库状态失败"}
-				return out, nil
-			}
-			transferable := make([]string, 0, len(mediaPaths))
-			for _, path := range mediaPaths {
-				if slices.Contains(taskInfo.TransferableFiles, path) {
-					transferable = append(transferable, path)
-				}
-			}
-			if len(transferable) == 0 {
-				out.Sync = subtitleLibrarySyncOutput{Status: "skipped", Message: "视频尚未下载完成，下载完成后将随任务自动入库"}
-				return out, nil
-			}
-
-			tr, err := d.Web.TransferMagnetFiles(ctx, in.TaskID, transfer.MagnetTransferReq{FileNames: transferable})
-			if err != nil {
-				out.Sync = subtitleLibrarySyncOutput{Status: "partial_failed", Message: "字幕已写入下载目录，但同步媒体库失败"}
-				return out, nil
-			}
-			status := "synced"
-			message := "已同步到媒体库"
-			if len(tr.Failed) > 0 {
-				status = "partial_failed"
-				message = "字幕已写入下载目录，部分视频同步媒体库失败"
-			}
-			out.Sync = subtitleLibrarySyncOutput{
-				Status:    status,
-				Message:   message,
-				Warning:   tr.Warning,
-				Succeeded: tr.Succeeded,
-				Skipped:   tr.Skipped,
-				Failed:    tr.Failed,
-			}
-			return out, nil
+			return handleUploadSubtitles(ctx, d, in)
 		})
+}
+
+func handleUploadSubtitles(ctx context.Context, d Dependencies, in uploadSubtitlesInput) (uploadSubtitlesOutput, error) {
+	fileNames, err := validateUploadSubtitlesInput(in)
+	if err != nil {
+		return uploadSubtitlesOutput{}, err
+	}
+	matches, err := matchUploadSubtitles(ctx, d.Magnet, in, fileNames)
+	if err != nil {
+		return uploadSubtitlesOutput{}, err
+	}
+	uploadItems, err := buildUploadedSubtitles(ctx, in.Subtitles, matches)
+	if err != nil {
+		return uploadSubtitlesOutput{}, err
+	}
+
+	result, err := d.Magnet.UploadSubtitles(ctx, magnet.UploadSubtitlesReq{
+		TaskID:    in.TaskID,
+		Subtitles: uploadItems,
+	})
+	if err != nil {
+		return uploadSubtitlesOutput{}, errors.New("上传写入字幕失败")
+	}
+
+	out, mediaPaths := buildUploadSubtitlesOutput(result, matches)
+	syncEnabled := in.SyncToLibrary == nil || *in.SyncToLibrary
+	out.Sync = syncUploadedSubtitles(ctx, d.Web, in.TaskID, syncEnabled, mediaPaths)
+	return out, nil
+}
+
+func validateUploadSubtitlesInput(in uploadSubtitlesInput) ([]string, error) {
+	if strings.TrimSpace(in.TaskID) == "" {
+		return nil, errors.New("需提供磁力任务 ID")
+	}
+	if len(in.Subtitles) == 0 {
+		return nil, errors.New("需提供至少一个待上传的字幕")
+	}
+
+	fileNames := make([]string, 0, len(in.Subtitles))
+	seenNames := make(map[string]struct{}, len(in.Subtitles))
+	for _, item := range in.Subtitles {
+		if err := magnet.ValidateSubtitleFileName(item.FileName); err != nil {
+			return nil, errors.New("字幕文件名无效或格式不受支持")
+		}
+		if _, dup := seenNames[item.FileName]; dup {
+			return nil, errors.New("待上传字幕列表包含重复文件名")
+		}
+		if countSubtitleSources(item) != 1 {
+			return nil, errors.New("每条字幕必须在 content、contentBase64、url 中恰选其一")
+		}
+		seenNames[item.FileName] = struct{}{}
+		fileNames = append(fileNames, item.FileName)
+	}
+	return fileNames, nil
+}
+
+func countSubtitleSources(item uploadSubtitleItem) int {
+	sources := 0
+	if item.Content != "" {
+		sources++
+	}
+	if strings.TrimSpace(item.ContentBase64) != "" {
+		sources++
+	}
+	if strings.TrimSpace(item.URL) != "" {
+		sources++
+	}
+	return sources
+}
+
+func matchUploadSubtitles(ctx context.Context, m magnet.Interface, in uploadSubtitlesInput, fileNames []string) (map[string]magnet.AddSubtitlesResult, error) {
+	preview, err := m.PreviewAddSubtitles(ctx, magnet.PreviewAddSubtitlesReq{
+		TaskID:            in.TaskID,
+		SubtitleFileNames: fileNames,
+		DstPath:           in.DstPath,
+		EpisodeLocation:   in.EpisodeLocation,
+		EpisodeOffset:     in.EpisodeOffset,
+		Season:            in.Season,
+		ExtensionLevel:    in.ExtensionLevel,
+	})
+	if err != nil {
+		return nil, errors.New("预览匹配字幕目标失败")
+	}
+
+	seenTargets := make(map[string]struct{}, len(fileNames))
+	matches := make(map[string]magnet.AddSubtitlesResult, len(fileNames))
+	for _, name := range fileNames {
+		match, ok := preview.SubtileFiles[name]
+		if !ok || match.Error != "" || match.TargetRelPath == "" {
+			return nil, fmt.Errorf("字幕 %s 无法匹配到目标视频，请先调用 preview_subtitle_matches 检查", name)
+		}
+		if err := magnet.ValidateSubtitleTargetRelPath(match.TargetRelPath); err != nil {
+			return nil, fmt.Errorf("字幕 %s 匹配出的目标路径无效，请调整匹配或扩展层级参数", name)
+		}
+		cleanTarget := filepath.ToSlash(filepath.Clean(filepath.FromSlash(match.TargetRelPath)))
+		if _, dup := seenTargets[cleanTarget]; dup {
+			return nil, errors.New("多个字幕重命名后目标路径冲突，请调整筛选或扩展层级")
+		}
+		seenTargets[cleanTarget] = struct{}{}
+		matches[name] = match
+	}
+	return matches, nil
+}
+
+func buildUploadedSubtitles(ctx context.Context, items []uploadSubtitleItem, matches map[string]magnet.AddSubtitlesResult) ([]magnet.UploadedSubtitle, error) {
+	var totalSize int64
+	uploadItems := make([]magnet.UploadedSubtitle, 0, len(items))
+	for _, item := range items {
+		limit := min(magnet.MaxSubtitleFileSize, magnet.MaxSubtitleUploadTotalSize-totalSize)
+		data, err := readUploadSubtitleBytes(ctx, item, limit)
+		if err != nil {
+			return nil, err
+		}
+		totalSize += int64(len(data))
+		uploadItems = append(uploadItems, magnet.UploadedSubtitle{
+			SourceName:    item.FileName,
+			TargetRelPath: matches[item.FileName].TargetRelPath,
+			Size:          int64(len(data)),
+			Content:       bytes.NewReader(data),
+		})
+	}
+	return uploadItems, nil
+}
+
+func buildUploadSubtitlesOutput(result magnet.AddSubtitlesResp, matches map[string]magnet.AddSubtitlesResult) (uploadSubtitlesOutput, []string) {
+	out := uploadSubtitlesOutput{
+		SuccessCount:  result.SuccessCount,
+		Written:       make([]uploadedSubtitleSummary, 0, len(result.SucceededSources)),
+		FailedDetails: make(map[string]string, len(result.FailedDetails)),
+	}
+	for name := range result.FailedDetails {
+		out.FailedDetails[name] = "写入字幕失败"
+	}
+	mediaPaths := make([]string, 0, len(result.SucceededSources))
+	seenMedia := make(map[string]struct{}, len(result.SucceededSources))
+	for _, src := range result.SucceededSources {
+		match := matches[src]
+		out.Written = append(out.Written, uploadedSubtitleSummary{
+			FileName:      src,
+			NewFileName:   match.NewFileName,
+			MediaFilePath: match.MediaFilePath,
+		})
+		if match.MediaFilePath != "" {
+			if _, dup := seenMedia[match.MediaFilePath]; !dup {
+				seenMedia[match.MediaFilePath] = struct{}{}
+				mediaPaths = append(mediaPaths, match.MediaFilePath)
+			}
+		}
+	}
+	return out, mediaPaths
+}
+
+type classifiedSyncMedia struct {
+	ready       []string
+	downloading []string
+	unselected  []string
+	unavailable []string
+}
+
+func (c classifiedSyncMedia) allSkipped() []string {
+	out := make([]string, 0, len(c.downloading)+len(c.unselected)+len(c.unavailable))
+	out = append(out, c.downloading...)
+	out = append(out, c.unselected...)
+	out = append(out, c.unavailable...)
+	return out
+}
+
+func (c classifiedSyncMedia) skipReasonSummary() string {
+	var parts []string
+	if len(c.downloading) > 0 {
+		parts = append(parts, fmt.Sprintf("正在下载中（完成后将随任务自动入库）：%s", strings.Join(c.downloading, "、")))
+	}
+	if len(c.unselected) > 0 {
+		parts = append(parts, fmt.Sprintf("未选中下载（不会自动入库）：%s", strings.Join(c.unselected, "、")))
+	}
+	if len(c.unavailable) > 0 {
+		parts = append(parts, fmt.Sprintf("任务暂不可入库（状态异常或下载清单未就绪）：%s", strings.Join(c.unavailable, "、")))
+	}
+	return strings.Join(parts, "；")
+}
+
+func classifyMediaForSync(taskInfo web.MagnetTask, mediaPaths []string) classifiedSyncMedia {
+	fileDownload := make(map[string]bool, len(taskInfo.Torrent.Files))
+	for _, f := range taskInfo.Torrent.Files {
+		fileDownload[f.FileName] = f.Download
+	}
+	downloading := taskInfo.DownloadStatus == downloader.TorrentStatusDownloading
+
+	var c classifiedSyncMedia
+	for _, path := range mediaPaths {
+		if slices.Contains(taskInfo.TransferableFiles, path) {
+			c.ready = append(c.ready, path)
+			continue
+		}
+		if selected, known := fileDownload[path]; known && !selected {
+			c.unselected = append(c.unselected, path)
+			continue
+		}
+		if downloading {
+			c.downloading = append(c.downloading, path)
+			continue
+		}
+		c.unavailable = append(c.unavailable, path)
+	}
+	return c
+}
+
+func syncUploadedSubtitles(ctx context.Context, w web.Interface, taskID string, syncEnabled bool, mediaPaths []string) subtitleLibrarySyncOutput {
+	if !syncEnabled {
+		return subtitleLibrarySyncOutput{Status: "disabled", Message: "已跳过媒体库同步"}
+	}
+	if len(mediaPaths) == 0 || w == nil {
+		return subtitleLibrarySyncOutput{Status: "skipped", Message: "无需要同步到媒体库的视频"}
+	}
+	taskInfo, err := w.GetMagnetTask(ctx, taskID)
+	if err != nil {
+		return subtitleLibrarySyncOutput{Status: "partial_failed", Message: "字幕已写入下载目录，但读取任务入库状态失败"}
+	}
+	classified := classifyMediaForSync(taskInfo, mediaPaths)
+	skippedByState := classified.allSkipped()
+	if len(classified.ready) == 0 {
+		return subtitleLibrarySyncOutput{
+			Status:  "skipped",
+			Message: classified.skipReasonSummary(),
+			Skipped: skippedByState,
+		}
+	}
+	tr, err := w.TransferMagnetFiles(ctx, taskID, transfer.MagnetTransferReq{FileNames: classified.ready})
+	if err != nil {
+		return subtitleLibrarySyncOutput{Status: "partial_failed", Message: "字幕已写入下载目录，但同步媒体库失败", Skipped: skippedByState}
+	}
+	allSkipped := append(append([]string(nil), tr.Skipped...), skippedByState...)
+	status, message := "synced", "已同步到媒体库"
+	if len(tr.Failed) > 0 {
+		status, message = "partial_failed", "字幕已写入下载目录，部分视频同步媒体库失败"
+	}
+	if reason := classified.skipReasonSummary(); reason != "" {
+		message = fmt.Sprintf("%s；未参与同步：%s", message, reason)
+	}
+	return subtitleLibrarySyncOutput{
+		Status:    status,
+		Message:   message,
+		Warning:   tr.Warning,
+		Succeeded: tr.Succeeded,
+		Skipped:   allSkipped,
+		Failed:    tr.Failed,
+	}
 }
 
 func readUploadSubtitleBytes(ctx context.Context, item uploadSubtitleItem, maxBytes int64) ([]byte, error) {
@@ -249,6 +337,9 @@ func readUploadSubtitleBytes(ctx context.Context, item uploadSubtitleItem, maxBy
 		raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(item.ContentBase64))
 		if err != nil {
 			return nil, fmt.Errorf("字幕 %s 的 Base64 内容无效", item.FileName)
+		}
+		if len(raw) == 0 {
+			return nil, fmt.Errorf("字幕 %s 内容为空", item.FileName)
 		}
 		if int64(len(raw)) > maxBytes {
 			return nil, fmt.Errorf("字幕 %s 超过大小上限", item.FileName)
@@ -287,12 +378,15 @@ func fetchPublicSubtitle(ctx context.Context, rawURL string, client *http.Client
 		return nil, errors.New("下载远程字幕失败")
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, fmt.Errorf("下载远程字幕失败（HTTP %d）", resp.StatusCode)
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("下载远程字幕失败（需返回完整 HTTP 200，实际 HTTP %d）", resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
 		return nil, errors.New("读取远程字幕内容失败")
+	}
+	if len(data) == 0 {
+		return nil, errors.New("远程字幕内容为空")
 	}
 	if int64(len(data)) > maxBytes {
 		return nil, errors.New("远程字幕文件超过大小上限")

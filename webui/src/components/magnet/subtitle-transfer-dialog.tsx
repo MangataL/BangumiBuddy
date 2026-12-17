@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import axios from "axios";
 import {
   Dialog,
@@ -61,9 +61,11 @@ interface SubtitleTransferDialogProps {
   onOpenChange: (open: boolean) => void;
   taskID: string;
   torrentFiles: TorrentFile[];
+  savedDownloadedFiles?: string[];
   downloadType: DownloadType;
   transferableNames?: Set<string>;
   transferDisabled?: boolean;
+  isDownloading?: boolean;
   transferHint?: string;
   onTransfer?: (fileNames: string[]) => Promise<MagnetTransferResult>;
   onSuccess?: () => void;
@@ -72,6 +74,11 @@ interface SubtitleTransferDialogProps {
 type ViewState = "selection" | "preview";
 type SourceMode = "upload" | "server";
 type TransferPhase = "idle" | "writing" | "syncing";
+
+interface PreviewSnapshot {
+  mode: SourceMode;
+  files: File[];
+}
 
 export function detectSingleMediaDirectory(files: TorrentFile[]): string | null {
   const dirs = new Set<string>();
@@ -87,14 +94,54 @@ function targetConflictKey(res: AddSubtitlesResult): string {
   return res.targetRelPath || res.targetPath || "";
 }
 
+function formatWriteFailureDetails(entries: [string, string][]): string {
+  return entries
+    .map(([k, v]) => `${k.split("/").pop()}: ${v}`)
+    .join("；");
+}
+
+function classifyMediaSyncPaths(
+  mediaPaths: string[],
+  opts: {
+    canSyncLibrary: boolean;
+    transferableNames?: Set<string>;
+    savedDownloadedSet: Set<string>;
+    isDownloading: boolean;
+  }
+) {
+  const ready: string[] = [];
+  const downloading: string[] = [];
+  const unselected: string[] = [];
+  const unavailable: string[] = [];
+  const seen = new Set<string>();
+  for (const mediaPath of mediaPaths) {
+    if (!mediaPath || seen.has(mediaPath)) continue;
+    seen.add(mediaPath);
+    if (opts.canSyncLibrary && opts.transferableNames?.has(mediaPath)) {
+      ready.push(mediaPath);
+      continue;
+    }
+    if (!opts.savedDownloadedSet.has(mediaPath)) {
+      unselected.push(mediaPath);
+    } else if (opts.isDownloading) {
+      downloading.push(mediaPath);
+    } else {
+      unavailable.push(mediaPath);
+    }
+  }
+  return { ready, downloading, unselected, unavailable };
+}
+
 export function SubtitleTransferDialog({
   open,
   onOpenChange,
   taskID,
   torrentFiles,
+  savedDownloadedFiles,
   downloadType,
   transferableNames,
   transferDisabled = false,
+  isDownloading = false,
   transferHint,
   onTransfer,
   onSuccess,
@@ -118,20 +165,28 @@ export function SubtitleTransferDialog({
   const [preserveOriginal, setPreserveOriginal] = useState(true);
   const [syncToLibrary, setSyncToLibrary] = useState(true);
 
-  // 预览状态
+  // 预览状态与会话快照
   const [previewItems, setPreviewItems] = useState<
     Record<string, AddSubtitlesResult>
   >({});
+  const [previewSnapshot, setPreviewSnapshot] =
+    useState<PreviewSnapshot | null>(null);
   const [confirmedFiles, setConfirmedFiles] = useState<Record<string, boolean>>(
     {}
   );
 
-  const [initialPathLoaded, setInitialPathLoaded] = useState(false);
   const [episodeLocation, setEpisodeLocation] = useState<string>("");
   const [episodeOffset, setEpisodeOffset] = useState<string>("");
   const [season, setSeason] = useState<string>("");
   const [extensionLevel, setExtensionLevel] = useState<string>("");
   const [episodeToolsExpanded, setEpisodeToolsExpanded] = useState(!isMobile);
+
+  // 会话版本号：来源/选择变更或关闭弹窗时自增，确保过期异步预览响应绝不覆盖新状态
+  const previewSeqRef = useRef(0);
+  const invalidatePendingPreview = () => {
+    previewSeqRef.current += 1;
+    setLoadingPreview(false);
+  };
 
   const transferring = transferPhase !== "idle";
 
@@ -149,6 +204,57 @@ export function SubtitleTransferDialog({
     () => !transferDisabled && (transferableNames?.size ?? 0) > 0,
     [transferDisabled, transferableNames]
   );
+
+  // 已持久化的下载勾选集合（不受详情页未保存草稿污染）
+  const savedDownloadedSet = useMemo(() => {
+    if (savedDownloadedFiles !== undefined) {
+      return new Set(savedDownloadedFiles);
+    }
+    return new Set(
+      torrentFiles.filter((f) => f.download).map((f) => f.fileName)
+    );
+  }, [savedDownloadedFiles, torrentFiles]);
+
+  // 预览确认页中，基于当前已勾选（或可勾选）关联视频精确推导禁用原因，不向未选下载的视频承诺自动入库
+  const syncDisabledReason = useMemo(() => {
+    const confirmedMedia = Object.entries(previewItems)
+      .filter(([key, res]) => confirmedFiles[key] && !res.error && res.mediaFilePath)
+      .map(([, res]) => res.mediaFilePath!);
+    const previewMedia =
+      confirmedMedia.length > 0
+        ? confirmedMedia
+        : Object.values(previewItems)
+            .filter((res) => !res.error && res.mediaFilePath)
+            .map((res) => res.mediaFilePath!);
+    if (previewMedia.length > 0) {
+      const classified = classifyMediaSyncPaths(previewMedia, {
+        canSyncLibrary,
+        transferableNames,
+        savedDownloadedSet,
+        isDownloading,
+      });
+      if (classified.downloading.length > 0 && classified.unselected.length > 0) {
+        return "已选下载的视频完成后将自动入库，未选中下载的视频不会自动入库";
+      }
+      if (classified.downloading.length > 0) {
+        return "视频下载完成后将随任务自动入库";
+      }
+      if (classified.unselected.length > 0 && classified.unavailable.length === 0) {
+        return "关联视频未选中下载（不会自动入库）";
+      }
+    }
+    return isDownloading
+      ? "视频下载完成后将随任务自动入库"
+      : transferHint || "当前暂无可入库的已下载视频";
+  }, [
+    previewItems,
+    confirmedFiles,
+    canSyncLibrary,
+    transferableNames,
+    savedDownloadedSet,
+    isDownloading,
+    transferHint,
+  ]);
 
   // 统计目标路径冲突：映射至相同目标路径的多个源字幕
   const targetGroups = useMemo(() => {
@@ -192,54 +298,76 @@ export function SubtitleTransferDialog({
     return false;
   }, [previewItems, confirmedFiles]);
 
-  // 加载默认路径并重置会话态
+  // 弹窗打开/关闭时重置会话态，与配置异步加载完全解耦
   useEffect(() => {
-    if (open && !initialPathLoaded) {
-      const loadDefaultPath = async () => {
-        try {
-          const config = await configAPI.getDownloadManagerConfig();
-          const defaultPath =
-            downloadType === "tv" ? config.tvSavePath : config.movieSavePath;
-
-          if (defaultPath) {
-            setInitialPath(defaultPath);
-          } else {
-            setInitialPath("/");
-          }
-        } catch (error) {
-          console.error("Failed to load default path:", error);
-          setInitialPath("/");
-        } finally {
-          setInitialPathLoaded(true);
-        }
-      };
-
-      loadDefaultPath();
+    previewSeqRef.current += 1;
+    setLoadingPreview(false);
+    setTransferPhase("idle");
+    setUploadedFiles([]);
+    setPreviewItems({});
+    setPreviewSnapshot(null);
+    setConfirmedFiles({});
+    if (open) {
       setView("selection");
       setSourceMode("upload");
-      setUploadedFiles([]);
       setSelectedSource(null);
       setSelectedTargetDir(defaultSingleDir);
-      setPreviewItems({});
-      setConfirmedFiles({});
       setSyncToLibrary(canSyncLibrary);
-      setTransferPhase("idle");
       setEpisodeLocation("");
       setEpisodeOffset("");
       setSeason("");
       setExtensionLevel("");
       setEpisodeToolsExpanded(!isMobile);
-    } else if (!open) {
-      setInitialPathLoaded(false);
-      setUploadedFiles([]);
-      setPreviewItems({});
-      setConfirmedFiles({});
-      setTransferPhase("idle");
     }
-  }, [open, downloadType, defaultSingleDir, canSyncLibrary, isMobile]);
+  }, [open, taskID]);
 
+  // 独立加载服务器目录默认路径（带取消标记，不干扰表单初始化）
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    const loadDefaultPath = async () => {
+      try {
+        const config = await configAPI.getDownloadManagerConfig();
+        if (cancelled) return;
+        const defaultPath =
+          downloadType === "tv" ? config.tvSavePath : config.movieSavePath;
+        setInitialPath(defaultPath || "/");
+      } catch (error) {
+        if (cancelled) return;
+        console.error("Failed to load default path:", error);
+        setInitialPath("/");
+      }
+    };
+    loadDefaultPath();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, downloadType]);
+
+  const activeMode = previewSnapshot?.mode ?? sourceMode;
   const hasSelectedSource =
     sourceMode === "upload" ? uploadedFiles.length > 0 : !!selectedSource?.path;
+
+  const handleSourceModeChange = (nextMode: SourceMode) => {
+    if (nextMode === sourceMode) return;
+    invalidatePendingPreview();
+    setSourceMode(nextMode);
+  };
+
+  const handleUploadedFilesChange = (files: File[]) => {
+    invalidatePendingPreview();
+    setUploadedFiles(files);
+  };
+
+  const handleServerSourceChange = (source: SourceSelection | null) => {
+    invalidatePendingPreview();
+    setSelectedSource(source);
+  };
+
+  const handleTargetDirChange = (target: string | null) => {
+    invalidatePendingPreview();
+    setSelectedTargetDir(target);
+  };
 
   // 切换单条勾选；同一目标路径冲突组内自动互斥单选
   const toggleConfirmedFile = (key: string, checked: boolean) => {
@@ -281,18 +409,37 @@ export function SubtitleTransferDialog({
       return;
     }
 
+    const extensionLevelTrimmed = extensionLevel.trim();
+    const extensionLevelValue =
+      extensionLevelTrimmed === "" ? undefined : Number(extensionLevelTrimmed);
+    if (
+      sourceMode === "upload" &&
+      extensionLevelValue !== undefined &&
+      (!Number.isInteger(extensionLevelValue) || extensionLevelValue < 1)
+    ) {
+      toast({
+        title: "扩展层级无效",
+        description: "本地上传模式下扩展层级至少为 1（或留空以保留全部后缀）",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    const seq = ++previewSeqRef.current;
+    const capturedMode = sourceMode;
+    const capturedFiles = [...uploadedFiles];
+    const capturedSource = selectedSource;
+
     setLoadingPreview(true);
     try {
       const offsetValue =
         episodeOffset.trim() === "" ? undefined : Number(episodeOffset);
       const seasonValue = season.trim() === "" ? undefined : Number(season);
-      const extensionLevelValue =
-        extensionLevel.trim() === "" ? undefined : Number(extensionLevel);
 
       const resp = await magnetAPI.previewAddSubtitles(taskID, {
-        ...(sourceMode === "upload"
-          ? { subtitleFileNames: uploadedFiles.map((f) => f.name) }
-          : { subtitlePath: selectedSource!.path }),
+        ...(capturedMode === "upload"
+          ? { subtitleFileNames: capturedFiles.map((f) => f.name) }
+          : { subtitlePath: capturedSource!.path }),
         dstPath: selectedTargetDir,
         episodeLocation: episodeLocation || undefined,
         episodeOffset: offsetValue,
@@ -300,16 +447,18 @@ export function SubtitleTransferDialog({
         extensionLevel: extensionLevelValue,
       });
 
+      // 若请求期间用户切换了来源、修改了清单或关闭了弹窗，直接丢弃过期响应
+      if (seq !== previewSeqRef.current) return;
+
       let filteredResults = resp.subtitleFiles;
-      if (sourceMode === "server" && selectedSource?.type === "file") {
+      if (capturedMode === "server" && capturedSource?.type === "file") {
         filteredResults = Object.fromEntries(
           Object.entries(resp.subtitleFiles).filter(
-            ([path]) => path === selectedSource.path
+            ([path]) => path === capturedSource.path
           )
         );
       }
 
-      // 计算目标冲突，冲突项默认不勾选，其余无错项默认勾选
       const counts = new Map<string, number>();
       Object.values(filteredResults).forEach((res) => {
         if (res.error) return;
@@ -324,17 +473,21 @@ export function SubtitleTransferDialog({
       });
 
       setPreviewItems(filteredResults);
+      setPreviewSnapshot({ mode: capturedMode, files: capturedFiles });
       setConfirmedFiles(initialConfirmed);
       setSyncToLibrary(canSyncLibrary);
       setView("preview");
     } catch (error) {
+      if (seq !== previewSeqRef.current) return;
       toast({
         title: "生成预览失败",
         description: extractErrorMessage(error),
         variant: "destructive",
       });
     } finally {
-      setLoadingPreview(false);
+      if (seq === previewSeqRef.current) {
+        setLoadingPreview(false);
+      }
     }
   };
 
@@ -362,11 +515,14 @@ export function SubtitleTransferDialog({
       return;
     }
 
+    const mode = previewSnapshot?.mode ?? sourceMode;
+    const snapshotFiles = previewSnapshot?.files ?? uploadedFiles;
+
     setTransferPhase("writing");
     try {
       let writeResp;
-      if (sourceMode === "upload") {
-        const fileMap = new Map(uploadedFiles.map((f) => [f.name, f]));
+      if (mode === "upload") {
+        const fileMap = new Map(snapshotFiles.map((f) => [f.name, f]));
         const items: { file: File; targetRelPath: string }[] = [];
         for (const [key, res] of selectedEntries) {
           const file = fileMap.get(key);
@@ -399,92 +555,126 @@ export function SubtitleTransferDialog({
         writeResp.succeededSources ??
           selectedEntries
             .map(([key]) => key)
-            .filter((key) => !(writeResp.failedDetails && key in writeResp.failedDetails))
+            .filter(
+              (key) => !(writeResp.failedDetails && key in writeResp.failedDetails)
+            )
       );
 
       if (writeResp.successCount === 0) {
-        const detail = failedWriteEntries
-          .map(([k, v]) => `${k.split("/").pop()}: ${v}`)
-          .join("；");
         toast({
           title: "字幕写入失败",
-          description: detail || "未能写入任何字幕文件",
+          description:
+            formatWriteFailureDetails(failedWriteEntries) ||
+            "未能写入任何字幕文件",
           variant: "destructive",
         });
         return;
       }
 
-      // 收集实际成功写入字幕关联且可入库的媒体文件相对路径
-      const mediaToSync: string[] = [];
-      const seenMedia = new Set<string>();
-      for (const [key, res] of selectedEntries) {
-        if (!succeededSet.has(key)) continue;
-        const mediaPath = res.mediaFilePath;
-        if (
-          mediaPath &&
-          !seenMedia.has(mediaPath) &&
-          transferableNames?.has(mediaPath)
-        ) {
-          seenMedia.add(mediaPath);
-          mediaToSync.push(mediaPath);
+      // 精确分类可同步与跳过原因：以已保存的下载选择为准，区分未选中下载、正在下载中（自动入库）、任务暂不可入库
+      const succeededMediaPaths = selectedEntries
+        .filter(([key, res]) => succeededSet.has(key) && !!res.mediaFilePath)
+        .map(([, res]) => res.mediaFilePath!);
+      const {
+        ready: mediaToSync,
+        downloading: downloadingSkipped,
+        unselected: unselectedSkipped,
+        unavailable: unavailableSkipped,
+      } = classifyMediaSyncPaths(succeededMediaPaths, {
+        canSyncLibrary,
+        transferableNames,
+        savedDownloadedSet,
+        isDownloading,
+      });
+
+      const formatSkippedSummary = (): string[] => {
+        const notes: string[] = [];
+        const baseNames = (list: string[]) =>
+          list.map((p) => p.split("/").pop() || p).join("、");
+        if (downloadingSkipped.length > 0) {
+          notes.push(
+            `正在下载中（完成后将随任务自动入库）：${baseNames(downloadingSkipped)}`
+          );
         }
+        if (unselectedSkipped.length > 0) {
+          notes.push(
+            `未选中下载（不会自动入库）：${baseNames(unselectedSkipped)}`
+          );
+        }
+        if (unavailableSkipped.length > 0) {
+          notes.push(
+            `当前暂不可入库已跳过（${transferHint || "任务状态或清单未就绪"}）：${baseNames(unavailableSkipped)}`
+          );
+        }
+        return notes;
+      };
+
+      const parts: string[] = [`已写入下载目录 ${writeResp.successCount} 个字幕`];
+      let hasError = failedWriteEntries.length > 0;
+      if (failedWriteEntries.length > 0) {
+        parts.push(
+          `写入失败 ${failedWriteEntries.length} 个（${formatWriteFailureDetails(failedWriteEntries)}）`
+        );
       }
 
-      const writePartialNote =
-        failedWriteEntries.length > 0
-          ? `（另有 ${failedWriteEntries.length} 个字幕写入失败）`
-          : "";
+      let title = "字幕写入完成";
+      const userOptedOutSync = canSyncLibrary && !syncToLibrary;
 
-      if (syncToLibrary && canSyncLibrary && mediaToSync.length > 0) {
+      if (!userOptedOutSync && mediaToSync.length > 0) {
         setTransferPhase("syncing");
         try {
           const transferResult = onTransfer
             ? await onTransfer(mediaToSync)
             : await magnetAPI.transferFiles(taskID, mediaToSync);
 
+          if (transferResult.succeeded.length > 0) {
+            parts.push(`媒体库同步成功 ${transferResult.succeeded.length} 个视频`);
+          }
           if (transferResult.failed.length > 0) {
+            hasError = true;
             const failDetail = transferResult.failed
               .map((f) => `${f.fileName.split("/").pop()}: ${f.message}`)
               .join("；");
-            toast({
-              title: "字幕已写入下载目录，媒体库同步部分失败",
-              description: `已写入 ${writeResp.successCount} 个字幕${writePartialNote}；媒体库同步成功 ${transferResult.succeeded.length} 个、失败 ${transferResult.failed.length} 个（${failDetail}）。下载目录中的字幕已保留，排查后可直接重试入库。`,
-              variant: "destructive",
-            });
-          } else if (transferResult.warning) {
-            toast({
-              title: `已写入 ${writeResp.successCount} 个字幕并同步媒体库`,
-              description: transferResult.warning,
-            });
-          } else {
-            toast({
-              title: "字幕转移并同步入库完成",
-              description: `成功写入 ${writeResp.successCount} 个字幕${writePartialNote}，并同步入库 ${transferResult.succeeded.length} 个视频`,
-            });
+            parts.push(
+              `媒体库同步失败 ${transferResult.failed.length} 个（${failDetail}），下载目录字幕已保留`
+            );
           }
+          parts.push(...formatSkippedSummary());
+          if (transferResult.warning) {
+            parts.push(transferResult.warning);
+          }
+
+          title = hasError
+            ? "字幕已写入，部分操作未完成"
+            : "字幕转移并同步入库完成";
         } catch (syncError) {
+          hasError = true;
           const isTimeout =
             axios.isAxiosError(syncError) &&
             (syncError.code === "ECONNABORTED" ||
               syncError.response?.status === 504);
-          toast({
-            title: "字幕已写入下载目录，媒体库同步未完成",
-            description: isTimeout
-              ? `已写入 ${writeResp.successCount} 个字幕。同步媒体库耗时较长，后台可能仍在处理，请稍后刷新查看。`
-              : `已写入 ${writeResp.successCount} 个字幕，但同步媒体库失败：${extractErrorMessage(syncError)}`,
-            variant: "destructive",
-          });
+          parts.push(
+            isTimeout
+              ? "同步媒体库耗时较长，后台可能仍在处理，请稍后刷新查看"
+              : `同步媒体库失败：${extractErrorMessage(syncError)}`
+          );
+          parts.push(...formatSkippedSummary());
+          title = "字幕已写入下载目录，媒体库同步未完成";
         }
       } else {
-        const suffix =
-          syncToLibrary && !canSyncLibrary
-            ? "，视频下载完成后将随任务自动入库"
-            : "";
-        toast({
-          title: "字幕写入完成",
-          description: `成功写入 ${writeResp.successCount} 个字幕${writePartialNote}${suffix}`,
-        });
+        if (!userOptedOutSync) {
+          parts.push(...formatSkippedSummary());
+        }
+        if (hasError) {
+          title = "字幕部分写入失败";
+        }
       }
+
+      toast({
+        title,
+        description: parts.join("；"),
+        variant: hasError ? "destructive" : "default",
+      });
 
       onSuccess?.();
       onOpenChange(false);
@@ -508,7 +698,7 @@ export function SubtitleTransferDialog({
       <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-muted/50 border">
         <button
           type="button"
-          onClick={() => setSourceMode("upload")}
+          onClick={() => handleSourceModeChange("upload")}
           className={cn(
             "flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg text-xs font-medium transition-all",
             sourceMode === "upload"
@@ -526,7 +716,7 @@ export function SubtitleTransferDialog({
         </button>
         <button
           type="button"
-          onClick={() => setSourceMode("server")}
+          onClick={() => handleSourceModeChange("server")}
           className={cn(
             "flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg text-xs font-medium transition-all",
             sourceMode === "server"
@@ -542,14 +732,14 @@ export function SubtitleTransferDialog({
       {sourceMode === "upload" ? (
         <LocalSubtitleUploader
           files={uploadedFiles}
-          onChange={setUploadedFiles}
+          onChange={handleUploadedFilesChange}
           className="flex-1 min-h-0"
         />
       ) : (
         <SourceDirectorySelector
           initialPath={initialPath}
           selectedSource={selectedSource}
-          onSelectSource={setSelectedSource}
+          onSelectSource={handleServerSourceChange}
           isMobile={isMobile}
           className="flex-1 min-h-0"
         />
@@ -561,8 +751,8 @@ export function SubtitleTransferDialog({
     <div className="flex-1 min-h-0 flex flex-col">
       <TorrentDirectoryTree
         files={downloadedTorrentFiles}
-        selectedPath={selectedTargetDir ?? ""}
-        onSelect={setSelectedTargetDir}
+        selectedPath={selectedTargetDir}
+        onSelect={handleTargetDirChange}
         className="flex-1"
       />
       {selectedTargetDir !== null && (
@@ -583,7 +773,7 @@ export function SubtitleTransferDialog({
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => setSelectedTargetDir(null)}
+              onClick={() => handleTargetDirChange(null)}
               className="h-6 px-2 text-[10px] hover:bg-purple-500/10 text-purple-600 flex-shrink-0"
             >
               重置
@@ -686,12 +876,12 @@ export function SubtitleTransferDialog({
               </Label>
               {!canSyncLibrary && (
                 <span className="text-[11px] text-muted-foreground">
-                  （{transferHint || "视频下载完成后将随任务自动入库"}）
+                  （{syncDisabledReason}）
                 </span>
               )}
             </div>
 
-            {sourceMode === "server" && (
+            {activeMode === "server" && (
               <div className="flex items-center gap-2 px-2 py-1 rounded-lg hover:bg-muted/50 transition-colors">
                 <Checkbox
                   id="preserve-original"
@@ -734,162 +924,163 @@ export function SubtitleTransferDialog({
           </div>
         </div>
 
+        {selectablePreviewCount === 0 && (
+          <div className="mb-3 flex items-center gap-2 px-3 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-xs text-amber-800 dark:text-amber-300">
+            <AlertTriangle className="w-4 h-4 flex-shrink-0" />
+            <span>
+              当前没有可转移的有效匹配项，请点击「返回修改」检查字幕识别修正参数或目标目录。
+            </span>
+          </div>
+        )}
+
         <ScrollArea className="flex-1 border rounded-2xl bg-muted/5">
           <div className="p-4 space-y-4">
-            {Object.entries(previewItems).length === 0 ? (
-              <div className="py-10 text-center text-sm text-muted-foreground">
-                未生成匹配结果，请返回检查字幕识别修正或目标目录。
-              </div>
-            ) : (
-              Object.entries(previewItems).map(([path, res]) => {
-                const isConflict = conflictingKeys.has(path);
-                return (
-                  <div
-                    key={path}
-                    className={cn(
-                      "group relative flex items-start gap-4 p-4 rounded-xl border transition-all duration-200",
-                      res.error || isConflict
-                        ? "bg-red-500/5 border-red-500/25 shadow-sm"
-                        : confirmedFiles[path]
-                          ? "bg-white dark:bg-zinc-900 border-blue-500/30 shadow-sm"
-                          : "bg-white dark:bg-zinc-900 border-zinc-200 dark:border-zinc-800 opacity-70 shadow-none"
-                    )}
-                  >
-                    <div className="flex flex-col items-center gap-3">
-                      <Checkbox
-                        id={path}
-                        checked={!!confirmedFiles[path]}
-                        onCheckedChange={(checked) =>
-                          toggleConfirmedFile(path, !!checked)
-                        }
-                        disabled={!!res.error || transferring}
-                        className="mt-1"
-                      />
-                    </div>
+            {Object.entries(previewItems).map(([path, res]) => {
+              const isConflict = conflictingKeys.has(path);
+              return (
+                <div
+                  key={path}
+                  className={cn(
+                    "group relative flex items-start gap-4 p-4 rounded-xl border transition-all duration-200",
+                    res.error || isConflict
+                      ? "bg-red-500/5 border-red-500/25 shadow-sm"
+                      : confirmedFiles[path]
+                        ? "bg-white dark:bg-zinc-900 border-blue-500/30 shadow-sm"
+                        : "bg-white dark:bg-zinc-900 border-zinc-200 dark:border-zinc-800 opacity-70 shadow-none"
+                  )}
+                >
+                  <div className="flex flex-col items-center gap-3">
+                    <Checkbox
+                      id={path}
+                      checked={!!confirmedFiles[path]}
+                      onCheckedChange={(checked) =>
+                        toggleConfirmedFile(path, !!checked)
+                      }
+                      disabled={!!res.error || transferring}
+                      className="mt-1"
+                    />
+                  </div>
 
-                    <div className="flex-1 min-w-0 flex flex-col gap-4">
-                      <div className="grid grid-cols-1 lg:grid-cols-[1fr_auto_1fr] items-start gap-4">
-                        {/* Source */}
-                        <div className="space-y-1.5">
-                          <div className="flex items-center gap-1.5 text-muted-foreground">
-                            <Subtitles className="w-3.5 h-3.5" />
-                            <span className="text-[10px] font-bold uppercase tracking-wider opacity-70">
-                              源文件
-                            </span>
-                          </div>
-                          <div
-                            className="text-sm font-medium leading-relaxed break-all"
-                            title={path}
-                          >
-                            {path.split("/").pop()}
-                          </div>
+                  <div className="flex-1 min-w-0 flex flex-col gap-4">
+                    <div className="grid grid-cols-1 lg:grid-cols-[1fr_auto_1fr] items-start gap-4">
+                      {/* Source */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center gap-1.5 text-muted-foreground">
+                          <Subtitles className="w-3.5 h-3.5" />
+                          <span className="text-[10px] font-bold uppercase tracking-wider opacity-70">
+                            源文件
+                          </span>
                         </div>
-
-                        {/* Desktop Arrow */}
-                        <div className="hidden lg:flex flex-col items-center self-stretch py-2">
-                          <div className="h-full w-[1px] bg-gradient-to-b from-transparent via-zinc-200 dark:via-zinc-800 to-transparent flex items-center justify-center">
-                            <ArrowRight className="w-4 h-4 text-muted-foreground bg-white dark:bg-zinc-900 rounded-full p-0.5 border" />
-                          </div>
-                        </div>
-
-                        {/* Mobile Divider */}
-                        <div className="lg:hidden flex items-center gap-2 py-1">
-                          <div className="h-[1px] flex-1 bg-zinc-100 dark:bg-zinc-800" />
-                          <ArrowRight className="w-3.5 h-3.5 text-muted-foreground opacity-50" />
-                          <div className="h-[1px] flex-1 bg-zinc-100 dark:bg-zinc-800" />
-                        </div>
-
-                        {/* Target */}
-                        <div className="space-y-1.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <div
-                              className={cn(
-                                "flex items-center gap-1.5",
-                                res.error ? "text-red-500" : "text-blue-600"
-                              )}
-                            >
-                              <Subtitles className="w-3.5 h-3.5" />
-                              <span className="text-[10px] font-bold uppercase tracking-wider opacity-70">
-                                重命名后
-                              </span>
-                            </div>
-                            {!res.error && res.targetExists && (
-                              <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-700 dark:text-amber-300">
-                                <AlertTriangle className="w-3 h-3" />
-                                将覆盖已有字幕
-                              </span>
-                            )}
-                          </div>
-                          <div
-                            className={cn(
-                              "text-sm font-bold leading-relaxed break-all",
-                              res.error
-                                ? "text-red-500"
-                                : "text-zinc-700 dark:text-zinc-200"
-                            )}
-                            title={res.newFileName || "无法匹配"}
-                          >
-                            {!res.error && res.newFileName
-                              ? (() => {
-                                  const mediaBase = res.mediaFileName
-                                    ? getFileStem(res.mediaFileName)
-                                    : "";
-                                  if (
-                                    mediaBase &&
-                                    res.newFileName.startsWith(mediaBase)
-                                  ) {
-                                    return (
-                                      <>
-                                        <span className="text-blue-600 dark:text-blue-400">
-                                          {mediaBase}
-                                        </span>
-                                        <span className="text-zinc-400 dark:text-zinc-500 font-normal">
-                                          {res.newFileName.slice(
-                                            mediaBase.length
-                                          )}
-                                        </span>
-                                      </>
-                                    );
-                                  }
-                                  return res.newFileName;
-                                })()
-                              : "无法匹配"}
-                          </div>
+                        <div
+                          className="text-sm font-medium leading-relaxed break-all"
+                          title={path}
+                        >
+                          {path.split("/").pop()}
                         </div>
                       </div>
 
-                      {/* Additional Info */}
-                      {(res.targetPath || res.error || isConflict) && (
-                        <div className="pt-3 border-t border-zinc-100 dark:border-zinc-800/50 space-y-2">
-                          {res.targetPath && (
-                            <div className="flex items-start gap-2 text-[11px] text-muted-foreground bg-muted/30 p-2.5 rounded-lg border border-zinc-100 dark:border-zinc-800/50">
-                              <MapPin className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
-                              <span className="break-all font-mono">
-                                {res.targetPath}
-                              </span>
-                            </div>
-                          )}
-                          {isConflict && !res.error && (
-                            <div className="flex items-start gap-2 text-[11px] text-red-500 font-semibold bg-red-500/10 p-2.5 rounded-lg border border-red-500/10">
-                              <AlertCircle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
-                              <span>
-                                多个字幕重命名后目标路径冲突，同一目标仅可勾选一个（可调整扩展层级区分后缀）
-                              </span>
-                            </div>
-                          )}
-                          {res.error && (
-                            <div className="flex items-start gap-2 text-[11px] text-red-500 font-semibold bg-red-500/10 p-2.5 rounded-lg border border-red-500/10">
-                              <AlertCircle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
-                              <span className="break-words">{res.error}</span>
-                            </div>
+                      {/* Desktop Arrow */}
+                      <div className="hidden lg:flex flex-col items-center self-stretch py-2">
+                        <div className="h-full w-[1px] bg-gradient-to-b from-transparent via-zinc-200 dark:via-zinc-800 to-transparent flex items-center justify-center">
+                          <ArrowRight className="w-4 h-4 text-muted-foreground bg-white dark:bg-zinc-900 rounded-full p-0.5 border" />
+                        </div>
+                      </div>
+
+                      {/* Mobile Divider */}
+                      <div className="lg:hidden flex items-center gap-2 py-1">
+                        <div className="h-[1px] flex-1 bg-zinc-100 dark:bg-zinc-800" />
+                        <ArrowRight className="w-3.5 h-3.5 text-muted-foreground opacity-50" />
+                        <div className="h-[1px] flex-1 bg-zinc-100 dark:bg-zinc-800" />
+                      </div>
+
+                      {/* Target */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div
+                            className={cn(
+                              "flex items-center gap-1.5",
+                              res.error ? "text-red-500" : "text-blue-600"
+                            )}
+                          >
+                            <Subtitles className="w-3.5 h-3.5" />
+                            <span className="text-[10px] font-bold uppercase tracking-wider opacity-70">
+                              重命名后
+                            </span>
+                          </div>
+                          {!res.error && res.targetExists && (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                              <AlertTriangle className="w-3 h-3" />
+                              将覆盖已有字幕
+                            </span>
                           )}
                         </div>
-                      )}
+                        <div
+                          className={cn(
+                            "text-sm font-bold leading-relaxed break-all",
+                            res.error
+                              ? "text-red-500"
+                              : "text-zinc-700 dark:text-zinc-200"
+                          )}
+                          title={res.newFileName || "无法匹配"}
+                        >
+                          {!res.error && res.newFileName
+                            ? (() => {
+                                const mediaBase = res.mediaFileName
+                                  ? getFileStem(res.mediaFileName)
+                                  : "";
+                                if (
+                                  mediaBase &&
+                                  res.newFileName.startsWith(mediaBase)
+                                ) {
+                                  return (
+                                    <>
+                                      <span className="text-blue-600 dark:text-blue-400">
+                                        {mediaBase}
+                                      </span>
+                                      <span className="text-zinc-400 dark:text-zinc-500 font-normal">
+                                        {res.newFileName.slice(mediaBase.length)}
+                                      </span>
+                                    </>
+                                  );
+                                }
+                                return res.newFileName;
+                              })()
+                            : "无法匹配"}
+                        </div>
+                      </div>
                     </div>
+
+                    {/* Additional Info */}
+                    {(res.targetPath || res.error || isConflict) && (
+                      <div className="pt-3 border-t border-zinc-100 dark:border-zinc-800/50 space-y-2">
+                        {res.targetPath && (
+                          <div className="flex items-start gap-2 text-[11px] text-muted-foreground bg-muted/30 p-2.5 rounded-lg border border-zinc-100 dark:border-zinc-800/50">
+                            <MapPin className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
+                            <span className="break-all font-mono">
+                              {res.targetPath}
+                            </span>
+                          </div>
+                        )}
+                        {isConflict && !res.error && (
+                          <div className="flex items-start gap-2 text-[11px] text-red-500 font-semibold bg-red-500/10 p-2.5 rounded-lg border border-red-500/10">
+                            <AlertCircle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
+                            <span>
+                              多个字幕重命名后目标路径冲突，同一目标仅可勾选一个（可调整扩展层级区分后缀）
+                            </span>
+                          </div>
+                        )}
+                        {res.error && (
+                          <div className="flex items-start gap-2 text-[11px] text-red-500 font-semibold bg-red-500/10 p-2.5 rounded-lg border border-red-500/10">
+                            <AlertCircle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
+                            <span className="break-words">{res.error}</span>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
-                );
-              })
-            )}
+                </div>
+              );
+            })}
           </div>
         </ScrollArea>
       </div>
@@ -897,7 +1088,10 @@ export function SubtitleTransferDialog({
   };
 
   return (
-    <Dialog open={open} onOpenChange={(next) => !transferring && onOpenChange(next)}>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => !transferring && onOpenChange(next)}
+    >
       <DialogContent
         className={cn(
           "flex flex-col rounded-2xl min-h-0",
@@ -952,7 +1146,10 @@ export function SubtitleTransferDialog({
               <div className="grid grid-cols-2 md:grid-cols-4 gap-4 pt-3 pb-1 animate-in fade-in slide-in-from-top-2 duration-300">
                 <EpisodePositionInput
                   value={episodeLocation}
-                  onChange={setEpisodeLocation}
+                  onChange={(val) => {
+                    invalidatePendingPreview();
+                    setEpisodeLocation(val);
+                  }}
                   className="space-y-1.5"
                   showTooltipButton={false}
                   labelContainerClassName="gap-1.5 ml-1"
@@ -979,7 +1176,10 @@ export function SubtitleTransferDialog({
                   <Input
                     type="number"
                     value={episodeOffset}
-                    onChange={(e) => setEpisodeOffset(e.target.value)}
+                    onChange={(e) => {
+                      invalidatePendingPreview();
+                      setEpisodeOffset(e.target.value);
+                    }}
                     placeholder="0"
                     className="h-9 rounded-xl text-sm bg-muted/20 border-none focus-visible:ring-blue-500/30"
                   />
@@ -1004,7 +1204,10 @@ export function SubtitleTransferDialog({
                   <Input
                     type="number"
                     value={season}
-                    onChange={(e) => setSeason(e.target.value)}
+                    onChange={(e) => {
+                      invalidatePendingPreview();
+                      setSeason(e.target.value);
+                    }}
                     placeholder="自动"
                     className="h-9 rounded-xl text-sm bg-muted/20 border-none focus-visible:ring-blue-500/30"
                   />
@@ -1022,15 +1225,19 @@ export function SubtitleTransferDialog({
                         </HybridTooltipTrigger>
                         <HybridTooltipContent>
                           字幕文件多级后缀保留层级 (如: 设置为2时，a.b.c.ass
-                          -&gt; .c.ass)，默认全保留
+                          -&gt; .c.ass)，本地上传最小为 1，留空全保留
                         </HybridTooltipContent>
                       </HybridTooltip>
                     </TooltipProvider>
                   </div>
                   <Input
                     type="number"
+                    min={sourceMode === "upload" ? 1 : undefined}
                     value={extensionLevel}
-                    onChange={(e) => setExtensionLevel(e.target.value)}
+                    onChange={(e) => {
+                      invalidatePendingPreview();
+                      setExtensionLevel(e.target.value);
+                    }}
                     placeholder="自动"
                     className="h-9 rounded-xl text-sm bg-muted/20 border-none focus-visible:ring-blue-500/30"
                   />

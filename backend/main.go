@@ -400,6 +400,8 @@ func main() {
 		handler = mux
 	} else {
 		r.Any(mcprouter.Path, gin.WrapH(http.NotFoundHandler()))
+		r.Any("/oauth/*path", gin.WrapH(http.NotFoundHandler()))
+		r.Any("/.well-known/*path", gin.WrapH(http.NotFoundHandler()))
 	}
 
 	if err := upgrades.RecordStartup(noticeConfig.VersionUpdatesEnabled()); err != nil {

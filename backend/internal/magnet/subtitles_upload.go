@@ -18,11 +18,8 @@ import (
 func (m *Manager) resolveSubtitleSources(subtitlePath string, subtitleFileNames []string) ([]string, error) {
 	hasPath := strings.TrimSpace(subtitlePath) != ""
 	hasNames := len(subtitleFileNames) > 0
-	if hasPath && hasNames {
-		return nil, errs.NewBadRequest("subtitlePath 和 subtitleFileNames 不能同时指定")
-	}
-	if !hasPath && !hasNames {
-		return nil, errs.NewBadRequest("需要提供字幕路径或待上传字幕文件名列表")
+	if hasPath == hasNames {
+		return nil, errs.NewBadRequest("请在 subtitlePath 与 subtitleFileNames 中二选一")
 	}
 	if hasPath {
 		return m.getSubtitleFilesFromPath(subtitlePath)
@@ -56,6 +53,11 @@ func ValidateSubtitleFileName(name string) error {
 	return nil
 }
 
+type resolvedUploadEntry struct {
+	item       UploadedSubtitle
+	targetPath string
+}
+
 // UploadSubtitles 将上传的字幕流安全校验后原子写入任务对应的下载目录。
 func (m *Manager) UploadSubtitles(ctx context.Context, req UploadSubtitlesReq) (AddSubtitlesResp, error) {
 	if strings.TrimSpace(req.TaskID) == "" {
@@ -81,50 +83,18 @@ func (m *Manager) UploadSubtitles(ctx context.Context, req UploadSubtitlesReq) (
 		return AddSubtitlesResp{}, errs.NewBadRequest("请等待同步种子下载目录后再上传字幕")
 	}
 
-	type resolvedItem struct {
-		item       UploadedSubtitle
-		targetPath string
+	resolved, err := prepareUploadEntries(torrent.Path, req.Subtitles)
+	if err != nil {
+		return AddSubtitlesResp{}, err
 	}
 
-	seenTargets := make(map[string]struct{}, len(req.Subtitles))
-	resolved := make([]resolvedItem, 0, len(req.Subtitles))
-	var declaredTotal int64
-	for _, sub := range req.Subtitles {
-		if strings.TrimSpace(sub.SourceName) == "" {
-			return AddSubtitlesResp{}, errs.NewBadRequest("字幕源文件名不能为空")
-		}
-		if sub.Content == nil {
-			return AddSubtitlesResp{}, errs.NewBadRequest(fmt.Sprintf("字幕 %s 内容为空", sub.SourceName))
-		}
-		if sub.Size > MaxSubtitleFileSize {
-			return AddSubtitlesResp{}, errs.NewBadRequest(fmt.Sprintf("字幕 %s 超过单文件大小上限（10MB）", sub.SourceName))
-		}
-		if sub.Size > 0 {
-			declaredTotal += sub.Size
-			if declaredTotal > MaxSubtitleUploadTotalSize {
-				return AddSubtitlesResp{}, errs.NewBadRequest("单次上传字幕总大小超过上限（50MB）")
-			}
-		}
-		targetPath, err := resolveSafeSubtitleTargetPath(torrent.Path, sub.TargetRelPath)
-		if err != nil {
-			return AddSubtitlesResp{}, err
-		}
-		if _, dup := seenTargets[targetPath]; dup {
-			return AddSubtitlesResp{}, errs.NewBadRequest(fmt.Sprintf("存在重复的目标字幕路径: %s", sub.TargetRelPath))
-		}
-		seenTargets[targetPath] = struct{}{}
-		resolved = append(resolved, resolvedItem{item: sub, targetPath: targetPath})
-	}
-
-	resp := AddSubtitlesResp{
-		FailedDetails: make(map[string]string),
-	}
+	resp := AddSubtitlesResp{FailedDetails: make(map[string]string)}
 	var writtenTotal int64
 	for _, entry := range resolved {
-		remaining := MaxSubtitleUploadTotalSize - writtenTotal
-		limit := MaxSubtitleFileSize
-		if remaining < limit {
-			limit = remaining
+		limit := min(MaxSubtitleFileSize, MaxSubtitleUploadTotalSize-writtenTotal)
+		if limit <= 0 {
+			resp.FailedDetails[entry.item.SourceName] = "单次上传字幕总大小超过上限（50MB）"
+			continue
 		}
 		n, writeErr := writeSubtitleAtomically(entry.targetPath, entry.item.Content, limit, entry.item.SourceName)
 		if writeErr != nil {
@@ -138,56 +108,138 @@ func (m *Manager) UploadSubtitles(ctx context.Context, req UploadSubtitlesReq) (
 	return resp, nil
 }
 
-// resolveSafeSubtitleTargetPath 校验目标相对路径并拼出位于 root 子树内且不穿透符号链接的绝对路径。
-func resolveSafeSubtitleTargetPath(root, relPath string) (string, error) {
+func prepareUploadEntries(torrentPath string, subs []UploadedSubtitle) ([]resolvedUploadEntry, error) {
+	seenTargets := make(map[string]struct{}, len(subs))
+	resolved := make([]resolvedUploadEntry, 0, len(subs))
+	var declaredTotal int64
+	for _, sub := range subs {
+		if err := validateUploadedItemMeta(sub, &declaredTotal); err != nil {
+			return nil, err
+		}
+		targetPath, err := resolveSafeSubtitleTargetPath(torrentPath, sub.TargetRelPath)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seenTargets[targetPath]; dup {
+			return nil, errs.NewBadRequest(fmt.Sprintf("存在重复的目标字幕路径: %s", sub.TargetRelPath))
+		}
+		seenTargets[targetPath] = struct{}{}
+		resolved = append(resolved, resolvedUploadEntry{item: sub, targetPath: targetPath})
+	}
+	return resolved, nil
+}
+
+func validateUploadedItemMeta(sub UploadedSubtitle, declaredTotal *int64) error {
+	if strings.TrimSpace(sub.SourceName) == "" {
+		return errs.NewBadRequest("字幕源文件名不能为空")
+	}
+	if sub.Content == nil {
+		return errs.NewBadRequest(fmt.Sprintf("字幕 %s 内容为空", sub.SourceName))
+	}
+	if sub.Size > MaxSubtitleFileSize {
+		return errs.NewBadRequest(fmt.Sprintf("字幕 %s 超过单文件大小上限（10MB）", sub.SourceName))
+	}
+	if sub.Size > 0 {
+		*declaredTotal += sub.Size
+		if *declaredTotal > MaxSubtitleUploadTotalSize {
+			return errs.NewBadRequest("单次上传字幕总大小超过上限（50MB）")
+		}
+	}
+	return nil
+}
+
+func validateTargetRelPath(relPath string) error {
+	return ValidateSubtitleTargetRelPath(relPath)
+}
+
+// ValidateSubtitleTargetRelPath 校验相对种子根目录的目标字幕路径格式与后缀合法性。
+func ValidateSubtitleTargetRelPath(relPath string) error {
 	if relPath == "" || relPath == "." || strings.ContainsAny(relPath, `\`+"\x00") {
-		return "", errs.NewBadRequest(fmt.Sprintf("无效的目标字幕路径: %s", relPath))
+		return errs.NewBadRequest(fmt.Sprintf("无效的目标字幕路径: %s", relPath))
 	}
 	if !fs.ValidPath(relPath) {
-		return "", errs.NewBadRequest(fmt.Sprintf("目标字幕路径不合法: %s", relPath))
+		return errs.NewBadRequest(fmt.Sprintf("目标字幕路径不合法: %s", relPath))
 	}
-	nativeRel := filepath.FromSlash(relPath)
-	if !filepath.IsLocal(nativeRel) {
-		return "", errs.NewBadRequest(fmt.Sprintf("目标字幕路径不允许越界: %s", relPath))
+	if !filepath.IsLocal(filepath.FromSlash(relPath)) {
+		return errs.NewBadRequest(fmt.Sprintf("目标字幕路径不允许越界: %s", relPath))
 	}
 	if !utils.IsSubtitleFile(relPath) {
-		return "", errs.NewBadRequest(fmt.Sprintf("目标路径不是受支持的字幕格式: %s", relPath))
+		return errs.NewBadRequest(fmt.Sprintf("目标路径不是受支持的字幕格式: %s", relPath))
 	}
+	return nil
+}
 
-	cleanRoot := filepath.Clean(root)
-	targetPath := filepath.Clean(filepath.Join(cleanRoot, nativeRel))
-	relCheck, err := filepath.Rel(cleanRoot, targetPath)
-	if err != nil || relCheck == "." || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
-		return "", errs.NewBadRequest(fmt.Sprintf("目标字幕路径超出种子目录范围: %s", relPath))
-	}
-
-	// 检查从 root 起已存在的每一级目录及目标文件，禁止穿透符号链接或覆盖目录。
+func verifyNoSymlinkPath(cleanRoot, relPath string) error {
 	parts := strings.Split(relPath, "/")
 	cur := cleanRoot
 	for i, part := range parts {
 		cur = filepath.Join(cur, part)
 		info, statErr := os.Lstat(cur)
+		if errors.Is(statErr, os.ErrNotExist) {
+			return nil
+		}
 		if statErr != nil {
-			if errors.Is(statErr, os.ErrNotExist) {
-				break
-			}
-			return "", fmt.Errorf("检查目标路径失败: %w", statErr)
+			return fmt.Errorf("检查目标路径失败: %w", statErr)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			return "", errs.NewBadRequest(fmt.Sprintf("目标路径不允许指向符号链接: %s", relPath))
+			return errs.NewBadRequest(fmt.Sprintf("目标路径不允许指向符号链接: %s", relPath))
 		}
 		isLast := i == len(parts)-1
 		if !isLast && !info.IsDir() {
-			return "", errs.NewBadRequest(fmt.Sprintf("目标父路径不是目录: %s", relPath))
+			return errs.NewBadRequest(fmt.Sprintf("目标父路径不是目录: %s", relPath))
 		}
 		if isLast && info.IsDir() {
-			return "", errs.NewBadRequest(fmt.Sprintf("目标路径已是目录，无法写入文件: %s", relPath))
+			return errs.NewBadRequest(fmt.Sprintf("目标路径已是目录，无法写入文件: %s", relPath))
 		}
 	}
+	return nil
+}
 
+// resolveSafeSubtitleTargetPath 校验目标相对路径并拼出位于 root 子树内且不穿透符号链接的绝对路径。
+func resolveSafeSubtitleTargetPath(root, relPath string) (string, error) {
+	if err := validateTargetRelPath(relPath); err != nil {
+		return "", err
+	}
+	cleanRoot := filepath.Clean(root)
+	targetPath := filepath.Clean(filepath.Join(cleanRoot, filepath.FromSlash(relPath)))
+	relCheck, err := filepath.Rel(cleanRoot, targetPath)
+	if err != nil || relCheck == "." || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+		return "", errs.NewBadRequest(fmt.Sprintf("目标字幕路径超出种子目录范围: %s", relPath))
+	}
+	if err := verifyNoSymlinkPath(cleanRoot, relPath); err != nil {
+		return "", err
+	}
 	return targetPath, nil
 }
 
+func targetSubtitleFileMode(targetPath string) os.FileMode {
+	if info, err := os.Lstat(targetPath); err == nil && info.Mode().IsRegular() {
+		if perm := info.Mode().Perm(); perm != 0 {
+			return perm
+		}
+	}
+	return 0644
+}
+
+func copyAndCheckSubtitle(dst *os.File, content io.Reader, maxBytes int64, sourceName string) (int64, error) {
+	reader := content
+	if maxBytes > 0 {
+		reader = io.LimitReader(content, maxBytes+1)
+	}
+	written, err := io.Copy(dst, reader)
+	if err != nil {
+		return 0, fmt.Errorf("写入字幕内容失败: %w", err)
+	}
+	if written == 0 {
+		return 0, errs.NewBadRequest(fmt.Sprintf("字幕 %s 内容为空，拒绝写入", sourceName))
+	}
+	if maxBytes > 0 && written > maxBytes {
+		return 0, errs.NewBadRequest(fmt.Sprintf("字幕 %s 超过大小上限", sourceName))
+	}
+	return written, nil
+}
+
+// writeSubtitleAtomically 将字幕内容原子写入目标路径。maxBytes > 0 时强制单文件大小上限，maxBytes == 0 不限单文件大小（供服务器本地复制）。
 func writeSubtitleAtomically(targetPath string, content io.Reader, maxBytes int64, sourceName string) (int64, error) {
 	if maxBytes < 0 {
 		return 0, errs.NewBadRequest("单次上传字幕总大小超过上限（50MB）")
@@ -197,6 +249,7 @@ func writeSubtitleAtomically(targetPath string, content io.Reader, maxBytes int6
 		return 0, fmt.Errorf("创建目标目录失败: %w", err)
 	}
 
+	mode := targetSubtitleFileMode(targetPath)
 	tmp, err := os.CreateTemp(targetDir, ".bbsubupload-*")
 	if err != nil {
 		return 0, fmt.Errorf("创建临时文件失败: %w", err)
@@ -209,16 +262,17 @@ func writeSubtitleAtomically(targetPath string, content io.Reader, maxBytes int6
 		}
 	}()
 
-	written, copyErr := io.Copy(tmp, io.LimitReader(content, maxBytes+1))
-	closeErr := tmp.Close()
-	if copyErr != nil {
-		return 0, fmt.Errorf("写入字幕内容失败: %w", copyErr)
+	written, writeErr := copyAndCheckSubtitle(tmp, content, maxBytes, sourceName)
+	if writeErr != nil {
+		_ = tmp.Close()
+		return 0, writeErr
 	}
-	if closeErr != nil {
-		return 0, fmt.Errorf("关闭临时字幕文件失败: %w", closeErr)
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return 0, fmt.Errorf("设置字幕文件权限失败: %w", err)
 	}
-	if written > maxBytes {
-		return 0, errs.NewBadRequest(fmt.Sprintf("字幕 %s 超过大小上限", sourceName))
+	if err := tmp.Close(); err != nil {
+		return 0, fmt.Errorf("关闭临时字幕文件失败: %w", err)
 	}
 	if err := os.Rename(tmpPath, targetPath); err != nil {
 		return 0, fmt.Errorf("保存目标字幕失败: %w", err)
