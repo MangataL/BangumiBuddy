@@ -16,20 +16,23 @@ import (
 
 type previewSubtitleInput struct {
 	magnetTaskInput
-	SubtitlePath    string `json:"subtitlePath" jsonschema:"服务器上的字幕文件或目录"`
-	DstPath         string `json:"dstPath,omitempty" jsonschema:"种子内的媒体文件或目录路径，省略时选择根目录"`
-	EpisodeLocation string `json:"episodeLocation,omitempty" jsonschema:"用于解析集数的位置规则"`
-	EpisodeOffset   *int   `json:"episodeOffset,omitempty" jsonschema:"字幕集数偏移量"`
-	Season          *int   `json:"season,omitempty" jsonschema:"目标剧集季度"`
-	ExtensionLevel  *int   `json:"extensionLevel,omitempty" jsonschema:"保留字幕文件名的扩展名层数，省略时全部保留"`
+	SubtitlePath      string   `json:"subtitlePath,omitempty" jsonschema:"服务器上的字幕文件或目录，与 subtitleFileNames 二选一"`
+	SubtitleFileNames []string `json:"subtitleFileNames,omitempty" jsonschema:"待上传的字幕文件名列表（仅文件名，不含路径），与 subtitlePath 二选一"`
+	DstPath           string   `json:"dstPath,omitempty" jsonschema:"种子内的媒体文件或目录路径，省略时选择根目录"`
+	EpisodeLocation   string   `json:"episodeLocation,omitempty" jsonschema:"用于解析集数的位置规则"`
+	EpisodeOffset     *int     `json:"episodeOffset,omitempty" jsonschema:"字幕集数偏移量"`
+	Season            *int     `json:"season,omitempty" jsonschema:"目标剧集季度"`
+	ExtensionLevel    *int     `json:"extensionLevel,omitempty" jsonschema:"保留字幕文件名的扩展名层数，省略时全部保留"`
 }
 
 func (in previewSubtitleInput) matches(ctx context.Context, m magnet.Interface) (magnet.PreviewAddSubtitlesResp, error) {
-	if strings.TrimSpace(in.TaskID) == "" || strings.TrimSpace(in.SubtitlePath) == "" {
-		return magnet.PreviewAddSubtitlesResp{}, errors.New("需提供磁力任务 ID 和字幕路径")
+	hasPath := strings.TrimSpace(in.SubtitlePath) != ""
+	hasNames := len(in.SubtitleFileNames) > 0
+	if strings.TrimSpace(in.TaskID) == "" || hasPath == hasNames {
+		return magnet.PreviewAddSubtitlesResp{}, errors.New("需提供磁力任务 ID，并在 subtitlePath 与 subtitleFileNames 中二选一")
 	}
 	return m.PreviewAddSubtitles(ctx, magnet.PreviewAddSubtitlesReq{
-		TaskID: in.TaskID, SubtitlePath: in.SubtitlePath, DstPath: in.DstPath,
+		TaskID: in.TaskID, SubtitlePath: in.SubtitlePath, SubtitleFileNames: in.SubtitleFileNames, DstPath: in.DstPath,
 		EpisodeLocation: in.EpisodeLocation, EpisodeOffset: in.EpisodeOffset,
 		Season: in.Season, ExtensionLevel: in.ExtensionLevel,
 	})
@@ -86,6 +89,9 @@ func registerMedia(c *catalog, d Dependencies) {
 			if len(in.SubtitleFiles) == 0 {
 				return magnet.AddSubtitlesResp{}, errors.New("需提供至少一组源字幕和目标路径")
 			}
+			if strings.TrimSpace(in.SubtitlePath) == "" || len(in.SubtitleFileNames) > 0 {
+				return magnet.AddSubtitlesResp{}, errors.New("attach_subtitles 仅支持服务器目录 subtitlePath；上传字幕请使用 upload_subtitles")
+			}
 			preview, err := in.matches(ctx, d.Magnet)
 			if err != nil {
 				return magnet.AddSubtitlesResp{}, errors.New("无法重新匹配任务字幕")
@@ -123,6 +129,8 @@ func registerMedia(c *catalog, d Dependencies) {
 			}
 			return out, nil
 		})
+
+	registerUploadSubtitlesTool(c, d)
 
 	addTool(c, mcpoauth.LibraryRead, "list_scrape_tasks", "列出待补全媒体元数据的刮削任务。", readOnly,
 		func(ctx context.Context, _ empty) (scrapeTasksOutput, error) {

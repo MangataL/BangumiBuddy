@@ -2,6 +2,7 @@
 package mcpoauth
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -13,8 +14,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/MangataL/BangumiBuddy/internal/auth"
+	"github.com/MangataL/BangumiBuddy/pkg/log"
 	_ "github.com/glebarez/go-sqlite"
 	sqlitestore "github.com/glincker/theauth-go/storage/sqlite"
 	"github.com/glincker/theauth-go/v2"
@@ -27,6 +30,11 @@ import (
 
 // BangumiBuddy has one account. Its OAuth subject stays stable across username changes.
 var account = theauth.User{ID: ulid.MustParse("00000000000000000000000001")}
+
+// registrationRateLimitPerMinute caps anonymous DCR per minute. Behind a reverse
+// proxy without TrustedProxies all clients share one bucket, so the library's
+// 1/min default causes immediate 429s on retries or concurrent connects.
+const registrationRateLimitPerMinute = 20
 
 type Server struct {
 	origin        string
@@ -107,18 +115,20 @@ func openIssuer(ctx context.Context, db *sql.DB, origin string, authenticator au
 	}
 	cimd.Cache = cache
 	issuer, err := theauth.New(theauth.Config{
-		BaseURL:       origin,
-		Storage:       store,
-		EncryptionKey: key,
-		Stores:        kv.Stores{ReplayCache: kv.CacheReplay{Cache: cache}},
+		BaseURL:                       origin,
+		Storage:                       store,
+		EncryptionKey:                 key,
+		Stores:                        kv.Stores{ReplayCache: kv.CacheReplay{Cache: cache}},
+		SuppressTrustedProxiesWarning: true,
 		AuthorizationServer: &theauth.AuthorizationServerConfig{
-			Issuer:                     origin,
-			Resources:                  []theauth.ProtectedResource{{Identifier: origin + "/mcp", Scopes: SupportedScopes()}},
-			CIMD:                       cimd,
-			AllowAnonymousRegistration: true,
-			AccessTokenRevocation:      true,
-			ClientCompat:               theauth.ClientCompatConfig{LoopbackAnyPort: true, LoopbackAllowLocalhost: true},
-			ConsentHandler:             requestConsent,
+			Issuer:                         origin,
+			Resources:                      []theauth.ProtectedResource{{Identifier: origin + "/mcp", Scopes: SupportedScopes()}},
+			CIMD:                           cimd,
+			AllowAnonymousRegistration:     true,
+			RegistrationRateLimitPerMinute: registrationRateLimitPerMinute,
+			AccessTokenRevocation:          true,
+			ClientCompat:                   theauth.ClientCompatConfig{LoopbackAnyPort: true, LoopbackAllowLocalhost: true},
+			ConsentHandler:                 requestConsent,
 		},
 	})
 	if err != nil {
@@ -138,15 +148,17 @@ func (s *Server) Register(mux *http.ServeMux) {
 	upstream := chi.NewRouter()
 	s.issuer.Mount(upstream)
 	for _, endpoint := range []struct {
-		path    string
-		method  string
-		handler http.Handler
+		path       string
+		method     string
+		logSuccess bool
+		handler    http.Handler
 	}{
-		{"/.well-known/oauth-authorization-server", "GET", http.HandlerFunc(s.metadata)},
-		{"/oauth/register", "POST", upstream},
-		{"/oauth/token", "POST", s.token(upstream)},
-		{"/oauth/revoke", "POST", upstream},
-		{"/oauth/jwks", "GET", upstream},
+		{"/.well-known/oauth-authorization-server", "GET", false, http.HandlerFunc(s.metadata)},
+		{"/.well-known/openid-configuration", "GET", false, http.HandlerFunc(s.metadata)},
+		{"/oauth/register", "POST", true, upstream},
+		{"/oauth/token", "POST", true, s.token(upstream)},
+		{"/oauth/revoke", "POST", true, upstream},
+		{"/oauth/jwks", "GET", false, upstream},
 	} {
 		// Browser-based public clients use CORS on machine endpoints. Consent
 		// and the WebUI bearer stay same-origin.
@@ -159,12 +171,18 @@ func (s *Server) Register(mux *http.ServeMux) {
 				return
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
-			endpoint.handler.ServeHTTP(w, r)
+			logOAuth(endpoint.logSuccess, endpoint.handler).ServeHTTP(w, r)
 		})
 		mux.Handle(endpoint.method+" "+endpoint.path, handle)
 		mux.Handle("OPTIONS "+endpoint.path, handle)
+		mux.Handle(endpoint.path, methodNotAllowed(endpoint.method+", OPTIONS"))
 	}
-	mux.HandleFunc("GET /oauth/authorize", s.authorize)
+	mux.Handle("GET /oauth/authorize", logOAuth(true, http.HandlerFunc(s.authorize)))
+	mux.Handle("/oauth/authorize", methodNotAllowed("GET"))
+	// Prevent unknown OAuth / discovery paths from falling through to the SPA
+	// catch-all and returning 200 HTML instead of a proper 404.
+	mux.Handle("/oauth/", http.NotFoundHandler())
+	mux.Handle("/.well-known/", http.NotFoundHandler())
 	mux.HandleFunc("GET /apis/v1/mcp-oauth/consent", s.webSession(s.previewConsent))
 	mux.HandleFunc("POST /apis/v1/mcp-oauth/consent", s.webSession(s.completeConsent))
 }
@@ -226,4 +244,92 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func oauthError(w http.ResponseWriter, status int, code string) {
 	writeJSON(w, status, map[string]string{"error": code})
+}
+
+func methodNotAllowed(allow string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Allow", allow)
+		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+	})
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+	errBuf bytes.Buffer
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	if r.status == 0 {
+		r.status = code
+	}
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(p []byte) (int, error) {
+	if r.status == 0 {
+		r.status = http.StatusOK
+	}
+	// Only capture error bodies so tokens, secrets, and codes are never buffered.
+	if r.status >= http.StatusBadRequest && r.errBuf.Len() < 4096 {
+		remain := 4096 - r.errBuf.Len()
+		if len(p) > remain {
+			r.errBuf.Write(p[:remain])
+		} else {
+			r.errBuf.Write(p)
+		}
+	}
+	return r.ResponseWriter.Write(p)
+}
+
+func parseOAuthErrorSummary(body []byte) (code, detail string) {
+	var payload struct {
+		Error            string `json:"error"`
+		ErrorDescription string `json:"error_description"`
+		Code             string `json:"code"`
+		Message          string `json:"message"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return "", ""
+	}
+	code = payload.Error
+	if code == "" {
+		code = payload.Code
+	}
+	detail = payload.ErrorDescription
+	if detail == "" {
+		detail = payload.Message
+	}
+	if detail == code {
+		detail = ""
+	}
+	return code, detail
+}
+
+func logOAuth(logSuccess bool, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w}
+		next.ServeHTTP(rec, r)
+		status := rec.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		elapsed := time.Since(start).Round(time.Microsecond)
+		if status >= http.StatusBadRequest {
+			code, detail := parseOAuthErrorSummary(rec.errBuf.Bytes())
+			switch {
+			case code != "" && detail != "":
+				log.Warnf(r.Context(), "MCP OAuth %s %s -> %d (%s) error=%s detail=%q", r.Method, r.URL.Path, status, elapsed, code, detail)
+			case code != "":
+				log.Warnf(r.Context(), "MCP OAuth %s %s -> %d (%s) error=%s", r.Method, r.URL.Path, status, elapsed, code)
+			default:
+				log.Warnf(r.Context(), "MCP OAuth %s %s -> %d (%s)", r.Method, r.URL.Path, status, elapsed)
+			}
+			return
+		}
+		if logSuccess {
+			log.Infof(r.Context(), "MCP OAuth %s %s -> %d (%s)", r.Method, r.URL.Path, status, elapsed)
+		}
+	})
 }

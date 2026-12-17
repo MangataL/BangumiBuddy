@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo } from "react";
+import axios from "axios";
 import {
   Dialog,
   DialogContent,
@@ -22,14 +23,17 @@ import {
   ChevronLeft,
   CheckCircle2,
   AlertCircle,
+  AlertTriangle,
   Video,
   Settings,
   Subtitles,
+  Upload,
 } from "lucide-react";
 import magnetAPI, {
   type TorrentFile,
   type DownloadType,
   type AddSubtitlesResult,
+  type MagnetTransferResult,
 } from "@/api/magnet";
 import { configAPI } from "@/api/config";
 import { cn } from "@/lib/utils";
@@ -41,6 +45,7 @@ import {
   SourceDirectorySelector,
   type SourceSelection,
 } from "./source-directory-selector";
+import { LocalSubtitleUploader } from "./local-subtitle-uploader";
 import { extractErrorMessage } from "@/utils/error";
 import { EpisodePositionInput } from "@/components/subscription/episode-position-input";
 import {
@@ -57,10 +62,30 @@ interface SubtitleTransferDialogProps {
   taskID: string;
   torrentFiles: TorrentFile[];
   downloadType: DownloadType;
+  transferableNames?: Set<string>;
+  transferDisabled?: boolean;
+  transferHint?: string;
+  onTransfer?: (fileNames: string[]) => Promise<MagnetTransferResult>;
   onSuccess?: () => void;
 }
 
 type ViewState = "selection" | "preview";
+type SourceMode = "upload" | "server";
+type TransferPhase = "idle" | "writing" | "syncing";
+
+export function detectSingleMediaDirectory(files: TorrentFile[]): string | null {
+  const dirs = new Set<string>();
+  for (const file of files) {
+    if (!file.download || !file.media) continue;
+    const slash = file.fileName.lastIndexOf("/");
+    dirs.add(slash >= 0 ? file.fileName.slice(0, slash) : "");
+  }
+  return dirs.size === 1 ? [...dirs][0] : null;
+}
+
+function targetConflictKey(res: AddSubtitlesResult): string {
+  return res.targetRelPath || res.targetPath || "";
+}
 
 export function SubtitleTransferDialog({
   open,
@@ -68,16 +93,22 @@ export function SubtitleTransferDialog({
   taskID,
   torrentFiles,
   downloadType,
+  transferableNames,
+  transferDisabled = false,
+  transferHint,
+  onTransfer,
   onSuccess,
 }: SubtitleTransferDialogProps) {
   const { toast } = useToast();
   const isMobile = useMobile();
   const [view, setView] = useState<ViewState>("selection");
+  const [sourceMode, setSourceMode] = useState<SourceMode>("upload");
   const [initialPath, setInitialPath] = useState<string>("/");
-  const [transferring, setTransferring] = useState(false);
+  const [transferPhase, setTransferPhase] = useState<TransferPhase>("idle");
   const [loadingPreview, setLoadingPreview] = useState(false);
 
-  // 选择状态
+  // 选择状态（本地上传与服务器目录互不干扰）
+  const [uploadedFiles, setUploadedFiles] = useState<File[]>([]);
   const [selectedSource, setSelectedSource] = useState<SourceSelection | null>(
     null
   );
@@ -85,6 +116,7 @@ export function SubtitleTransferDialog({
     null
   );
   const [preserveOriginal, setPreserveOriginal] = useState(true);
+  const [syncToLibrary, setSyncToLibrary] = useState(true);
 
   // 预览状态
   const [previewItems, setPreviewItems] = useState<
@@ -101,17 +133,66 @@ export function SubtitleTransferDialog({
   const [extensionLevel, setExtensionLevel] = useState<string>("");
   const [episodeToolsExpanded, setEpisodeToolsExpanded] = useState(!isMobile);
 
-  const selectablePreviewEntries = useMemo(
-    () => Object.entries(previewItems).filter(([, res]) => !res.error),
-    [previewItems]
-  );
-  const selectablePreviewCount = selectablePreviewEntries.length;
+  const transferring = transferPhase !== "idle";
+
   const downloadedTorrentFiles = useMemo(
     () => torrentFiles.filter((file) => file.download),
     [torrentFiles]
   );
 
-  // 加载默认路径
+  const defaultSingleDir = useMemo(
+    () => detectSingleMediaDirectory(torrentFiles),
+    [torrentFiles]
+  );
+
+  const canSyncLibrary = useMemo(
+    () => !transferDisabled && (transferableNames?.size ?? 0) > 0,
+    [transferDisabled, transferableNames]
+  );
+
+  // 统计目标路径冲突：映射至相同目标路径的多个源字幕
+  const targetGroups = useMemo(() => {
+    const groups = new Map<string, string[]>();
+    Object.entries(previewItems).forEach(([key, res]) => {
+      if (res.error) return;
+      const targetKey = targetConflictKey(res);
+      if (!targetKey) return;
+      const list = groups.get(targetKey) ?? [];
+      list.push(key);
+      groups.set(targetKey, list);
+    });
+    return groups;
+  }, [previewItems]);
+
+  const conflictingKeys = useMemo(() => {
+    const keys = new Set<string>();
+    targetGroups.forEach((sources) => {
+      if (sources.length > 1) {
+        sources.forEach((s) => keys.add(s));
+      }
+    });
+    return keys;
+  }, [targetGroups]);
+
+  const selectablePreviewEntries = useMemo(
+    () => Object.entries(previewItems).filter(([, res]) => !res.error),
+    [previewItems]
+  );
+  const selectablePreviewCount = selectablePreviewEntries.length;
+
+  const hasConflictInConfirmed = useMemo(() => {
+    const chosenTargets = new Set<string>();
+    for (const [key, res] of Object.entries(previewItems)) {
+      if (!confirmedFiles[key] || res.error) continue;
+      const targetKey = targetConflictKey(res);
+      if (!targetKey) continue;
+      if (chosenTargets.has(targetKey)) return true;
+      chosenTargets.add(targetKey);
+    }
+    return false;
+  }, [previewItems, confirmedFiles]);
+
+  // 加载默认路径并重置会话态
   useEffect(() => {
     if (open && !initialPathLoaded) {
       const loadDefaultPath = async () => {
@@ -135,10 +216,14 @@ export function SubtitleTransferDialog({
 
       loadDefaultPath();
       setView("selection");
+      setSourceMode("upload");
+      setUploadedFiles([]);
       setSelectedSource(null);
-      setSelectedTargetDir(null);
+      setSelectedTargetDir(defaultSingleDir);
       setPreviewItems({});
       setConfirmedFiles({});
+      setSyncToLibrary(canSyncLibrary);
+      setTransferPhase("idle");
       setEpisodeLocation("");
       setEpisodeOffset("");
       setSeason("");
@@ -146,17 +231,42 @@ export function SubtitleTransferDialog({
       setEpisodeToolsExpanded(!isMobile);
     } else if (!open) {
       setInitialPathLoaded(false);
+      setUploadedFiles([]);
+      setPreviewItems({});
+      setConfirmedFiles({});
+      setTransferPhase("idle");
     }
-  }, [open, downloadType]);
+  }, [open, downloadType, defaultSingleDir, canSyncLibrary, isMobile]);
+
+  const hasSelectedSource =
+    sourceMode === "upload" ? uploadedFiles.length > 0 : !!selectedSource?.path;
+
+  // 切换单条勾选；同一目标路径冲突组内自动互斥单选
+  const toggleConfirmedFile = (key: string, checked: boolean) => {
+    setConfirmedFiles((prev) => {
+      const next = { ...prev, [key]: checked };
+      if (checked && previewItems[key]) {
+        const targetKey = targetConflictKey(previewItems[key]);
+        const siblings = targetGroups.get(targetKey);
+        if (siblings && siblings.length > 1) {
+          siblings.forEach((other) => {
+            if (other !== key) next[other] = false;
+          });
+        }
+      }
+      return next;
+    });
+  };
 
   // 生成预览
   const handleGeneratePreview = async () => {
-    const sourcePath = selectedSource?.path;
-
-    if (!sourcePath) {
+    if (!hasSelectedSource) {
       toast({
-        title: "请选择源",
-        description: "请选择目录或具体字幕文件",
+        title: "请选择源字幕",
+        description:
+          sourceMode === "upload"
+            ? "请先添加至少一个本地字幕文件"
+            : "请选择服务器目录或具体字幕文件",
         variant: "destructive",
       });
       return;
@@ -180,7 +290,9 @@ export function SubtitleTransferDialog({
         extensionLevel.trim() === "" ? undefined : Number(extensionLevel);
 
       const resp = await magnetAPI.previewAddSubtitles(taskID, {
-        subtitlePath: sourcePath, // 如果选了多个文件，预览接口目前可能需要调整，这里暂传第一个或目录
+        ...(sourceMode === "upload"
+          ? { subtitleFileNames: uploadedFiles.map((f) => f.name) }
+          : { subtitlePath: selectedSource!.path }),
         dstPath: selectedTargetDir,
         episodeLocation: episodeLocation || undefined,
         episodeOffset: offsetValue,
@@ -188,9 +300,8 @@ export function SubtitleTransferDialog({
         extensionLevel: extensionLevelValue,
       });
 
-      // 如果选了具体文件，预览结果应该只包含该文件
       let filteredResults = resp.subtitleFiles;
-      if (selectedSource?.type === "file") {
+      if (sourceMode === "server" && selectedSource?.type === "file") {
         filteredResults = Object.fromEntries(
           Object.entries(resp.subtitleFiles).filter(
             ([path]) => path === selectedSource.path
@@ -198,13 +309,23 @@ export function SubtitleTransferDialog({
         );
       }
 
-      setPreviewItems(filteredResults);
-      // 默认勾选没有错误的项目
-      const initialConfirmed: Record<string, boolean> = {};
-      Object.entries(filteredResults).forEach(([path, res]) => {
-        initialConfirmed[path] = !res.error;
+      // 计算目标冲突，冲突项默认不勾选，其余无错项默认勾选
+      const counts = new Map<string, number>();
+      Object.values(filteredResults).forEach((res) => {
+        if (res.error) return;
+        const tk = targetConflictKey(res);
+        if (tk) counts.set(tk, (counts.get(tk) ?? 0) + 1);
       });
+
+      const initialConfirmed: Record<string, boolean> = {};
+      Object.entries(filteredResults).forEach(([key, res]) => {
+        const tk = targetConflictKey(res);
+        initialConfirmed[key] = !res.error && (counts.get(tk) ?? 0) <= 1;
+      });
+
+      setPreviewItems(filteredResults);
       setConfirmedFiles(initialConfirmed);
+      setSyncToLibrary(canSyncLibrary);
       setView("preview");
     } catch (error) {
       toast({
@@ -217,16 +338,13 @@ export function SubtitleTransferDialog({
     }
   };
 
-  // 执行转移
+  // 两阶段执行：阶段 A 写入下载目录 -> 阶段 B 按需同步媒体库
   const handleTransfer = async () => {
-    const filesToTransfer: Record<string, string> = {};
-    Object.entries(previewItems).forEach(([path, res]) => {
-      if (confirmedFiles[path] && res.targetPath) {
-        filesToTransfer[path] = res.targetPath;
-      }
-    });
+    const selectedEntries = Object.entries(previewItems).filter(
+      ([key, res]) => confirmedFiles[key] && !res.error && res.targetPath
+    );
 
-    if (Object.keys(filesToTransfer).length === 0) {
+    if (selectedEntries.length === 0) {
       toast({
         title: "未选择文件",
         description: "请至少勾选一个有效的转移项",
@@ -235,28 +353,246 @@ export function SubtitleTransferDialog({
       return;
     }
 
-    setTransferring(true);
-    try {
-      const resp = await magnetAPI.addSubtitles(taskID, {
-        subtitleFiles: filesToTransfer,
-        preserveOriginal: preserveOriginal,
-      });
+    if (hasConflictInConfirmed) {
       toast({
-        title: "转移完成",
-        description: `成功转移 ${resp.successCount} 个文件`,
+        title: "存在目标文件名冲突",
+        description: "同一目标路径只能勾选一个源字幕，请调整勾选项",
+        variant: "destructive",
       });
+      return;
+    }
+
+    setTransferPhase("writing");
+    try {
+      let writeResp;
+      if (sourceMode === "upload") {
+        const fileMap = new Map(uploadedFiles.map((f) => [f.name, f]));
+        const items: { file: File; targetRelPath: string }[] = [];
+        for (const [key, res] of selectedEntries) {
+          const file = fileMap.get(key);
+          if (!file || !res.targetRelPath) {
+            toast({
+              title: "上传项失效",
+              description: `请返回重新选择字幕文件：${key}`,
+              variant: "destructive",
+            });
+            return;
+          }
+          items.push({ file, targetRelPath: res.targetRelPath });
+        }
+        writeResp = await magnetAPI.uploadSubtitles(taskID, items);
+      } else {
+        const filesToTransfer: Record<string, string> = {};
+        selectedEntries.forEach(([path, res]) => {
+          if (res.targetPath) {
+            filesToTransfer[path] = res.targetPath;
+          }
+        });
+        writeResp = await magnetAPI.addSubtitles(taskID, {
+          subtitleFiles: filesToTransfer,
+          preserveOriginal,
+        });
+      }
+
+      const failedWriteEntries = Object.entries(writeResp.failedDetails ?? {});
+      const succeededSet = new Set(
+        writeResp.succeededSources ??
+          selectedEntries
+            .map(([key]) => key)
+            .filter((key) => !(writeResp.failedDetails && key in writeResp.failedDetails))
+      );
+
+      if (writeResp.successCount === 0) {
+        const detail = failedWriteEntries
+          .map(([k, v]) => `${k.split("/").pop()}: ${v}`)
+          .join("；");
+        toast({
+          title: "字幕写入失败",
+          description: detail || "未能写入任何字幕文件",
+          variant: "destructive",
+        });
+        return;
+      }
+
+      // 收集实际成功写入字幕关联且可入库的媒体文件相对路径
+      const mediaToSync: string[] = [];
+      const seenMedia = new Set<string>();
+      for (const [key, res] of selectedEntries) {
+        if (!succeededSet.has(key)) continue;
+        const mediaPath = res.mediaFilePath;
+        if (
+          mediaPath &&
+          !seenMedia.has(mediaPath) &&
+          transferableNames?.has(mediaPath)
+        ) {
+          seenMedia.add(mediaPath);
+          mediaToSync.push(mediaPath);
+        }
+      }
+
+      const writePartialNote =
+        failedWriteEntries.length > 0
+          ? `（另有 ${failedWriteEntries.length} 个字幕写入失败）`
+          : "";
+
+      if (syncToLibrary && canSyncLibrary && mediaToSync.length > 0) {
+        setTransferPhase("syncing");
+        try {
+          const transferResult = onTransfer
+            ? await onTransfer(mediaToSync)
+            : await magnetAPI.transferFiles(taskID, mediaToSync);
+
+          if (transferResult.failed.length > 0) {
+            const failDetail = transferResult.failed
+              .map((f) => `${f.fileName.split("/").pop()}: ${f.message}`)
+              .join("；");
+            toast({
+              title: "字幕已写入下载目录，媒体库同步部分失败",
+              description: `已写入 ${writeResp.successCount} 个字幕${writePartialNote}；媒体库同步成功 ${transferResult.succeeded.length} 个、失败 ${transferResult.failed.length} 个（${failDetail}）。下载目录中的字幕已保留，排查后可直接重试入库。`,
+              variant: "destructive",
+            });
+          } else if (transferResult.warning) {
+            toast({
+              title: `已写入 ${writeResp.successCount} 个字幕并同步媒体库`,
+              description: transferResult.warning,
+            });
+          } else {
+            toast({
+              title: "字幕转移并同步入库完成",
+              description: `成功写入 ${writeResp.successCount} 个字幕${writePartialNote}，并同步入库 ${transferResult.succeeded.length} 个视频`,
+            });
+          }
+        } catch (syncError) {
+          const isTimeout =
+            axios.isAxiosError(syncError) &&
+            (syncError.code === "ECONNABORTED" ||
+              syncError.response?.status === 504);
+          toast({
+            title: "字幕已写入下载目录，媒体库同步未完成",
+            description: isTimeout
+              ? `已写入 ${writeResp.successCount} 个字幕。同步媒体库耗时较长，后台可能仍在处理，请稍后刷新查看。`
+              : `已写入 ${writeResp.successCount} 个字幕，但同步媒体库失败：${extractErrorMessage(syncError)}`,
+            variant: "destructive",
+          });
+        }
+      } else {
+        const suffix =
+          syncToLibrary && !canSyncLibrary
+            ? "，视频下载完成后将随任务自动入库"
+            : "";
+        toast({
+          title: "字幕写入完成",
+          description: `成功写入 ${writeResp.successCount} 个字幕${writePartialNote}${suffix}`,
+        });
+      }
+
       onSuccess?.();
       onOpenChange(false);
     } catch (error) {
+      const isPayloadTooLarge =
+        axios.isAxiosError(error) && error.response?.status === 413;
       toast({
         title: "转移失败",
-        description: extractErrorMessage(error),
+        description: isPayloadTooLarge
+          ? "超出服务器上传体积限制，请分批上传"
+          : extractErrorMessage(error),
         variant: "destructive",
       });
     } finally {
-      setTransferring(false);
+      setTransferPhase("idle");
     }
   };
+
+  const renderSourceSelector = () => (
+    <div className="flex-1 min-h-0 flex flex-col gap-3">
+      <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-muted/50 border">
+        <button
+          type="button"
+          onClick={() => setSourceMode("upload")}
+          className={cn(
+            "flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg text-xs font-medium transition-all",
+            sourceMode === "upload"
+              ? "bg-background text-foreground shadow-sm"
+              : "text-muted-foreground hover:text-foreground"
+          )}
+        >
+          <Upload className="w-3.5 h-3.5" />
+          本地上传
+          {uploadedFiles.length > 0 && (
+            <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-primary/15 text-primary text-[10px]">
+              {uploadedFiles.length}
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
+          onClick={() => setSourceMode("server")}
+          className={cn(
+            "flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg text-xs font-medium transition-all",
+            sourceMode === "server"
+              ? "bg-background text-foreground shadow-sm"
+              : "text-muted-foreground hover:text-foreground"
+          )}
+        >
+          <FolderOpen className="w-3.5 h-3.5" />
+          服务器目录
+        </button>
+      </div>
+
+      {sourceMode === "upload" ? (
+        <LocalSubtitleUploader
+          files={uploadedFiles}
+          onChange={setUploadedFiles}
+          className="flex-1 min-h-0"
+        />
+      ) : (
+        <SourceDirectorySelector
+          initialPath={initialPath}
+          selectedSource={selectedSource}
+          onSelectSource={setSelectedSource}
+          isMobile={isMobile}
+          className="flex-1 min-h-0"
+        />
+      )}
+    </div>
+  );
+
+  const renderTargetSelector = () => (
+    <div className="flex-1 min-h-0 flex flex-col">
+      <TorrentDirectoryTree
+        files={downloadedTorrentFiles}
+        selectedPath={selectedTargetDir ?? ""}
+        onSelect={setSelectedTargetDir}
+        className="flex-1"
+      />
+      {selectedTargetDir !== null && (
+        <div className="mt-3 p-3 rounded-xl bg-purple-500/5 border border-purple-500/10">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 min-w-0">
+              {downloadedTorrentFiles.find(
+                (f) => f.fileName === selectedTargetDir
+              )?.media ? (
+                <Video className="w-4 h-4 text-purple-600 flex-shrink-0" />
+              ) : (
+                <FolderOpen className="w-4 h-4 text-purple-600 flex-shrink-0" />
+              )}
+              <span className="text-xs font-medium text-purple-700 dark:text-purple-300 truncate">
+                已选目标: {selectedTargetDir || "根目录"}
+              </span>
+            </div>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setSelectedTargetDir(null)}
+              className="h-6 px-2 text-[10px] hover:bg-purple-500/10 text-purple-600 flex-shrink-0"
+            >
+              重置
+            </Button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
 
   const renderSelection = () => (
     <div className="flex-1 min-h-0 overflow-hidden py-4">
@@ -274,12 +610,7 @@ export function SubtitleTransferDialog({
             value="source"
             className="flex-1 min-h-0 mt-4 flex-col data-[state=active]:flex data-[state=inactive]:hidden"
           >
-            <SourceDirectorySelector
-              initialPath={initialPath}
-              selectedSource={selectedSource}
-              onSelectSource={setSelectedSource}
-              isMobile={true}
-            />
+            {renderSourceSelector()}
           </TabsContent>
           <TabsContent
             value="target"
@@ -288,91 +619,24 @@ export function SubtitleTransferDialog({
             <Label className="text-sm font-medium">
               选择目标（目录或媒体文件）
             </Label>
-            <TorrentDirectoryTree
-              files={downloadedTorrentFiles}
-              selectedPath={selectedTargetDir || ""}
-              onSelect={setSelectedTargetDir}
-              className="flex-1"
-            />
-            {selectedTargetDir !== null && (
-              <div className="p-3 rounded-xl bg-purple-500/5 border border-purple-500/10">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 min-w-0">
-                    {downloadedTorrentFiles.find(
-                      (f) => f.fileName === selectedTargetDir
-                    )?.media ? (
-                      <Video className="w-4 h-4 text-purple-600 flex-shrink-0" />
-                    ) : (
-                      <FolderOpen className="w-4 h-4 text-purple-600 flex-shrink-0" />
-                    )}
-                    <span className="text-xs font-medium text-purple-700">
-                      已选目标: {selectedTargetDir || "根目录"}
-                    </span>
-                  </div>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => setSelectedTargetDir(null)}
-                    className="h-6 px-2 text-[10px] hover:bg-purple-500/10 text-purple-600"
-                  >
-                    重置
-                  </Button>
-                </div>
-              </div>
-            )}
+            {renderTargetSelector()}
           </TabsContent>
         </Tabs>
       ) : (
         <div className="grid grid-cols-2 gap-6 h-full min-h-0">
           <div className="flex flex-col h-full min-h-0">
             <Label className="text-sm font-semibold mb-3 flex items-center gap-2">
-              <FolderOpen className="w-4 h-4 text-primary" />
-              1. 选择源字幕 (目录或具体文件)
+              <Subtitles className="w-4 h-4 text-primary" />
+              1. 选择源字幕
             </Label>
-            <SourceDirectorySelector
-              initialPath={initialPath}
-              selectedSource={selectedSource}
-              onSelectSource={setSelectedSource}
-              className="flex-1"
-            />
+            {renderSourceSelector()}
           </div>
           <div className="flex flex-col h-full min-h-0">
             <Label className="text-sm font-semibold mb-3 flex items-center gap-2">
               <Video className="w-4 h-4 text-purple-500" />
-              2. 选择目标位置 (目录或媒体文件)
+              2. 选择目标位置（目录或媒体文件）
             </Label>
-            <TorrentDirectoryTree
-              files={downloadedTorrentFiles}
-              selectedPath={selectedTargetDir || ""}
-              onSelect={setSelectedTargetDir}
-              className="flex-1"
-            />
-            {selectedTargetDir !== null && (
-              <div className="mt-3 p-3 rounded-xl bg-purple-500/5 border border-purple-500/10">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 min-w-0">
-                    {downloadedTorrentFiles.find(
-                      (f) => f.fileName === selectedTargetDir
-                    )?.media ? (
-                      <Video className="w-4 h-4 text-purple-600 flex-shrink-0" />
-                    ) : (
-                      <FolderOpen className="w-4 h-4 text-purple-600 flex-shrink-0" />
-                    )}
-                    <span className="text-xs font-medium text-purple-700">
-                      已选目标: {selectedTargetDir || "根目录"}
-                    </span>
-                  </div>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => setSelectedTargetDir(null)}
-                    className="h-6 px-2 text-[10px] hover:bg-purple-500/10 text-purple-600"
-                  >
-                    重置
-                  </Button>
-                </div>
-              </div>
-            )}
+            {renderTargetSelector()}
           </div>
         </div>
       )}
@@ -384,196 +648,256 @@ export function SubtitleTransferDialog({
     return lastDot > 0 ? name.slice(0, lastDot) : name;
   };
 
-  const renderPreview = () => (
-    <div className="flex-1 min-h-0 flex flex-col py-4 overflow-hidden">
-      <div className="flex items-center justify-between mb-4 px-1">
-        <div className="flex items-center gap-2">
-          <div className="p-1.5 rounded-lg bg-green-500/10">
-            <CheckCircle2 className="w-4 h-4 text-primary" />
-          </div>
-          <h3 className="font-semibold">转移预览与确认</h3>
-        </div>
-        <div className="flex items-center gap-4">
-          <div className="flex items-center gap-2 px-2 py-1 rounded-lg hover:bg-muted/50 transition-colors">
-            <Checkbox
-              id="preserve-original"
-              checked={preserveOriginal}
-              onCheckedChange={(checked) => setPreserveOriginal(!!checked)}
-            />
-            <Label
-              htmlFor="preserve-original"
-              className="text-xs font-medium cursor-pointer select-none"
-            >
-              保留原字幕
-            </Label>
-          </div>
-          <div className="flex items-center gap-2 px-2 py-1 rounded-lg hover:bg-muted/50 transition-colors">
-            <Checkbox
-              id="select-all"
-              checked={
-                selectablePreviewCount > 0 &&
-                selectablePreviewEntries.every(([path]) => confirmedFiles[path])
-              }
-              onCheckedChange={(checked) => {
-                const next: Record<string, boolean> = { ...confirmedFiles };
-                selectablePreviewEntries.forEach(([path]) => {
-                  next[path] = !!checked;
-                });
-                setConfirmedFiles(next);
-              }}
-            />
-            <Label
-              htmlFor="select-all"
-              className="text-xs font-medium cursor-pointer select-none"
-            >
-              全选
-            </Label>
-          </div>
-          <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground bg-muted/50 px-2 py-1 rounded-md">
-            {selectablePreviewCount} 个项目
-          </span>
-        </div>
-      </div>
+  const renderPreview = () => {
+    const nonConflictSelectable = selectablePreviewEntries.filter(
+      ([key]) => !conflictingKeys.has(key)
+    );
+    const allNonConflictSelected =
+      nonConflictSelectable.length > 0 &&
+      nonConflictSelectable.every(([key]) => confirmedFiles[key]);
 
-      <ScrollArea className="flex-1 border rounded-2xl bg-muted/5">
-        <div className="p-4 space-y-4">
-          {Object.entries(previewItems).map(([path, res]) => (
-            <div
-              key={path}
-              className={cn(
-                "group relative flex items-start gap-4 p-4 rounded-xl border transition-all duration-200",
-                res.error
-                  ? "bg-red-500/5 border-red-500/20 shadow-sm"
-                  : confirmedFiles[path]
-                    ? "bg-white dark:bg-zinc-900 border-blue-500/30 shadow-sm"
-                    : "bg-white dark:bg-zinc-900 border-zinc-200 dark:border-zinc-800 opacity-70 shadow-none"
-              )}
-            >
-              <div className="flex flex-col items-center gap-3">
-                <Checkbox
-                  id={path}
-                  checked={confirmedFiles[path]}
-                  onCheckedChange={(checked) =>
-                    setConfirmedFiles((prev) => ({
-                      ...prev,
-                      [path]: !!checked,
-                    }))
-                  }
-                  disabled={!!res.error}
-                  className="mt-1"
-                />
-              </div>
-
-              <div className="flex-1 min-w-0 flex flex-col gap-4">
-                <div className="grid grid-cols-1 lg:grid-cols-[1fr_auto_1fr] items-start gap-4">
-                  {/* Source */}
-                  <div className="space-y-1.5">
-                    <div className="flex items-center gap-1.5 text-muted-foreground">
-                      <Subtitles className="w-3.5 h-3.5" />
-                      <span className="text-[10px] font-bold uppercase tracking-wider opacity-70">
-                        源文件
-                      </span>
-                    </div>
-                    <div
-                      className="text-sm font-medium leading-relaxed break-all"
-                      title={path}
-                    >
-                      {path.split("/").pop()}
-                    </div>
-                  </div>
-
-                  {/* Desktop Arrow */}
-                  <div className="hidden lg:flex flex-col items-center self-stretch py-2">
-                    <div className="h-full w-[1px] bg-gradient-to-b from-transparent via-zinc-200 dark:via-zinc-800 to-transparent flex items-center justify-center">
-                      <ArrowRight className="w-4 h-4 text-muted-foreground bg-white dark:bg-zinc-900 rounded-full p-0.5 border" />
-                    </div>
-                  </div>
-
-                  {/* Mobile Divider */}
-                  <div className="lg:hidden flex items-center gap-2 py-1">
-                    <div className="h-[1px] flex-1 bg-zinc-100 dark:bg-zinc-800" />
-                    <ArrowRight className="w-3.5 h-3.5 text-muted-foreground opacity-50" />
-                    <div className="h-[1px] flex-1 bg-zinc-100 dark:bg-zinc-800" />
-                  </div>
-
-                  {/* Target */}
-                  <div className="space-y-1.5">
-                    <div
-                      className={cn(
-                        "flex items-center gap-1.5",
-                        res.error ? "text-red-500" : "text-blue-600"
-                      )}
-                    >
-                      <Subtitles className="w-3.5 h-3.5" />
-                      <span className="text-[10px] font-bold uppercase tracking-wider opacity-70">
-                        重命名后
-                      </span>
-                    </div>
-                    <div
-                      className={cn(
-                        "text-sm font-bold leading-relaxed break-all",
-                        res.error
-                          ? "text-red-500"
-                          : "text-zinc-700 dark:text-zinc-200"
-                      )}
-                      title={res.newFileName || "无法匹配"}
-                    >
-                      {!res.error && res.newFileName
-                        ? (() => {
-                          const mediaBase = res.mediaFileName
-                            ? getFileStem(res.mediaFileName)
-                            : "";
-                          if (
-                            mediaBase &&
-                            res.newFileName.startsWith(mediaBase)
-                          ) {
-                            return (
-                              <>
-                                <span className="text-blue-600 dark:text-blue-400">
-                                  {mediaBase}
-                                </span>
-                                <span className="text-zinc-400 dark:text-zinc-500 font-normal">
-                                  {res.newFileName.slice(mediaBase.length)}
-                                </span>
-                              </>
-                            );
-                          }
-                          return res.newFileName;
-                        })()
-                        : "无法匹配"}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Additional Info */}
-                {(res.targetPath || res.error) && (
-                  <div className="pt-3 border-t border-zinc-100 dark:border-zinc-800/50 space-y-2">
-                    {res.targetPath && (
-                      <div className="flex items-start gap-2 text-[11px] text-muted-foreground bg-muted/30 p-2.5 rounded-lg border border-zinc-100 dark:border-zinc-800/50">
-                        <MapPin className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
-                        <span className="break-all font-mono">
-                          {res.targetPath}
-                        </span>
-                      </div>
-                    )}
-                    {res.error && (
-                      <div className="flex items-start gap-2 text-[11px] text-red-500 font-semibold bg-red-500/10 p-2.5 rounded-lg border border-red-500/10">
-                        <AlertCircle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
-                        <span className="break-words">{res.error}</span>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
+    return (
+      <div className="flex-1 min-h-0 flex flex-col py-4 overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-4 px-1">
+          <div className="flex items-center gap-2">
+            <div className="p-1.5 rounded-lg bg-green-500/10">
+              <CheckCircle2 className="w-4 h-4 text-primary" />
             </div>
-          ))}
+            <h3 className="font-semibold">转移预览与确认</h3>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-2 px-2 py-1 rounded-lg hover:bg-muted/50 transition-colors">
+              <Checkbox
+                id="sync-to-library"
+                checked={canSyncLibrary && syncToLibrary}
+                disabled={!canSyncLibrary || transferring}
+                onCheckedChange={(checked) => setSyncToLibrary(!!checked)}
+              />
+              <Label
+                htmlFor="sync-to-library"
+                className={cn(
+                  "text-xs font-medium select-none",
+                  canSyncLibrary
+                    ? "cursor-pointer"
+                    : "text-muted-foreground cursor-not-allowed"
+                )}
+              >
+                同时同步到媒体库
+              </Label>
+              {!canSyncLibrary && (
+                <span className="text-[11px] text-muted-foreground">
+                  （{transferHint || "视频下载完成后将随任务自动入库"}）
+                </span>
+              )}
+            </div>
+
+            {sourceMode === "server" && (
+              <div className="flex items-center gap-2 px-2 py-1 rounded-lg hover:bg-muted/50 transition-colors">
+                <Checkbox
+                  id="preserve-original"
+                  checked={preserveOriginal}
+                  disabled={transferring}
+                  onCheckedChange={(checked) => setPreserveOriginal(!!checked)}
+                />
+                <Label
+                  htmlFor="preserve-original"
+                  className="text-xs font-medium cursor-pointer select-none"
+                >
+                  保留原字幕
+                </Label>
+              </div>
+            )}
+
+            <div className="flex items-center gap-2 px-2 py-1 rounded-lg hover:bg-muted/50 transition-colors">
+              <Checkbox
+                id="select-all"
+                disabled={nonConflictSelectable.length === 0 || transferring}
+                checked={allNonConflictSelected}
+                onCheckedChange={(checked) => {
+                  const next: Record<string, boolean> = { ...confirmedFiles };
+                  nonConflictSelectable.forEach(([path]) => {
+                    next[path] = !!checked;
+                  });
+                  setConfirmedFiles(next);
+                }}
+              />
+              <Label
+                htmlFor="select-all"
+                className="text-xs font-medium cursor-pointer select-none"
+              >
+                全选
+              </Label>
+            </div>
+            <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground bg-muted/50 px-2 py-1 rounded-md">
+              {selectablePreviewCount} 个项目
+            </span>
+          </div>
         </div>
-      </ScrollArea>
-    </div>
-  );
+
+        <ScrollArea className="flex-1 border rounded-2xl bg-muted/5">
+          <div className="p-4 space-y-4">
+            {Object.entries(previewItems).length === 0 ? (
+              <div className="py-10 text-center text-sm text-muted-foreground">
+                未生成匹配结果，请返回检查字幕识别修正或目标目录。
+              </div>
+            ) : (
+              Object.entries(previewItems).map(([path, res]) => {
+                const isConflict = conflictingKeys.has(path);
+                return (
+                  <div
+                    key={path}
+                    className={cn(
+                      "group relative flex items-start gap-4 p-4 rounded-xl border transition-all duration-200",
+                      res.error || isConflict
+                        ? "bg-red-500/5 border-red-500/25 shadow-sm"
+                        : confirmedFiles[path]
+                          ? "bg-white dark:bg-zinc-900 border-blue-500/30 shadow-sm"
+                          : "bg-white dark:bg-zinc-900 border-zinc-200 dark:border-zinc-800 opacity-70 shadow-none"
+                    )}
+                  >
+                    <div className="flex flex-col items-center gap-3">
+                      <Checkbox
+                        id={path}
+                        checked={!!confirmedFiles[path]}
+                        onCheckedChange={(checked) =>
+                          toggleConfirmedFile(path, !!checked)
+                        }
+                        disabled={!!res.error || transferring}
+                        className="mt-1"
+                      />
+                    </div>
+
+                    <div className="flex-1 min-w-0 flex flex-col gap-4">
+                      <div className="grid grid-cols-1 lg:grid-cols-[1fr_auto_1fr] items-start gap-4">
+                        {/* Source */}
+                        <div className="space-y-1.5">
+                          <div className="flex items-center gap-1.5 text-muted-foreground">
+                            <Subtitles className="w-3.5 h-3.5" />
+                            <span className="text-[10px] font-bold uppercase tracking-wider opacity-70">
+                              源文件
+                            </span>
+                          </div>
+                          <div
+                            className="text-sm font-medium leading-relaxed break-all"
+                            title={path}
+                          >
+                            {path.split("/").pop()}
+                          </div>
+                        </div>
+
+                        {/* Desktop Arrow */}
+                        <div className="hidden lg:flex flex-col items-center self-stretch py-2">
+                          <div className="h-full w-[1px] bg-gradient-to-b from-transparent via-zinc-200 dark:via-zinc-800 to-transparent flex items-center justify-center">
+                            <ArrowRight className="w-4 h-4 text-muted-foreground bg-white dark:bg-zinc-900 rounded-full p-0.5 border" />
+                          </div>
+                        </div>
+
+                        {/* Mobile Divider */}
+                        <div className="lg:hidden flex items-center gap-2 py-1">
+                          <div className="h-[1px] flex-1 bg-zinc-100 dark:bg-zinc-800" />
+                          <ArrowRight className="w-3.5 h-3.5 text-muted-foreground opacity-50" />
+                          <div className="h-[1px] flex-1 bg-zinc-100 dark:bg-zinc-800" />
+                        </div>
+
+                        {/* Target */}
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <div
+                              className={cn(
+                                "flex items-center gap-1.5",
+                                res.error ? "text-red-500" : "text-blue-600"
+                              )}
+                            >
+                              <Subtitles className="w-3.5 h-3.5" />
+                              <span className="text-[10px] font-bold uppercase tracking-wider opacity-70">
+                                重命名后
+                              </span>
+                            </div>
+                            {!res.error && res.targetExists && (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                                <AlertTriangle className="w-3 h-3" />
+                                将覆盖已有字幕
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            className={cn(
+                              "text-sm font-bold leading-relaxed break-all",
+                              res.error
+                                ? "text-red-500"
+                                : "text-zinc-700 dark:text-zinc-200"
+                            )}
+                            title={res.newFileName || "无法匹配"}
+                          >
+                            {!res.error && res.newFileName
+                              ? (() => {
+                                  const mediaBase = res.mediaFileName
+                                    ? getFileStem(res.mediaFileName)
+                                    : "";
+                                  if (
+                                    mediaBase &&
+                                    res.newFileName.startsWith(mediaBase)
+                                  ) {
+                                    return (
+                                      <>
+                                        <span className="text-blue-600 dark:text-blue-400">
+                                          {mediaBase}
+                                        </span>
+                                        <span className="text-zinc-400 dark:text-zinc-500 font-normal">
+                                          {res.newFileName.slice(
+                                            mediaBase.length
+                                          )}
+                                        </span>
+                                      </>
+                                    );
+                                  }
+                                  return res.newFileName;
+                                })()
+                              : "无法匹配"}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Additional Info */}
+                      {(res.targetPath || res.error || isConflict) && (
+                        <div className="pt-3 border-t border-zinc-100 dark:border-zinc-800/50 space-y-2">
+                          {res.targetPath && (
+                            <div className="flex items-start gap-2 text-[11px] text-muted-foreground bg-muted/30 p-2.5 rounded-lg border border-zinc-100 dark:border-zinc-800/50">
+                              <MapPin className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
+                              <span className="break-all font-mono">
+                                {res.targetPath}
+                              </span>
+                            </div>
+                          )}
+                          {isConflict && !res.error && (
+                            <div className="flex items-start gap-2 text-[11px] text-red-500 font-semibold bg-red-500/10 p-2.5 rounded-lg border border-red-500/10">
+                              <AlertCircle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
+                              <span>
+                                多个字幕重命名后目标路径冲突，同一目标仅可勾选一个（可调整扩展层级区分后缀）
+                              </span>
+                            </div>
+                          )}
+                          {res.error && (
+                            <div className="flex items-start gap-2 text-[11px] text-red-500 font-semibold bg-red-500/10 p-2.5 rounded-lg border border-red-500/10">
+                              <AlertCircle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
+                              <span className="break-words">{res.error}</span>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </ScrollArea>
+      </div>
+    );
+  };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={(next) => !transferring && onOpenChange(next)}>
       <DialogContent
         className={cn(
           "flex flex-col rounded-2xl min-h-0",
@@ -586,15 +910,17 @@ export function SubtitleTransferDialog({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-xl">
             <div className="p-2 rounded-xl bg-blue-500/10">
-              <FileText className={
-                isMobile ? "w-4 h-4 text-primary" : "w-5 h-5 text-primary"
-              } />
+              <FileText
+                className={
+                  isMobile ? "w-4 h-4 text-primary" : "w-5 h-5 text-primary"
+                }
+              />
             </div>
             <span className="anime-gradient-text">字幕转移助手</span>
           </DialogTitle>
           <DialogDescription>
             {view === "selection"
-              ? "配置源字幕路径与目标媒体路径"
+              ? "上传本地字幕或从服务器目录选择，并指定目标媒体位置"
               : "确认最终的转移映射关系"}
           </DialogDescription>
         </DialogHeader>
@@ -727,7 +1053,7 @@ export function SubtitleTransferDialog({
               <Button
                 onClick={handleGeneratePreview}
                 disabled={
-                  !selectedSource ||
+                  !hasSelectedSource ||
                   selectedTargetDir === null ||
                   loadingPreview
                 }
@@ -745,6 +1071,7 @@ export function SubtitleTransferDialog({
             <>
               <Button
                 variant="outline"
+                disabled={transferring}
                 onClick={() => setView("selection")}
                 className="rounded-xl"
               >
@@ -754,7 +1081,9 @@ export function SubtitleTransferDialog({
               <Button
                 onClick={handleTransfer}
                 disabled={
-                  transferring || Object.values(confirmedFiles).every((v) => !v)
+                  transferring ||
+                  hasConflictInConfirmed ||
+                  Object.values(confirmedFiles).every((v) => !v)
                 }
                 className="rounded-xl bg-gradient-to-r from-primary to-blue-500 anime-button"
               >
@@ -763,7 +1092,11 @@ export function SubtitleTransferDialog({
                 ) : (
                   <CheckCircle2 className="w-4 h-4 mr-2" />
                 )}
-                确认转移
+                {transferPhase === "writing"
+                  ? "正在写入字幕..."
+                  : transferPhase === "syncing"
+                    ? "正在同步媒体库..."
+                    : "确认转移"}
               </Button>
             </>
           )}

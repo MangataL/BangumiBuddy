@@ -1043,6 +1043,10 @@ export function FileTree({
         taskID={taskID}
         torrentFiles={files}
         downloadType={downloadType}
+        transferableNames={transferableNames}
+        transferDisabled={transferDisabled}
+        transferHint={transferHint}
+        onTransfer={onTransfer}
         onSuccess={onSubtitleTransferSuccess}
       />
     </div>

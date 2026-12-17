@@ -180,6 +180,7 @@ func registerRoutes(r *gin.Engine, router *ginrouter.Router) {
 	apisRouter.PUT("/magnets/:id", router.UpdateMagnetTask)
 	apisRouter.DELETE("/magnets/:id", router.DeleteMagnetTask)
 	apisRouter.POST("/magnets/:id/subtitles", router.AddSubtitles)
+	apisRouter.POST("/magnets/:id/subtitles/upload", router.UploadSubtitles)
 	apisRouter.POST("/magnets/:id/subtitles/preview", router.PreviewAddSubtitles)
 	apisRouter.GET("/magnets/:id/files", router.FindTaskSimilarFiles)
 

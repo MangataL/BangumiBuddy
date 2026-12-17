@@ -405,8 +405,8 @@ func (m *Manager) PreviewAddSubtitles(ctx context.Context, req PreviewAddSubtitl
 		return PreviewAddSubtitlesResp{}, fmt.Errorf("获取种子信息失败: %w", err)
 	}
 
-	// 3. 获取字幕文件列表（支持文件/目录）
-	subtitleFiles, err := m.getSubtitleFilesFromPath(req.SubtitlePath)
+	// 3. 获取字幕文件列表（支持服务器文件/目录，或待上传的字幕文件名列表，二者互斥）
+	subtitleFiles, err := m.resolveSubtitleSources(req.SubtitlePath, req.SubtitleFileNames)
 	if err != nil {
 		return PreviewAddSubtitlesResp{}, fmt.Errorf("获取字幕文件失败: %w", err)
 	}
@@ -463,6 +463,7 @@ func (m *Manager) AddSubtitles(ctx context.Context, req AddSubtitlesReq) AddSubt
 			resp.FailedDetails[src] = err.Error()
 		} else {
 			resp.SuccessCount++
+			resp.SucceededSources = append(resp.SucceededSources, src)
 		}
 	}
 
@@ -750,28 +751,37 @@ func (m *Manager) previewMatchOneSubtitle(
 	makeFilePath := func(fileName string) string {
 		return filepath.Join(root, filepath.FromSlash(fileName))
 	}
+	makeResult := func(mf, newFileName string) AddSubtitlesResult {
+		relDir := filepath.Dir(filepath.FromSlash(mf))
+		var targetRel string
+		if relDir == "." || relDir == "" {
+			targetRel = newFileName
+		} else {
+			targetRel = filepath.ToSlash(filepath.Join(relDir, newFileName))
+		}
+		targetPath := filepath.Join(filepath.Dir(makeFilePath(mf)), newFileName)
+		_, statErr := os.Lstat(targetPath)
+		return AddSubtitlesResult{
+			SubtitleFile:  subtitleFile,
+			NewFileName:   newFileName,
+			TargetPath:    targetPath,
+			TargetRelPath: targetRel,
+			MediaFileName: filepath.Base(mf),
+			MediaFilePath: mf,
+			TargetExists:  statErr == nil,
+		}
+	}
 	// 先找有没有同名文件
 	for _, mf := range mediaFiles {
-		subtitlePerfix := utils.GetFileBaseName(mf.FileName) + "."
+		subtitlePerfix := utils.GetFileBaseName(filepath.Base(mf.FileName)) + "."
 		if strings.HasPrefix(filepath.Base(subtitleFile), subtitlePerfix) {
-			return AddSubtitlesResult{
-				SubtitleFile:  subtitleFile,
-				NewFileName:   filepath.Base(subtitleFile),
-				TargetPath:    filepath.Join(filepath.Dir(makeFilePath(mf.FileName)), filepath.Base(subtitleFile)),
-				MediaFileName: filepath.Base(mf.FileName),
-			}
+			return makeResult(mf.FileName, filepath.Base(subtitleFile))
 		}
 	}
 
 	makeAddSubtitlesResult := func(mf, subtitleFile string) AddSubtitlesResult {
 		newFileName := m.generateSubtitleFileName(mf, subtitleFile, extensionLevel)
-		filePath := filepath.Join(filepath.Dir(makeFilePath(mf)), newFileName)
-		return AddSubtitlesResult{
-			SubtitleFile:  subtitleFile,
-			NewFileName:   newFileName,
-			TargetPath:    filePath,
-			MediaFileName: filepath.Base(mf),
-		}
+		return makeResult(mf, newFileName)
 	}
 
 	if downloadType == downloader.DownloadTypeMovie {
