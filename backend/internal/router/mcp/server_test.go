@@ -203,7 +203,7 @@ func TestConsentedToolGroupsOverHTTP(t *testing.T) {
 			list_scrape_tasks list_fonts get_font_index_stats`,
 			[]string{"create_subscription", "delete_subscription", "apply_wash", "update_settings"}},
 		{mcpoauth.LibraryWrite, `create_subscription update_subscription set_rss_processed run_subscription_download transfer_torrent
-			create_magnet_task initialize_magnet_task update_magnet_task attach_subtitles run_scrape_task
+			create_magnet_task initialize_magnet_task update_magnet_task attach_subtitles upload_subtitles run_scrape_task
 			run_all_scrape_tasks rebuild_font_index delete_subscription delete_torrent delete_magnet_task apply_wash`,
 			[]string{"get_settings", "update_settings", "list_subscriptions"}},
 		{mcpoauth.InstanceAdmin, "get_settings update_settings get_logs list_directories check_qbittorrent",

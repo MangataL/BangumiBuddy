@@ -254,6 +254,46 @@ function TaskDetail({
       editedReleaseGroup !== savedTask.meta.releaseGroup ||
       editedTmdbID !== savedTask.meta.tmdbID);
 
+  // 字幕写入后的静默刷新：若有未保存编辑草稿，仅合并服务端只读状态，避免丢弃草稿
+  const handleSubtitleSuccess = async () => {
+    const signal = detailController.current?.signal;
+    if (!taskID || !signal || signal.aborted) return;
+    if (!unsaved) {
+      await fetchTaskDetail(true);
+      return;
+    }
+    try {
+      const data = await magnetAPI.getTask(taskID, signal);
+      if (signal.aborted) return;
+      setSavedTask(data);
+      const linkMap = new Map(
+        (data.torrent.files ?? []).map((f) => [f.fileName, f.linkFile])
+      );
+      setTask((prev) =>
+        prev
+          ? {
+              ...prev,
+              downloadStatus: data.downloadStatus,
+              downloadStatusDetail: data.downloadStatusDetail,
+              downloadSpeed: data.downloadSpeed,
+              progress: data.progress,
+              mediaCandidates: data.mediaCandidates,
+              transferableFiles: data.transferableFiles,
+              torrent: {
+                ...prev.torrent,
+                files: prev.torrent.files.map((f) => ({
+                  ...f,
+                  linkFile: linkMap.get(f.fileName) ?? f.linkFile,
+                })),
+              },
+            }
+          : data
+      );
+    } catch {
+      // 草稿模式下静默刷新失败不打断用户当前编辑
+    }
+  };
+
   const handleTransfer = async (fileNames: string[]) => {
     if (!task || unsaved || !canTransfer(task))
       throw new Error("请先保存任务，并等待下载完成");
@@ -875,6 +915,7 @@ function TaskDetail({
                   transferDisabled={
                     unsaved || transferring || updating || !canTransfer(task)
                   }
+                  isDownloading={isDownloading}
                   transferHint={
                     transferring
                       ? "正在转移…"
@@ -886,13 +927,16 @@ function TaskDetail({
                   }
                   onTransfer={handleTransfer}
                   files={task.torrent.files || []}
+                  savedDownloadedFiles={(savedTask?.torrent.files || [])
+                    .filter((f) => f.download)
+                    .map((f) => f.fileName)}
                   mediaCandidates={task.mediaCandidates ?? []}
                   transferableFiles={task.transferableFiles ?? []}
                   downloadType={task.downloadType}
                   taskID={task.taskID}
                   onFileChange={handleFileChange}
                   onFilesChange={handleFilesChange}
-                  onSubtitleTransferSuccess={fetchTaskDetail}
+                  onSubtitleTransferSuccess={handleSubtitleSuccess}
                 />
               )}
             </div>

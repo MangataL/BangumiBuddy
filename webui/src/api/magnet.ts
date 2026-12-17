@@ -110,6 +110,8 @@ export interface AddSubtitlesRequest {
 
 export interface AddSubtitlesResponse {
   successCount: number;
+  succeededSources?: string[];
+  failedDetails?: Record<string, string>;
 }
 
 export interface ListDirsResp {
@@ -183,7 +185,7 @@ const magnetAPI = {
     });
   },
 
-  // 添加字幕
+  // 添加字幕（服务器目录模式）
   addSubtitles: (
     taskID: string,
     data: {
@@ -197,11 +199,28 @@ const magnetAPI = {
     );
   },
 
+  // 上传本地字幕
+  uploadSubtitles: (
+    taskID: string,
+    items: { file: File; targetRelPath: string }[]
+  ): Promise<AddSubtitlesResponse> => {
+    const formData = new FormData();
+    items.forEach(({ file, targetRelPath }) => {
+      formData.append("files", file, file.name);
+      formData.append("targetRelPaths", targetRelPath);
+    });
+    return http.post<AddSubtitlesResponse>(
+      `/magnets/${taskID}/subtitles/upload`,
+      formData
+    );
+  },
+
   // 预览添加字幕
   previewAddSubtitles: (
     taskID: string,
     data: {
-      subtitlePath: string;
+      subtitlePath?: string;
+      subtitleFileNames?: string[];
       dstPath: string;
       episodeLocation?: string;
       episodeOffset?: number;
@@ -238,7 +257,10 @@ export interface AddSubtitlesResult {
   subtitleFile: string;
   newFileName?: string;
   targetPath?: string;
+  targetRelPath?: string;
   mediaFileName?: string;
+  mediaFilePath?: string;
+  targetExists?: boolean;
   error?: string;
 }
 

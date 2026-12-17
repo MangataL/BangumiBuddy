@@ -21,7 +21,7 @@ interface TreeNode {
 
 interface TorrentDirectoryTreeProps {
   files: TorrentFile[];
-  selectedPath: string;
+  selectedPath: string | null;
   onSelect: (path: string) => void;
   className?: string;
   isMobile?: boolean;
@@ -88,12 +88,12 @@ function NodeComponent({
 }: {
   node: TreeNode;
   level?: number;
-  selectedPath: string;
+  selectedPath: string | null;
   onSelect: (path: string) => void;
   isMobile?: boolean;
 }) {
   const [expanded, setExpanded] = useState(level === 0);
-  const isSelected = selectedPath === node.path;
+  const isSelected = selectedPath !== null && selectedPath === node.path;
 
   const hasChildren = node.children.length > 0;
 

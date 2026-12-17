@@ -29,18 +29,29 @@ func (w *responseWriterWrapper) Write(b []byte) (int, error) {
 	return w.ResponseWriter.Write(b) // 写入原始响应
 }
 
+func shouldOmitRequestBodyLog(c *gin.Context, path string) bool {
+	if strings.HasPrefix(strings.ToLower(c.ContentType()), "multipart/") {
+		return true
+	}
+	return strings.HasSuffix(path, "/subtitles/upload")
+}
+
 // GinLogger returns a gin.HandlerFunc (middleware) that logs requests using Logger
 func GinLogger() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
 		path := c.Request.URL.Path
 		query := c.Request.URL.RawQuery
-		body, _ := io.ReadAll(c.Request.Body)
+		bodyLog := "<upload/multipart omitted>"
+		if !shouldOmitRequestBodyLog(c, path) {
+			body, _ := io.ReadAll(c.Request.Body)
+			c.Request.Body = io.NopCloser(bytes.NewBuffer(body))
+			bodyLog = string(body)
+		}
 		writer := &responseWriterWrapper{
 			ResponseWriter: c.Writer,
 			body:           bytes.NewBufferString(""),
 		}
-		c.Request.Body = io.NopCloser(bytes.NewBuffer(body))
 		c.Writer = writer
 		c.Next()
 		fields := []zapcore.Field{
@@ -48,7 +59,7 @@ func GinLogger() gin.HandlerFunc {
 			zap.String("method", c.Request.Method),
 			zap.String("path", path),
 			zap.String("query", query),
-			zap.String("body", string(body)),
+			zap.String("body", bodyLog),
 			zap.Duration("latency", time.Since(start)),
 			zap.String("response", writer.body.String()),
 		}

@@ -128,3 +128,45 @@ it("转移后后台刷新详情失败时保留弹窗与失败重试入口", asyn
   expect(screen.getByText(/文件缺失/)).toBeTruthy();
   expect(onOpenChange).not.toHaveBeenCalled();
 });
+
+it("存在未保存的字幕组草稿时，只写字幕成功刷新不覆盖用户草稿", async () => {
+  const current = task("A");
+  vi.spyOn(magnetAPI, "getTask").mockResolvedValue(current);
+  vi.spyOn(magnetAPI, "previewAddSubtitles").mockResolvedValue({
+    subtitleFiles: {
+      "ep01.ass": {
+        subtitleFile: "ep01.ass",
+        newFileName: "A.ass",
+        targetPath: "/downloads/A.ass",
+        targetRelPath: "A.ass",
+        mediaFileName: "A.mkv",
+        mediaFilePath: "A.mkv",
+      },
+    },
+  });
+  vi.spyOn(magnetAPI, "uploadSubtitles").mockResolvedValue({
+    successCount: 1,
+    succeededSources: ["ep01.ass"],
+    failedDetails: {},
+  });
+
+  render(<><Toaster /><MagnetDetailDialog open taskID="A" onOpenChange={() => {}} /></>);
+  await screen.findByText("A.mkv");
+
+  // 修改字幕组产生未保存草稿
+  const groupInput = screen.getByPlaceholderText(/字幕组/i) as HTMLInputElement;
+  fireEvent.change(groupInput, { target: { value: "MyDraftGroup" } });
+  expect(groupInput.value).toBe("MyDraftGroup");
+
+  // 打开字幕转移助手完成只写字幕（因未保存草稿，同步媒体库自动置灰）
+  fireEvent.click(screen.getByRole("button", { name: /转移字幕/ }));
+  const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+  fireEvent.change(fileInput, { target: { files: [new File(["hello"], "ep01.ass")] } });
+  fireEvent.click(screen.getByRole("button", { name: /生成预览/ }));
+  await screen.findByText("转移预览与确认");
+  fireEvent.click(screen.getByRole("button", { name: /确认转移/ }));
+
+  await waitFor(() => expect(screen.queryByText("转移预览与确认")).toBeNull());
+  // 草稿内容必须保持不被后台刷新覆盖
+  expect(groupInput.value).toBe("MyDraftGroup");
+});

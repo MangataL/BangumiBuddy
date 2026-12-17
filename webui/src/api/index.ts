@@ -43,6 +43,13 @@ type HttpInstance = Omit<
 };
 
 const authRequestInterceptor = async (config: InternalAxiosRequestConfig) => {
+  if (config.data instanceof FormData && config.headers) {
+    if (typeof config.headers.delete === "function") {
+      config.headers.delete("Content-Type");
+    } else {
+      delete (config.headers as Record<string, unknown>)["Content-Type"];
+    }
+  }
   const requestConfig = config as RequestConfig;
   if (requestConfig.skipAuth) {
     return config;

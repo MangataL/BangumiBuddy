@@ -285,3 +285,77 @@ func TestConsentGrantsOnlySelectedPermissions(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{LibraryWrite}, info.Scopes)
 }
+
+func TestRegistrationRateLimitAllowsBurstAndCapsExcess(t *testing.T) {
+	f := newFlow(t, &theauth.CIMDConfig{TrustPolicy: theauth.AllowAnyHTTPS()})
+	body := `{"client_name":"Burst","redirect_uris":["https://client.example/cb"],"token_endpoint_auth_method":"none"}`
+	for i := range registrationRateLimitPerMinute {
+		resp := f.request("POST", "/oauth/register", "application/json", body, "")
+		require.Equal(t, http.StatusCreated, resp.Code, "attempt %d: %s", i+1, resp.Body.String())
+	}
+	over := f.request("POST", "/oauth/register", "application/json", body, "")
+	require.Equal(t, http.StatusTooManyRequests, over.Code, over.Body.String())
+}
+
+func TestDiscoveryAndOAuthFallbackBoundaries(t *testing.T) {
+	f := newFlow(t, &theauth.CIMDConfig{TrustPolicy: theauth.AllowAnyHTTPS()})
+	// Simulate main.go mounting the SPA fallback at "/".
+	f.mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html>spa</html>"))
+	})
+
+	oauthMeta := decode[oauthex.AuthServerMeta](t, f.request("GET", "/.well-known/oauth-authorization-server", "", "", ""), 200)
+	oidcMeta := decode[oauthex.AuthServerMeta](t, f.request("GET", "/.well-known/openid-configuration", "", "", ""), 200)
+	require.Equal(t, oauthMeta, oidcMeta)
+
+	for _, tc := range []struct {
+		method, path, allow string
+	}{
+		{"GET", "/oauth/register", "POST, OPTIONS"},
+		{"POST", "/oauth/authorize", "GET"},
+		{"POST", "/.well-known/openid-configuration", "GET, OPTIONS"},
+		{"GET", "/oauth/token", "POST, OPTIONS"},
+	} {
+		resp := f.request(tc.method, tc.path, "", "", "")
+		require.Equal(t, http.StatusMethodNotAllowed, resp.Code, "%s %s", tc.method, tc.path)
+		require.Equal(t, tc.allow, resp.Header().Get("Allow"), "%s %s", tc.method, tc.path)
+	}
+
+	for _, path := range []string{
+		"/.well-known/unknown",
+		"/.well-known/oauth-authorization-server/mcp",
+		"/.well-known/openid-configuration/mcp",
+		"/oauth/unknown",
+		"/oauth/introspect",
+	} {
+		resp := f.request("GET", path, "", "", "")
+		require.Equal(t, http.StatusNotFound, resp.Code, path)
+		require.NotContains(t, resp.Body.String(), "<html>")
+	}
+
+	// Non-OAuth paths still reach the SPA fallback.
+	spa := f.request("GET", "/subscriptions", "", "", "")
+	require.Equal(t, http.StatusOK, spa.Code)
+	require.Contains(t, spa.Body.String(), "<html>spa</html>")
+}
+
+func TestOAuthErrorSummaryAndRecorderSafety(t *testing.T) {
+	code, detail := parseOAuthErrorSummary([]byte(`{"error":"invalid_client_metadata","error_description":"anonymous clients must use token_endpoint_auth_method=none"}`))
+	require.Equal(t, "invalid_client_metadata", code)
+	require.Equal(t, "anonymous clients must use token_endpoint_auth_method=none", detail)
+
+	code, detail = parseOAuthErrorSummary([]byte(`{"code":"RATE_LIMITED","message":"rate_limited"}`))
+	require.Equal(t, "RATE_LIMITED", code)
+	require.Equal(t, "rate_limited", detail)
+
+	code, detail = parseOAuthErrorSummary([]byte(`{"error":"rate_limited","error_description":"rate_limited"}`))
+	require.Equal(t, "rate_limited", code)
+	require.Empty(t, detail)
+
+	rec := &statusRecorder{ResponseWriter: httptest.NewRecorder()}
+	rec.WriteHeader(http.StatusOK)
+	_, err := rec.Write([]byte(`{"access_token":"secret-token"}`))
+	require.NoError(t, err)
+	require.Empty(t, rec.errBuf.Bytes())
+}

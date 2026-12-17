@@ -1,6 +1,7 @@
 package magnet
 
 import (
+	"io"
 	"io/fs"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,11 @@ import (
 	"github.com/MangataL/BangumiBuddy/internal/types"
 	"github.com/MangataL/BangumiBuddy/pkg/errs"
 	"github.com/MangataL/BangumiBuddy/pkg/utils"
+)
+
+const (
+	MaxSubtitleFileSize        int64 = 10 << 20 // 单字幕文件上限 10MB
+	MaxSubtitleUploadTotalSize int64 = 50 << 20 // 单次批量上传总计上限 50MB
 )
 
 // ParseTorrentRsp 解析种子响应
@@ -120,19 +126,35 @@ type AddSubtitlesReq struct {
 
 // AddSubtitlesResp 添加字幕响应
 type AddSubtitlesResp struct {
-	SuccessCount  int               `json:"successCount"`
-	FailedDetails map[string]string `json:"failedDetails"`
+	SuccessCount     int               `json:"successCount"`
+	SucceededSources []string          `json:"succeededSources,omitempty"`
+	FailedDetails    map[string]string `json:"failedDetails"`
+}
+
+// UploadedSubtitle 单个待落盘的上传字幕
+type UploadedSubtitle struct {
+	SourceName    string
+	TargetRelPath string
+	Size          int64
+	Content       io.Reader
+}
+
+// UploadSubtitlesReq 批量上传字幕请求
+type UploadSubtitlesReq struct {
+	TaskID    string
+	Subtitles []UploadedSubtitle
 }
 
 // PreviewAddSubtitlesReq 预览添加字幕请求
 type PreviewAddSubtitlesReq struct {
-	SubtitlePath    string `json:"subtitlePath"`
-	EpisodeLocation string `json:"episodeLocation"`
-	EpisodeOffset   *int   `json:"episodeOffset,omitempty"`
-	Season          *int   `json:"season"`
-	TaskID          string `json:"-"`
-	DstPath         string `json:"dstPath"`
-	ExtensionLevel  *int   `json:"extensionLevel"`
+	SubtitlePath      string   `json:"subtitlePath"`
+	SubtitleFileNames []string `json:"subtitleFileNames,omitempty"`
+	EpisodeLocation   string   `json:"episodeLocation"`
+	EpisodeOffset     *int     `json:"episodeOffset,omitempty"`
+	Season            *int     `json:"season"`
+	TaskID            string   `json:"-"`
+	DstPath           string   `json:"dstPath"`
+	ExtensionLevel    *int     `json:"extensionLevel"`
 }
 
 // PreviewAddSubtitlesResp 预览添加字幕响应
@@ -144,8 +166,11 @@ type AddSubtitlesResult struct {
 	SubtitleFile  string `json:"subtitleFile"`
 	NewFileName   string `json:"newFileName,omitempty"`
 	TargetPath    string `json:"targetPath,omitempty"`
+	TargetRelPath string `json:"targetRelPath,omitempty"`
 	Error         string `json:"error,omitempty"`
 	MediaFileName string `json:"mediaFileName,omitempty"`
+	MediaFilePath string `json:"mediaFilePath,omitempty"`
+	TargetExists  bool   `json:"targetExists,omitempty"`
 }
 
 // Task 下载任务概览

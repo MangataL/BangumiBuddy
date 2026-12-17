@@ -15,3 +15,19 @@
 ## Gotchas
 
 详情可以先显示下载器的实时完成状态，后台稍后才把完整文件列表写入 SQLite。驱动只读等待这个前置条件。样例下载器提供本地种子状态与文件列表。真实 qBittorrent 鉴权、BT 下载、通知服务送达或列表与详情按钮是否响应，需分别用相应的外部实例或浏览器验收。
+
+## 本地上传字幕并同步到媒体库
+
+用 `verify.py serve` 启动隔离实例，初始化字体索引，确认字幕子集化已开启。创建并确认样例磁力任务，等 SQLite 持久化 `downloaded` 和 `Show.01.mkv`。在下载目录预置 `Show.01.tc.srt`，以便验证覆盖提示。
+
+1. 在 Chrome 打开「磁力下载」→ 样例任务详情 →「转移字幕」。默认显示「本地上传」，单目录任务自动选中根目录。保存 `01-upload-tab.png`。
+2. 从上传控件选择 `ep01.sc.ass` 和 `ep01.tc.srt`，点击「生成预览」。两条字幕都匹配 `Show.01.mkv`。SRT 显示「将覆盖已有字幕」，「同时同步到媒体库」默认勾选，页面没有「保留原字幕」。保存 `02-preview.png`。
+3. 点击「确认转移」，确认浏览器先调用 `/magnets/{id}/subtitles/upload` 写入两条字幕，再调用 `/magnets/{id}/transfer` 同步一个视频。保存显示成功提示的 `03-after-sync.png`，核对两处字幕内容、`0644` 权限和[入库 ASS 子集附件](subtitles.md#本地上传-ass-的入库子集)。本路径的请求和落盘证据为 `web-ui-and-http.json`、`web-files.json`。
+
+## MCP 预览并上传字幕
+
+在另一个 `verify.py serve` 实例配置 HTTPS `MCP_PUBLIC_URL`，客户端通过回环 HTTP 发送匹配的 `Host`。确认样例任务已下载并落库，在下载目录放一条同名旧字幕。动态注册 OAuth 客户端，以 S256 PKCE 发起授权，通过 WebUI 登录接口取得会话 Bearer，经同意 API 授予 `library:read library:write` 后交换 MCP access token。
+
+1. 在 `/mcp` 通过 Streamable HTTP 执行 `initialize`、`notifications/initialized` 和 `tools/list`，确认列表中有 `preview_subtitle_matches` 和 `upload_subtitles`。给预览工具传 `taskID` 和两个 `subtitleFileNames`，逐项核对 `targetRelPath`、`mediaFilePath` 和目标存在性。已有文件返回 `targetExists: true`，新路径可省略该字段。
+2. 一条 SRT 用 UTF-8 `content`，另一条带 BOM 的 SRT 用 `contentBase64`，设置 `syncToLibrary: true`。应返回 `successCount: 2`、`sync.status: "synced"`。比对两处字幕字节与输入一致，权限为 `0644`。
+3. 分别传入 `http://subs.example.com/a.ass` 和 `https://127.0.0.1/a.ass`。两次均应返回 MCP 工具错误，下载目录和媒体库文件清单、权限、摘要及修改时间均保持一致。保存 `mcp-oauth-and-rpc.json` 和 `mcp-files.json`，隐藏 Bearer、授权码和同意票据。

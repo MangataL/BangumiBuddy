@@ -60,9 +60,11 @@ interface TreeNode {
 
 interface FileTreeProps {
   transferDisabled: boolean;
+  isDownloading?: boolean;
   transferHint: string;
   onTransfer: (fileNames: string[]) => Promise<MagnetTransferResult>;
   files: TorrentFile[];
+  savedDownloadedFiles?: string[];
   mediaCandidates: string[];
   transferableFiles: string[];
   downloadType: DownloadType;
@@ -801,9 +803,11 @@ function TreeNodeComponent({
 
 export function FileTree({
   transferDisabled,
+  isDownloading = false,
   transferHint,
   onTransfer,
   files,
+  savedDownloadedFiles,
   mediaCandidates,
   transferableFiles,
   downloadType,
@@ -1042,7 +1046,13 @@ export function FileTree({
         onOpenChange={setShowSubtitleDialog}
         taskID={taskID}
         torrentFiles={files}
+        savedDownloadedFiles={savedDownloadedFiles}
         downloadType={downloadType}
+        transferableNames={transferableNames}
+        transferDisabled={transferDisabled}
+        isDownloading={isDownloading}
+        transferHint={transferHint}
+        onTransfer={onTransfer}
         onSuccess={onSubtitleTransferSuccess}
       />
     </div>
