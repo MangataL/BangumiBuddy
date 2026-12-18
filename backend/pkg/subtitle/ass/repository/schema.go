@@ -15,6 +15,10 @@ type fontMetaSchema struct {
 	ChinesePostScriptName string `gorm:"type:varchar(255) COLLATE NOCASE;not null;default:''"`
 	Path                  string `gorm:"type:varchar(512);not null;index"`
 	Index                 int    `gorm:"type:int;not null;default:0"`
+	FileDev               int64  `gorm:"type:bigint;not null;default:0"`
+	FileIno               int64  `gorm:"type:bigint;not null;default:0"`
+	FileSize              int64  `gorm:"type:bigint;not null;default:0"`
+	FileModTime           int64  `gorm:"type:bigint;not null;default:0"`
 	BoldWeight            int    `gorm:"type:int;not null;default:400"`
 	Italic                bool   `gorm:"type:boolean;not null;default:false"`
 	Type                  string `gorm:"type:varchar(16);not null"`
@@ -36,6 +40,10 @@ func fromFontMeta(fontMeta ass.FontMeta) fontMetaSchema {
 		ChinesePostScriptName: fontMeta.ChinesePostScriptName,
 		Path:                  fontMeta.Location.Path,
 		Index:                 fontMeta.Location.Index,
+		FileDev:               int64(fontMeta.File.Dev),
+		FileIno:               int64(fontMeta.File.Ino),
+		FileSize:              fontMeta.File.Size,
+		FileModTime:           fontMeta.File.ModTime,
 		BoldWeight:            fontMeta.BoldWeight,
 		Italic:                fontMeta.Italic,
 		Type:                  string(fontMeta.Type),
@@ -55,6 +63,12 @@ func toFontMeta(model fontMetaSchema) ass.FontMeta {
 			Path:  model.Path,
 			Index: model.Index,
 		},
+		File: ass.FileFingerprint{
+			Dev:     uint64(model.FileDev),
+			Ino:     uint64(model.FileIno),
+			Size:    model.FileSize,
+			ModTime: model.FileModTime,
+		},
 		BoldWeight: model.BoldWeight,
 		Italic:     model.Italic,
 		Type:       ass.FontType(model.Type),
@@ -69,3 +83,16 @@ type fontNameSchema struct {
 }
 
 func (fontNameSchema) TableName() string { return "font_names" }
+
+// fontFileEntrySchema 记录所有成功解析字体文件的指纹及其提供的全部全名（含冲突落选候选），
+// 用于增量同步收敛与来源变更/删除时的候选补位重选。
+type fontFileEntrySchema struct {
+	Path        string `gorm:"type:varchar(512);primaryKey"`
+	FullName    string `gorm:"type:varchar(255) COLLATE NOCASE;primaryKey;index:idx_font_file_entry_full_name"`
+	FileDev     int64  `gorm:"type:bigint;not null;default:0"`
+	FileIno     int64  `gorm:"type:bigint;not null;default:0"`
+	FileSize    int64  `gorm:"type:bigint;not null;default:0"`
+	FileModTime int64  `gorm:"type:bigint;not null;default:0"`
+}
+
+func (fontFileEntrySchema) TableName() string { return "font_file_entries" }

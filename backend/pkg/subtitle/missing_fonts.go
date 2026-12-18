@@ -20,7 +20,7 @@ var weightNames = map[int]string{
 	600: "半粗", 700: "粗", 800: "特粗", 900: "超粗",
 }
 
-func (f FontStyle) styleLabel() string {
+func (f FontStyle) StyleLabel() string {
 	weight, known := weightNames[f.BoldWeight]
 	if !known {
 		label := fmt.Sprintf("字重 %d", f.BoldWeight)
@@ -45,7 +45,7 @@ func (m MissingFonts) Error() string {
 	lines := make([]string, 0, len(m))
 	for font, files := range m {
 		line := font.FontName
-		if style := font.styleLabel(); style != "" {
+		if style := font.StyleLabel(); style != "" {
 			line += "（" + style + "）"
 		}
 		if len(files) > 0 {

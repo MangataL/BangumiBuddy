@@ -69,11 +69,11 @@ func TestMediaToolScopes(t *testing.T) {
 	want := map[string][]string{
 		mcpoauth.LibraryRead: {
 			"list_recent_torrents", "list_torrent_files", "list_magnet_tasks", "get_magnet_task", "find_similar_task_files",
-			"preview_wash", "preview_subtitle_matches", "list_scrape_tasks", "list_fonts", "get_font_index_stats",
+			"preview_wash", "preview_subtitle_matches", "list_scrape_tasks", "list_fonts", "get_font_index_stats", "check_subtitle_missing_fonts",
 		},
 		mcpoauth.LibraryWrite: {
 			"transfer_torrent", "create_magnet_task", "initialize_magnet_task", "update_magnet_task",
-			"delete_torrent", "delete_magnet_task", "apply_wash", "attach_subtitles", "upload_subtitles", "run_scrape_task", "run_all_scrape_tasks", "rebuild_font_index",
+			"delete_torrent", "delete_magnet_task", "apply_wash", "attach_subtitles", "upload_subtitles", "run_scrape_task", "run_all_scrape_tasks", "rebuild_font_index", "import_fonts",
 		},
 	}
 	destructiveTools := []string{"delete_torrent", "delete_magnet_task", "apply_wash", "attach_subtitles", "upload_subtitles"}

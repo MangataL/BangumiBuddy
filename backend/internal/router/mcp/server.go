@@ -13,13 +13,32 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 
+	"github.com/MangataL/BangumiBuddy/internal/magnet"
 	"github.com/MangataL/BangumiBuddy/internal/mcpoauth"
+	"github.com/MangataL/BangumiBuddy/pkg/subtitle"
 )
 
 const (
 	Path                 = "/mcp"
 	resourceMetadataPath = "/.well-known/oauth-protected-resource/mcp"
+	// 按已认证 scope 分层限制 StreamableHTTP 请求体上限，避免低权限令牌获得大内存配额：
+	// - library:write：兼容 import_fonts（200MB）与 upload_subtitles（50MB）的 Base64 载荷（膨胀约 4/3 + 4MiB 余量）
+	// - library:read：兼容 check_subtitle_missing_fonts（10MB）的内联 Base64 字幕（膨胀约 4/3 + 2MiB 余量）
+	// - 其他 scope（如仅 instance:admin）：保持 SDK 默认 4MiB 上限
+	maxMCPWriteRequestBodyBytes   = (subtitle.MaxFontUploadTotalSize*4)/3 + 4<<20
+	maxMCPReadRequestBodyBytes    = (magnet.MaxSubtitleFileSize*4)/3 + 2<<20
+	maxMCPDefaultRequestBodyBytes = mcp.DefaultMaxRequestBodyBytes
 )
+
+func maxMCPRequestBodyBytesForScopes(scopes []string) int64 {
+	if slices.Contains(scopes, mcpoauth.LibraryWrite) {
+		return maxMCPWriteRequestBodyBytes
+	}
+	if slices.Contains(scopes, mcpoauth.LibraryRead) {
+		return maxMCPReadRequestBodyBytes
+	}
+	return maxMCPDefaultRequestBodyBytes
+}
 
 // PublicOrigin is the canonical browser and client-facing address behind the reverse proxy.
 func PublicOrigin(raw string) (*url.URL, error) {
@@ -59,6 +78,7 @@ func Register(mux *http.ServeMux, origin *url.URL, version string, issuer author
 		Stateless: true, JSONResponse: true,
 		// A reverse proxy can forward the public Host over loopback. Check it against the configured host below.
 		DisableLocalhostProtection: true,
+		MaxRequestBodyBytes:        maxMCPWriteRequestBodyBytes,
 	})
 	protected := auth.RequireBearerToken(issuer.VerifyToken, &auth.RequireBearerTokenOptions{
 		ResourceMetadataURL: origin.String() + resourceMetadataPath,
@@ -68,6 +88,9 @@ func Register(mux *http.ServeMux, origin *url.URL, version string, issuer author
 			w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_scope", resource_metadata="`+origin.String()+resourceMetadataPath+`"`)
 			http.Error(w, "缺少 MCP 权限", http.StatusForbidden)
 			return
+		}
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, maxMCPRequestBodyBytesForScopes(info.Scopes))
 		}
 		transport.ServeHTTP(w, r)
 	}))

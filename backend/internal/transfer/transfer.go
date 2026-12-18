@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -182,19 +183,51 @@ func (t *transferError) ErrorOrNil() error {
 }
 
 func (t *Transfer) prepareTempFontSubsetter(ctx context.Context, torrent downloader.Torrent) (subtitle.Subsetter, func()) {
-	fontPath, closeFunc, err := t.getFontPath(ctx, torrent)
-	if err != nil {
-		log.Warnf(ctx, "尝试获取字体库失败，使用默认字体库: %v", err)
+	if t.fontSubsetter == nil {
+		return nil, func() {}
 	}
-	if fontPath == "" {
+	fontFiles, closeFunc, err := FindTorrentFontFiles(ctx, torrent)
+	if err != nil {
+		log.Warnf(ctx, "提取种子字体出现异常: %v", err)
+	}
+	if len(fontFiles) == 0 {
 		return nil, closeFunc
 	}
-	log.Infof(ctx, "使用临时字体目录: %s", fontPath)
-	fontSubsetter, err := t.fontSubsetter.UsingTempFontDir(ctx, fontPath)
+	log.Infof(ctx, "从种子中发现 %d 个字体文件", len(fontFiles))
+	fontSubsetter, err := t.fontSubsetter.UsingTempFontFiles(ctx, fontFiles)
 	if err != nil {
-		log.Warnf(ctx, "使用临时字体目录创建字体库失败: %v", err)
+		log.Warnf(ctx, "使用种子临时字体创建字体库失败: %v", err)
+	}
+	if importRes, collectErr := t.fontSubsetter.CollectFontsFromFiles(ctx, fontFiles); collectErr != nil {
+		log.Warnf(ctx, "自动收录种子字体失败: %v", collectErr)
+	} else {
+		if importRes.ImportedFiles > 0 {
+			log.Infof(ctx, "已从种子自动收录 %d 个字体文件（新增 %d 条索引，跳过 %d 个已收录文件）",
+				importRes.ImportedFiles, importRes.AddedFaces, importRes.SkippedFiles)
+		}
+		if len(importRes.FailedDetails) > 0 {
+			log.Warnf(ctx, "自动收录种子字体存在 %d 个失败项: %s",
+				len(importRes.FailedDetails), formatCollectFailures(importRes.FailedDetails, 5))
+		}
 	}
 	return fontSubsetter, closeFunc
+}
+
+func formatCollectFailures(details map[string]string, maxItems int) string {
+	names := make([]string, 0, len(details))
+	for name := range details {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, min(len(names), maxItems))
+	for i, name := range names {
+		if i >= maxItems {
+			parts = append(parts, fmt.Sprintf("... 共 %d 项", len(names)))
+			break
+		}
+		parts = append(parts, fmt.Sprintf("%s(%s)", name, details[name]))
+	}
+	return strings.Join(parts, "; ")
 }
 
 func resolveTorrentTransferStatus(warning string, err error) (downloader.TorrentStatus, string) {
@@ -822,8 +855,15 @@ func isFontArchive(filename string) bool {
 	return isArchive
 }
 
-// extractArchive 解压压缩包到指定目录（支持多种格式）
+const maxTorrentArchiveExtractBytes int64 = 512 * 1024 * 1024
+
+// extractArchive 解压压缩包到指定目录（带路径穿越防护与体积上限）。
 func extractArchive(ctx context.Context, archivePath, extractDir string) error {
+	cleanRoot, err := filepath.Abs(extractDir)
+	if err != nil {
+		return errors.WithMessagef(err, "解析解压目录 %s 失败", extractDir)
+	}
+
 	// 打开压缩文件
 	file, err := os.Open(archivePath)
 	if err != nil {
@@ -843,35 +883,259 @@ func extractArchive(ctx context.Context, archivePath, extractDir string) error {
 		return errors.Errorf("不支持的压缩格式: %s", archivePath)
 	}
 
-	// 解压缩文件
+	var totalExtracted int64
 	err = extractor.Extract(ctx, stream, func(ctx context.Context, f archives.FileInfo) error {
-		targetPath := filepath.Join(extractDir, f.NameInArchive)
+		normalized := strings.ReplaceAll(f.NameInArchive, `\`, "/")
+		targetPath := filepath.Clean(filepath.Join(cleanRoot, filepath.FromSlash(normalized)))
+		rel, relErr := filepath.Rel(cleanRoot, targetPath)
+		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return errors.Errorf("压缩包条目路径越界: %s", f.NameInArchive)
+		}
 		if f.IsDir() {
-			return os.MkdirAll(targetPath, os.ModePerm)
+			return os.MkdirAll(targetPath, 0755)
+		}
+		if f.LinkTarget != "" {
+			return nil
+		}
+		remaining := maxTorrentArchiveExtractBytes - totalExtracted
+		if remaining <= 0 {
+			return errors.Errorf("压缩包 %s 解压总大小超过上限", filepath.Base(archivePath))
 		}
 		// 创建目标文件所在的目录
-		if err := os.MkdirAll(filepath.Dir(targetPath), os.ModePerm); err != nil {
+		if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
 			return err
 		}
-		// 创建并写入文件
 		outFile, err := os.Create(targetPath)
 		if err != nil {
 			return err
 		}
-		defer outFile.Close()
 		srcFile, err := f.Open()
 		if err != nil {
+			_ = outFile.Close()
 			return err
 		}
-		defer srcFile.Close()
-		_, err = io.Copy(outFile, srcFile)
-		return err
+		limit := min(subtitle.MaxFontFileSize, remaining)
+		n, copyErr := io.Copy(outFile, io.LimitReader(srcFile, limit+1))
+		closeSrcErr := srcFile.Close()
+		closeOutErr := outFile.Close()
+		if copyErr != nil {
+			_ = os.Remove(targetPath)
+			return copyErr
+		}
+		if closeSrcErr != nil {
+			_ = os.Remove(targetPath)
+			return closeSrcErr
+		}
+		if closeOutErr != nil {
+			_ = os.Remove(targetPath)
+			return closeOutErr
+		}
+		if n > limit {
+			_ = os.Remove(targetPath)
+			return errors.Errorf("压缩包内文件 %s 超过大小上限", f.NameInArchive)
+		}
+		totalExtracted += n
+		return nil
 	})
 	if err != nil {
 		return errors.WithMessagef(err, "解压文件 %s 失败", archivePath)
 	}
 
 	return nil
+}
+
+// extractFontFilesIsolated 仅将压缩包内的受支持普通字体文件解压到隔离目录（扁平安全命名，防路径穿越和体积爆炸）。
+func extractFontFilesIsolated(ctx context.Context, archivePath, extractDir string) ([]string, error) {
+	file, err := os.Open(archivePath)
+	if err != nil {
+		return nil, errors.WithMessagef(err, "打开压缩文件 %s 失败", archivePath)
+	}
+	defer file.Close()
+
+	format, stream, err := archives.Identify(ctx, archivePath, file)
+	if err != nil {
+		return nil, errors.WithMessagef(err, "识别压缩格式失败: %s", archivePath)
+	}
+	extractor, ok := format.(archives.Extractor)
+	if !ok {
+		return nil, errors.Errorf("不支持的压缩格式: %s", archivePath)
+	}
+
+	var (
+		extractedFiles []string
+		totalExtracted int64
+		seq            int
+	)
+	err = extractor.Extract(ctx, stream, func(ctx context.Context, f archives.FileInfo) error {
+		if f.IsDir() || f.LinkTarget != "" {
+			return nil
+		}
+		normalized := strings.ReplaceAll(f.NameInArchive, `\`, "/")
+		for _, seg := range strings.Split(normalized, "/") {
+			if seg == "__MACOSX" {
+				return nil
+			}
+		}
+		base := filepath.Base(normalized)
+		if base == "" || base == "." || base == ".." || strings.HasPrefix(base, "._") || !utils.IsFontFile(base) {
+			return nil
+		}
+		remaining := maxTorrentArchiveExtractBytes - totalExtracted
+		if remaining <= 0 {
+			return errors.Errorf("压缩包 %s 解压总大小超过上限", filepath.Base(archivePath))
+		}
+		seq++
+		subDir := filepath.Join(extractDir, fmt.Sprintf("%04d", seq))
+		if err := os.MkdirAll(subDir, 0755); err != nil {
+			return err
+		}
+		dstPath := filepath.Join(subDir, base)
+		outFile, err := os.Create(dstPath)
+		if err != nil {
+			return err
+		}
+		srcFile, err := f.Open()
+		if err != nil {
+			_ = outFile.Close()
+			return err
+		}
+		limit := min(subtitle.MaxFontFileSize, remaining)
+		n, copyErr := io.Copy(outFile, io.LimitReader(srcFile, limit+1))
+		closeSrcErr := srcFile.Close()
+		closeOutErr := outFile.Close()
+		if copyErr != nil {
+			_ = os.Remove(dstPath)
+			return copyErr
+		}
+		if closeSrcErr != nil {
+			_ = os.Remove(dstPath)
+			return closeSrcErr
+		}
+		if closeOutErr != nil {
+			_ = os.Remove(dstPath)
+			return closeOutErr
+		}
+		if n > limit {
+			_ = os.Remove(dstPath)
+			return errors.Errorf("压缩包内字体 %s 超过大小上限", base)
+		}
+		totalExtracted += n
+		extractedFiles = append(extractedFiles, dstPath)
+		return nil
+	})
+	if err != nil {
+		return extractedFiles, errors.WithMessagef(err, "解压字体压缩包 %s 失败", filepath.Base(archivePath))
+	}
+	return extractedFiles, nil
+}
+
+// FindTorrentFontFiles 按种子清单精确提取归属该种子的字体文件及字体压缩包内字体。
+// 压缩包始终解压至系统临时目录，绝不写入种子下载目录，保证只读检测安全和并发隔离。
+func FindTorrentFontFiles(ctx context.Context, torrent downloader.Torrent) ([]string, func(), error) {
+	files, _, closeFunc, err := InspectTorrentFontFiles(ctx, torrent, false)
+	return files, closeFunc, err
+}
+
+// InspectTorrentFontFiles 按种子清单提取归属该种子的字体文件及字体压缩包内字体。
+// 返回已提取字体列表、清单中尚未在磁盘存在的字体/字体包数量、清理函数及错误。
+// 当 reportMissing 为 true 时，磁盘缺失的清单字体/字体包同时计入返回错误。
+func InspectTorrentFontFiles(ctx context.Context, torrent downloader.Torrent, reportMissing bool) ([]string, int, func(), error) {
+	closeFunc := func() {}
+	if strings.TrimSpace(torrent.Path) == "" || len(torrent.FileNames) == 0 {
+		return nil, 0, closeFunc, nil
+	}
+
+	cleanRoot, err := filepath.Abs(torrent.Path)
+	if err != nil {
+		return nil, 0, closeFunc, fmt.Errorf("解析种子目录失败: %w", err)
+	}
+
+	var (
+		fontFiles    []string
+		tempDirs     []string
+		errsList     []string
+		missingCount int
+		seen         = make(map[string]struct{})
+	)
+	cleanupAll := func() {
+		for _, dir := range tempDirs {
+			if rmErr := os.RemoveAll(dir); rmErr != nil {
+				log.Warnf(ctx, "清理临时字体目录 %s 失败: %v", dir, rmErr)
+			}
+		}
+	}
+
+	sortedNames := append([]string(nil), torrent.FileNames...)
+	sort.Strings(sortedNames)
+
+	for _, relName := range sortedNames {
+		normalized := strings.ReplaceAll(relName, `\`, "/")
+		fullPath := filepath.Clean(filepath.Join(cleanRoot, filepath.FromSlash(normalized)))
+		rel, relErr := filepath.Rel(cleanRoot, fullPath)
+		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		base := filepath.Base(fullPath)
+		if strings.HasPrefix(base, "._") {
+			continue
+		}
+
+		isFont := utils.IsFontFile(base)
+		isArchive := !isFont && isFontArchive(base)
+		if !isFont && !isArchive {
+			continue
+		}
+
+		info, statErr := os.Stat(fullPath)
+		if statErr != nil {
+			if errors.Is(statErr, fs.ErrNotExist) {
+				missingCount++
+				if reportMissing {
+					errsList = append(errsList, fmt.Sprintf("种子清单中的字体 %s 不存在或已被移走", base))
+				}
+			} else {
+				errsList = append(errsList, fmt.Sprintf("读取 %s 失败: %v", base, statErr))
+			}
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+
+		if isFont {
+			if _, dup := seen[fullPath]; !dup {
+				seen[fullPath] = struct{}{}
+				fontFiles = append(fontFiles, fullPath)
+			}
+			continue
+		}
+
+		tempDir, mkErr := os.MkdirTemp("", "bb-torrent-fonts-*")
+		if mkErr != nil {
+			errsList = append(errsList, fmt.Sprintf("创建临时目录失败: %v", mkErr))
+			continue
+		}
+		tempDirs = append(tempDirs, tempDir)
+		extracted, extractErr := extractFontFilesIsolated(ctx, fullPath, tempDir)
+		if extractErr != nil {
+			errsList = append(errsList, extractErr.Error())
+		}
+		for _, f := range extracted {
+			if _, dup := seen[f]; !dup {
+				seen[f] = struct{}{}
+				fontFiles = append(fontFiles, f)
+			}
+		}
+	}
+
+	if len(tempDirs) > 0 {
+		closeFunc = cleanupAll
+	}
+	var retErr error
+	if len(errsList) > 0 {
+		retErr = errors.New(strings.Join(errsList, "; "))
+	}
+	return fontFiles, missingCount, closeFunc, retErr
 }
 
 // getCommonParent 计算多个目录的公共父目录
@@ -966,12 +1230,17 @@ func findLongestCommonPrefix(paths []string) string {
 }
 
 func (t *Transfer) getFontPath(ctx context.Context, torrent downloader.Torrent) (string, func(), error) {
+	return FindTorrentFontDir(ctx, torrent)
+}
+
+// FindTorrentFontDir 查找种子目录中的字体目录（含解压后的字体压缩包目录），返回目录路径与清理函数。
+func FindTorrentFontDir(ctx context.Context, torrent downloader.Torrent) (string, func(), error) {
 	var fontDirs []string
 	var tempDirs []string
 	closeFunc := func() {} // 默认空实现
 
 	// 确定要遍历的目录
-	searchPath := t.getTorrentSearchPath(torrent)
+	searchPath := getTorrentSearchPath(torrent)
 	if searchPath == "" {
 		// 种子没有目录层级，直接跳过
 		return "", closeFunc, nil
@@ -983,6 +1252,9 @@ func (t *Transfer) getFontPath(ctx context.Context, torrent downloader.Torrent) 
 			return nil
 		}
 		if d.IsDir() {
+			if strings.HasPrefix(d.Name(), ".fonts_extract_") {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		name := d.Name()
@@ -1033,10 +1305,14 @@ func (t *Transfer) getFontPath(ctx context.Context, torrent downloader.Torrent) 
 	return commonParent, closeFunc, nil
 }
 
+func (t *Transfer) getTorrentSearchPath(torrent downloader.Torrent) string {
+	return getTorrentSearchPath(torrent)
+}
+
 // getTorrentSearchPath 获取种子的搜索路径
 // 如果种子包含目录，返回种子目录路径
 // 如果种子没有目录层级，返回空字符串（表示跳过）
-func (t *Transfer) getTorrentSearchPath(torrent downloader.Torrent) string {
+func getTorrentSearchPath(torrent downloader.Torrent) string {
 	if len(torrent.FileNames) == 0 {
 		return ""
 	}

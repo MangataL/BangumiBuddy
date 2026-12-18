@@ -9,6 +9,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/MangataL/BangumiBuddy/internal/discovery"
+	"github.com/MangataL/BangumiBuddy/internal/downloader"
 	"github.com/MangataL/BangumiBuddy/internal/magnet"
 	"github.com/MangataL/BangumiBuddy/internal/mcpoauth"
 	"github.com/MangataL/BangumiBuddy/internal/meta"
@@ -20,12 +21,17 @@ import (
 	"github.com/MangataL/BangumiBuddy/pkg/subtitle"
 )
 
+type torrentGetter interface {
+	Get(ctx context.Context, hash string) (downloader.Torrent, error)
+}
+
 type Dependencies struct {
 	ConfigRepo       *viper.Repo
 	Subscriber       subscriber.Interface
 	Discovery        discovery.Interface
 	Web              web.Interface
 	Magnet           magnet.Interface
+	Torrents         torrentGetter
 	Parser           meta.Parser
 	SubtitleOperator subtitle.Subsetter
 	Scraper          scrape.Interface

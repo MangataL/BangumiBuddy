@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"slices"
+	"sort"
+	"strings"
 	"sync"
 
 	"golang.org/x/sync/errgroup"
@@ -45,6 +48,26 @@ func (s *Subsetter) InitFontMetaSet(ctx context.Context) error {
 	return s.fontMetaSet.Init(ctx, s.config.UseSystemFontsDir)
 }
 
+func (s *Subsetter) SyncFontMetaSet(ctx context.Context, force bool) (subtitle.FontSyncResult, error) {
+	return s.fontMetaSet.Sync(ctx, s.config.UseSystemFontsDir, force)
+}
+
+func (s *Subsetter) CollectFontsFromDir(ctx context.Context, fontDir string) (subtitle.FontImportResult, error) {
+	return s.fontMetaSet.CollectFontsFromDir(ctx, fontDir)
+}
+
+func (s *Subsetter) CollectFontsFromFiles(ctx context.Context, filePaths []string) (subtitle.FontImportResult, error) {
+	return s.fontMetaSet.CollectFontsFromFiles(ctx, filePaths)
+}
+
+func (s *Subsetter) ImportFonts(ctx context.Context, files []subtitle.UploadedFont) (subtitle.FontImportResult, error) {
+	return s.fontMetaSet.ImportFonts(ctx, files)
+}
+
+func (s *Subsetter) ImportFontsFromPath(ctx context.Context, sourcePath string) (subtitle.FontImportResult, error) {
+	return s.fontMetaSet.ImportFontsFromPath(ctx, sourcePath)
+}
+
 func (s *Subsetter) SubsetFont(ctx context.Context, filePath, replacePath, newPath string) (string, error) {
 	write, err := s.PrepareSubset(ctx, filePath)
 	if err != nil {
@@ -54,21 +77,26 @@ func (s *Subsetter) SubsetFont(ctx context.Context, filePath, replacePath, newPa
 }
 
 func (s *Subsetter) PrepareSubset(ctx context.Context, filePath string) (subtitle.PreparedSubset, error) {
+	write, _, err := s.prepareSubset(ctx, filePath)
+	return write, err
+}
+
+func (s *Subsetter) prepareSubset(ctx context.Context, filePath string) (subtitle.PreparedSubset, bool, error) {
 	var parseFontOpts []ParseFontSetOption
 	if !s.config.CoverExistSubFont {
 		parseFontOpts = append(parseFontOpts, IgnoreFontExist())
 	}
 	fontSet, noNeedSubset, err := s.parser.ParseFontSet(ctx, filePath, parseFontOpts...)
 	if err != nil {
-		return nil, fmt.Errorf("解析字体集合失败: %w", err)
+		return nil, false, fmt.Errorf("解析字体集合失败: %w", err)
 	}
 	if noNeedSubset {
 		log.Infof(ctx, "文件 %s 已经子集化，跳过处理", filePath)
-		return func(string, string) (string, error) { return "", nil }, nil
+		return func(string, string) (string, error) { return "", nil }, true, nil
 	}
 	subsetFonts, err := s.makeSubsetFonts(ctx, fontSet)
 	if err != nil {
-		return nil, fmt.Errorf("获取字体库信息失败: %w", err)
+		return nil, false, fmt.Errorf("获取字体库信息失败: %w", err)
 	}
 	return func(replacePath, newPath string) (string, error) {
 		outputPath := replacePath
@@ -76,7 +104,83 @@ func (s *Subsetter) PrepareSubset(ctx context.Context, filePath string) (subtitl
 			outputPath = newPath
 		}
 		return s.embedSubset(ctx, filePath, outputPath, subsetFonts)
-	}, nil
+	}, false, nil
+}
+
+func (s *Subsetter) CheckMissingFonts(ctx context.Context, filePaths []string) (subtitle.MissingFontsCheckResult, error) {
+	result := subtitle.MissingFontsCheckResult{
+		MissingFonts: []subtitle.MissingFontEntry{},
+	}
+	missingMap := make(map[subtitle.FontStyle]map[string]struct{})
+	for _, filePath := range filePaths {
+		ext := strings.ToLower(filepath.Ext(filePath))
+		if ext != ".ass" && ext != ".ssa" {
+			result.SkippedFiles++
+			continue
+		}
+		_, skipped, err := s.prepareSubset(ctx, filePath)
+		if skipped {
+			result.SkippedFiles++
+			continue
+		}
+		if err != nil {
+			var absent subtitle.MissingFonts
+			if errors.As(err, &absent) {
+				result.CheckedFiles++
+				recordMissingFonts(missingMap, absent, filePath)
+				continue
+			}
+			if result.Errors == nil {
+				result.Errors = make(map[string]string)
+			}
+			result.Errors[filePath] = err.Error()
+			continue
+		}
+		result.CheckedFiles++
+	}
+
+	if len(missingMap) > 0 {
+		result.HasMissing = true
+		result.MissingFonts = buildMissingFontEntries(missingMap)
+	}
+	return result, nil
+}
+
+func recordMissingFonts(dst map[subtitle.FontStyle]map[string]struct{}, absent subtitle.MissingFonts, filePath string) {
+	for font := range absent {
+		if dst[font] == nil {
+			dst[font] = make(map[string]struct{})
+		}
+		dst[font][filePath] = struct{}{}
+	}
+}
+
+func buildMissingFontEntries(missingMap map[subtitle.FontStyle]map[string]struct{}) []subtitle.MissingFontEntry {
+	entries := make([]subtitle.MissingFontEntry, 0, len(missingMap))
+	for font, filesSet := range missingMap {
+		files := make([]string, 0, len(filesSet))
+		for f := range filesSet {
+			files = append(files, f)
+		}
+		sort.Strings(files)
+		entries = append(entries, subtitle.MissingFontEntry{
+			FontName:   font.FontName,
+			BoldWeight: font.BoldWeight,
+			Italic:     font.Italic,
+			StyleLabel: font.StyleLabel(),
+			Files:      files,
+		})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].FontName != entries[j].FontName {
+			return entries[i].FontName < entries[j].FontName
+		}
+		if entries[i].BoldWeight != entries[j].BoldWeight {
+			return entries[i].BoldWeight < entries[j].BoldWeight
+		}
+		return !entries[i].Italic && entries[j].Italic
+	})
+	return entries
 }
 
 func (s *Subsetter) embedSubset(ctx context.Context, filePath, outputPath string, subsetFonts []SubsetFont) (string, error) {
@@ -353,6 +457,14 @@ func (s *Subsetter) Reload(config interface{}) error {
 
 func (s *Subsetter) UsingTempFontDir(ctx context.Context, fontDir string) (subtitle.Subsetter, error) {
 	fms, err := s.fontMetaSet.UsingTempFontDir(ctx, fontDir)
+	if err != nil {
+		return nil, err
+	}
+	return NewSubsetter(fms, s.config), nil
+}
+
+func (s *Subsetter) UsingTempFontFiles(ctx context.Context, filePaths []string) (subtitle.Subsetter, error) {
+	fms, err := s.fontMetaSet.UsingTempFontFiles(ctx, filePaths)
 	if err != nil {
 		return nil, err
 	}
