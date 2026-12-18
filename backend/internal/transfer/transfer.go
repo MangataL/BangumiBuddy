@@ -1,6 +1,7 @@
 package transfer
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -32,8 +33,11 @@ import (
 var _ Interface = (*Transfer)(nil)
 
 func NewTransfer(dep Dependency) *Transfer {
+	if dep.TorrentLocks == nil {
+		dep.TorrentLocks = keymutex.NewHashed(0)
+	}
 	return &Transfer{
-		torrentLocks:    keymutex.NewHashed(0),
+		torrentLocks:    dep.TorrentLocks,
 		targetLocks:     keymutex.NewHashed(0),
 		episodeLocks:    keymutex.NewHashed(0),
 		config:          dep.Config,
@@ -63,6 +67,7 @@ type torrentStore interface {
 }
 
 type Dependency struct {
+	TorrentLocks keymutex.KeyMutex
 	Config
 	TorrentOperator   torrentStore
 	BangumiFileParser bangumifile.Parser
@@ -400,6 +405,17 @@ func (t *Transfer) reconcileOneMedia(
 ) (string, string, reconcileOutcome, error) {
 	cleanOrigin := filepath.Clean(meta.FilePath)
 	meta.FilePath = cleanOrigin
+	// 补下载沿用已入库视频的目标，即使用户同时修改了集号或命名模板。
+	automaticMagnet := auto && meta.SubscriptionID == ""
+	if automaticMagnet {
+		record, found, err := t.getTransferRecord(ctx, GetFileTransferredReq{OriginFile: cleanOrigin})
+		if err != nil {
+			return "", "", reconcileTransferred, err
+		}
+		if found {
+			newFilePathWithoutExt = utils.GetFileBaseName(record.NewFile)
+		}
+	}
 	newFilePath := filepath.Clean(newFilePathWithoutExt + filepath.Ext(meta.FileName))
 	targetKey := filepath.Clean(newFilePathWithoutExt)
 
@@ -425,6 +441,12 @@ func (t *Transfer) reconcileOneMedia(
 			reconcileErr = errors.WithMessage(err, "查询源转移记录失败")
 			return
 		}
+		if automaticMagnet {
+			if err := checkSupplementTarget(meta, originRecord, hasOrigin, newFilePath); err != nil {
+				reconcileErr = err
+				return
+			}
+		}
 		if hasOrigin && originRecord.SubscriptionID == "" && meta.SubscriptionID != "" {
 			if _, err := t.checkSubscriptionTakeover(ctx, originRecord, meta.FileName, priority); err != nil {
 				reconcileErr = err
@@ -433,8 +455,10 @@ func (t *Transfer) reconcileOneMedia(
 		}
 		if auto && hasOrigin && originRecord.SubscriptionID == meta.SubscriptionID && filepath.Clean(originRecord.NewFile) == newFilePath {
 			if _, statErr := os.Stat(newFilePath); statErr == nil {
-				log.Infof(ctx, "文件 %s 已处于最新入库状态，自动重试跳过", meta.FileName)
 				outcome = reconcileAlreadyUpToDate
+				if meta.SubscriptionID == "" {
+					outcome, reconcileErr = t.syncMagnetCompanions(ctx, meta, newFilePathWithoutExt)
+				}
 				return
 			}
 		}
@@ -478,6 +502,10 @@ func (t *Transfer) reconcileOneMedia(
 			return
 		}
 		if hasTarget && filepath.Clean(targetRecord.OriginFile) != cleanOrigin {
+			if automaticMagnet {
+				reconcileErr = errors.Errorf("补下载目标已被其他文件占用: %s", newFilePath)
+				return
+			}
 			if meta.SubscriptionID != "" {
 				allowed, err := t.checkSubscriptionTakeover(ctx, targetRecord, meta.FileName, priority)
 				if err != nil {
@@ -629,6 +657,20 @@ func (t *Transfer) replaceCommonVar(format string, meta Meta) string {
 	return result
 }
 
+// 视频已经入库，补下载的字幕、音轨仍需同步。沿用目标锁和回滚机制，保留原视频及其记录。
+func (t *Transfer) syncMagnetCompanions(ctx context.Context, meta Meta, target string) (reconcileOutcome, error) {
+	stage := newStageTracker()
+	if _, err := t.transferRelatedFiles(ctx, meta, target, stage); err != nil {
+		stage.rollback(ctx)
+		return reconcileTransferred, errors.WithMessage(err, "同步关联文件失败")
+	}
+	if len(stage.entries) == 0 {
+		return reconcileAlreadyUpToDate, nil
+	}
+	stage.commit(ctx)
+	return reconcileTransferred, nil
+}
+
 func (t *Transfer) transferRelatedFiles(ctx context.Context, meta Meta, newFilePathWithoutExt string, stage *stageTracker) ([]string, error) {
 	files, err := utils.FindSameBaseFiles(meta.FilePath)
 	if err != nil {
@@ -671,13 +713,8 @@ func (t *Transfer) transferRelatedFiles(ctx context.Context, meta Meta, newFileP
 			if writtenTmp == tmpNew {
 				finalDst = newDst
 			}
-			if err := stage.prepareOverwrite(finalDst); err != nil {
-				_ = os.Remove(writtenTmp)
-				return transferred, errors.WithMessagef(err, "准备写入子集化字幕 %s 失败", finalDst)
-			}
-			if err := os.Rename(writtenTmp, finalDst); err != nil {
-				_ = os.Remove(writtenTmp)
-				return transferred, errors.WithMessagef(err, "写入子集化字幕 %s 失败", finalDst)
+			if err := installSubset(stage, writtenTmp, finalDst); err != nil {
+				return transferred, err
 			}
 			written[finalDst] = struct{}{}
 			transferred = append(transferred, finalDst)
@@ -714,6 +751,27 @@ func (t *Transfer) transferRelatedFiles(ctx context.Context, meta Meta, newFileP
 	}
 
 	return transferred, nil
+}
+
+// 子集化产物不是源文件的链接，内容不变时保留已有文件。
+func installSubset(stage *stageTracker, tmp, dst string) error {
+	defer os.Remove(tmp)
+	if info, err := os.Lstat(dst); err == nil && info.Mode().IsRegular() {
+		if next, err := os.Stat(tmp); err == nil && next.Size() == info.Size() {
+			old, oldErr := os.ReadFile(dst)
+			data, readErr := os.ReadFile(tmp)
+			if oldErr == nil && readErr == nil && bytes.Equal(old, data) {
+				return nil
+			}
+		}
+	}
+	if err := stage.prepareOverwrite(dst); err != nil {
+		return errors.WithMessagef(err, "准备写入子集化字幕 %s 失败", dst)
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		return errors.WithMessagef(err, "写入子集化字幕 %s 失败", dst)
+	}
+	return nil
 }
 
 func needsFontSubset(suffix string) bool {

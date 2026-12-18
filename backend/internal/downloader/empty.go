@@ -65,3 +65,7 @@ func (e *Empty) ContinueDownload(ctx context.Context, hash string) error {
 func (e *Empty) GetTorrentSavePath(ctx context.Context, hash string) (string, error) {
 	return "", ErrDownloaderNotSet
 }
+
+func (e *Empty) SupplementTorrent(ctx context.Context, hash string, names []string) ([]string, error) {
+	return nil, ErrDownloaderNotSet
+}

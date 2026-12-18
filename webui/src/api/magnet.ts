@@ -66,6 +66,7 @@ export interface Task {
 export interface DownloadTask {
   mediaCandidates?: string[];
   transferableFiles?: string[];
+  completedFiles?: string[];
   taskID: string;
   torrent: Torrent;
   magnetLink: string;

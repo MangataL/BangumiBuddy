@@ -386,3 +386,25 @@ func TestMonitorRequiresCompletedSelectedFiles(t *testing.T) {
 		})
 	}
 }
+
+func (s *stubDownloader) SupplementTorrent(ctx context.Context, hash string, names []string) ([]string, error) {
+	return nil, nil
+}
+
+func TestMonitorPreservesReadyMagnetInventory(t *testing.T) {
+	ctx := t.Context()
+	db, err := gorm.Open(sqlitedriver.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	conn, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	op := NewTorrentOperator(db)
+	state := Torrent{Hash: "hash", TaskID: "task", Status: TorrentStatusDownloaded, FileNames: []string{"01.mkv", "Fonts.7z"}}
+	require.NoError(t, op.Save(ctx, state))
+	client := &monitoredDownload{report: DownloadStatus{Hash: state.Hash, Status: TorrentStatusDownloadPaused}}
+	NewManager(Dependency{Downloader: client, TorrentOperator: op, Events: &events.Bus{}}).checkDownloadStatus()
+	row, err := op.Get(ctx, state.Hash)
+	require.NoError(t, err)
+	require.Equal(t, state.Status, row.Status)
+	require.Equal(t, state.FileNames, row.FileNames)
+}

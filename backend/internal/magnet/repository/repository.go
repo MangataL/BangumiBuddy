@@ -10,6 +10,7 @@ import (
 	"gorm.io/gorm/clause"
 	sqlite3 "modernc.org/sqlite/lib"
 
+	"github.com/MangataL/BangumiBuddy/internal/downloader"
 	"github.com/MangataL/BangumiBuddy/internal/magnet"
 )
 
@@ -139,4 +140,13 @@ func (r *Repository) DeleteTask(ctx context.Context, taskID string) error {
 	}
 
 	return nil
+}
+
+func (r *Repository) SaveSupplement(ctx context.Context, task magnet.Task, status downloader.TorrentStatus, completed []string) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := (&Repository{db: tx}).SaveTask(ctx, task); err != nil {
+			return err
+		}
+		return downloader.SetSupplementStatus(tx, task.Torrent.Hash, task.TaskID, status, completed)
+	})
 }

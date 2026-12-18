@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"k8s.io/utils/keymutex"
+
 	"github.com/MangataL/BangumiBuddy/internal/events"
 	"github.com/MangataL/BangumiBuddy/pkg/log"
 )
@@ -17,21 +19,24 @@ var _ Interface = (*Manager)(nil)
 
 func NewManager(dep Dependency) *Manager {
 	return &Manager{
-		downloader: dep.Downloader,
-		torrentOp:  dep.TorrentOperator,
-		config:     dep.Config,
-		events:     dep.Events,
+		torrentLocks: dep.TorrentLocks,
+		downloader:   dep.Downloader,
+		torrentOp:    dep.TorrentOperator,
+		config:       dep.Config,
+		events:       dep.Events,
 	}
 }
 
 type Manager struct {
-	downloader Downloader
-	torrentOp  TorrentOperator
-	events     *events.Bus
-	config     Config
+	torrentLocks keymutex.KeyMutex
+	downloader   Downloader
+	torrentOp    TorrentOperator
+	events       *events.Bus
+	config       Config
 }
 
 type Dependency struct {
+	TorrentLocks keymutex.KeyMutex
 	Downloader
 	TorrentOperator
 	Config
@@ -52,6 +57,9 @@ type Downloader interface {
 	GetTorrentName(ctx context.Context, hash string) (string, error)
 	ListTorrentsStatus(ctx context.Context) ([]DownloadStatus, error)
 	SetTorrentFilePriorities(ctx context.Context, hash string, files []TorrentFileSelection) error
+
+	// SupplementTorrent 只追加下载指定文件，已全部就绪时返回完成清单，否则返回空清单。
+	SupplementTorrent(ctx context.Context, hash string, names []string) ([]string, error)
 	DeleteTorrent(ctx context.Context, hash string) error
 	ContinueDownload(ctx context.Context, hash string) error
 }
@@ -235,6 +243,7 @@ var downloadStatusTranslate = map[TorrentStatus]struct{}{
 // checkDownloadStatus 检查下载状态并更新数据库
 func (m *Manager) checkDownloadStatus() {
 	ctx := log.NewContext()
+	started := time.Now()
 	statuses, err := m.downloader.ListTorrentsStatus(ctx)
 	if err != nil {
 		log.Errorf(ctx, "获取种子列表失败: %v", err)
@@ -254,6 +263,10 @@ func (m *Manager) checkDownloadStatus() {
 		go func(status DownloadStatus) {
 			defer wg.Done()
 
+			if m.torrentLocks != nil {
+				m.torrentLocks.LockKey(status.Hash)
+				defer m.torrentLocks.UnlockKey(status.Hash)
+			}
 			// 获取种子信息
 			torrent, err := m.torrentOp.Get(ctx, status.Hash)
 			if err != nil {
@@ -261,10 +274,18 @@ func (m *Manager) checkDownloadStatus() {
 				return
 			}
 
+			// 跳过查询下载器期间已被补下载或转移修改的记录。
+			if torrent.UpdatedAt.After(started) {
+				return
+			}
 			if _, ok := downloadStatusTranslate[torrent.Status]; !ok {
 				return
 			}
 
+			// 磁力任务的已下载清单已就绪，等待转移。qB 中其他文件的暂停状态不能撤销本次入库。
+			if torrent.TaskID != "" && torrent.Status == TorrentStatusDownloaded && len(torrent.FileNames) > 0 {
+				return
+			}
 			// 确定当前状态
 			currentStatus := status.Status
 			statusDetail := status.Error
@@ -360,4 +381,8 @@ func (m *Manager) Reload(config interface{}) error {
 
 func (m *Manager) ContinueDownload(ctx context.Context, hash string) error {
 	return m.downloader.ContinueDownload(ctx, hash)
+}
+
+func (m *Manager) SupplementTorrent(ctx context.Context, hash string, names []string) ([]string, error) {
+	return m.downloader.SupplementTorrent(ctx, hash, names)
 }

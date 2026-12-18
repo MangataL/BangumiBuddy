@@ -20,6 +20,9 @@ type Interface interface {
 	// SetTorrentFilePriorities 设置种子文件下载选择
 	SetTorrentFilePriorities(ctx context.Context, hash string, files []TorrentFileSelection) error
 
+	// SupplementTorrent 只追加下载指定文件，已全部就绪时返回完成清单，否则返回空清单。
+	SupplementTorrent(ctx context.Context, hash string, names []string) ([]string, error)
+
 	// DeleteTorrentOrCleanup 删除下载任务、原始文件和种子记录。
 	DeleteTorrentOrCleanup(ctx context.Context, torrent Torrent) error
 

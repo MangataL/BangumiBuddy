@@ -98,6 +98,18 @@ type torrentOperator struct {
 
 // SetTorrentStatus 设置种子文件状态
 func (t *torrentOperator) SetTorrentStatus(ctx context.Context, hash string, status TorrentStatus, detail string, opts *SetTorrentStatusOptions) error {
+	return updateStatus(t.db.WithContext(ctx), hash, status, detail, opts)
+}
+
+// SetSupplementStatus 与磁力任务选择在同一事务内提交，校验种子仍归当前任务。
+func SetSupplementStatus(tx *gorm.DB, hash, taskID string, status TorrentStatus, completed []string) error {
+	if len(completed) > 0 && status.IsDownloading() {
+		tx = tx.Omit("status_detail")
+	}
+	return updateStatus(tx.Where("task_id = ?", taskID), hash, status, "", &SetTorrentStatusOptions{FileNames: completed})
+}
+
+func updateStatus(db *gorm.DB, hash string, status TorrentStatus, detail string, opts *SetTorrentStatusOptions) error {
 	updates := map[string]interface{}{
 		"status":        status,
 		"status_detail": detail,
@@ -108,7 +120,7 @@ func (t *torrentOperator) SetTorrentStatus(ctx context.Context, hash string, sta
 	if opts != nil && len(opts.FileNames) > 0 {
 		updates["file_names"] = strings.Join(opts.FileNames, fileNamesSeparator)
 	}
-	write := t.db.WithContext(ctx).Model(&torrentSchema{}).Where("hash = ?", hash).Updates(updates)
+	write := db.Model(&torrentSchema{}).Where("hash = ?", hash).Updates(updates)
 	if write.Error != nil {
 		return write.Error
 	}

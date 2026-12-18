@@ -96,6 +96,20 @@ func (mr *MockRepositoryMockRecorder) ListTasks(ctx, req interface{}) *gomock.Ca
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListTasks", reflect.TypeOf((*MockRepository)(nil).ListTasks), ctx, req)
 }
 
+// SaveSupplement mocks base method.
+func (m *MockRepository) SaveSupplement(ctx context.Context, task Task, status downloader.TorrentStatus, completed []string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SaveSupplement", ctx, task, status, completed)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SaveSupplement indicates an expected call of SaveSupplement.
+func (mr *MockRepositoryMockRecorder) SaveSupplement(ctx, task, status, completed interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SaveSupplement", reflect.TypeOf((*MockRepository)(nil).SaveSupplement), ctx, task, status, completed)
+}
+
 // SaveTask mocks base method.
 func (m *MockRepository) SaveTask(ctx context.Context, task Task) error {
 	m.ctrl.T.Helper()

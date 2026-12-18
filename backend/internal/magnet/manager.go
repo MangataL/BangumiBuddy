@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/samber/lo"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/utils/keymutex"
 
 	"github.com/MangataL/BangumiBuddy/internal/downloader"
 	"github.com/MangataL/BangumiBuddy/internal/meta"
@@ -36,6 +37,7 @@ var (
 // Repository 下载任务数据访问层接口
 type Repository interface {
 	SaveTask(ctx context.Context, task Task) error
+	SaveSupplement(ctx context.Context, task Task, status downloader.TorrentStatus, completed []string) error
 	GetTask(ctx context.Context, taskID string) (Task, error)
 	GetTaskByHash(ctx context.Context, hash string) (Task, error)
 	ListTasks(ctx context.Context, req ListTasksReq) ([]Task, int, error)
@@ -51,6 +53,7 @@ type TaskFilter struct {
 }
 
 type Dependency struct {
+	TorrentLocks      keymutex.KeyMutex
 	Downloader        downloader.Interface
 	TorrentOp         downloader.TorrentOperator
 	MetaParser        meta.Parser
@@ -60,21 +63,23 @@ type Dependency struct {
 
 func New(dep Dependency) Interface {
 	return &Manager{
-		downloader: dep.Downloader,
-		torrentOp:  dep.TorrentOp,
-		metaParser: dep.MetaParser,
-		bfParser:   dep.BangumiFileParser,
-		repository: dep.Repository,
+		torrentLocks: dep.TorrentLocks,
+		downloader:   dep.Downloader,
+		torrentOp:    dep.TorrentOp,
+		metaParser:   dep.MetaParser,
+		bfParser:     dep.BangumiFileParser,
+		repository:   dep.Repository,
 	}
 }
 
 // Manager 种子下载管理器
 type Manager struct {
-	downloader downloader.Interface
-	torrentOp  downloader.TorrentOperator
-	metaParser meta.Parser
-	bfParser   bangumifile.Parser
-	repository Repository
+	torrentLocks keymutex.KeyMutex
+	downloader   downloader.Interface
+	torrentOp    downloader.TorrentOperator
+	metaParser   meta.Parser
+	bfParser     bangumifile.Parser
+	repository   Repository
 }
 
 // calculatePathDepth 使用filepath包计算文件路径的目录深度
@@ -584,22 +589,45 @@ func (m *Manager) UpdateTask(ctx context.Context, req UpdateTaskReq) error {
 		}
 	}
 
-	torrentSize, err := m.dealTorrentDownload(ctx, task.Torrent.Hash, req.Torrent.Files, task.Torrent.Size)
+	return m.saveDownloadSelection(ctx, task, req)
+}
+
+func (m *Manager) saveDownloadSelection(ctx context.Context, task Task, req UpdateTaskReq) error {
+	hash := task.Torrent.Hash
+	if m.torrentLocks != nil {
+		m.torrentLocks.LockKey(hash)
+		defer m.torrentLocks.UnlockKey(hash)
+	}
+	torrent, err := m.torrentOp.Get(ctx, hash)
+	if err != nil {
+		return fmt.Errorf("获取种子信息失败: %w", err)
+	}
+	if torrent.SubscriptionID != "" || torrent.TaskID != task.TaskID {
+		return errs.NewBadRequest("种子不属于此磁力任务")
+	}
+	task.Meta.ReleaseGroup = req.ReleaseGroup
+	task.Torrent.Files = req.Torrent.Files
+	task.Status = TaskStatusInitSuccess
+	if !torrent.Status.IsDownloading() || len(torrent.FileNames) > 0 {
+		return m.supplementDownload(ctx, task, torrent)
+	}
+	return m.saveInitialDownload(ctx, task, req.ContinueDownload)
+}
+
+func (m *Manager) saveInitialDownload(ctx context.Context, task Task, resume *bool) error {
+	torrentSize, err := m.dealTorrentDownload(ctx, task.Torrent.Hash, task.Torrent.Files, task.Torrent.Size)
 	if err != nil {
 		return err
 	}
-	task.Torrent.Files = req.Torrent.Files
 	if torrentSize != 0 {
 		task.Torrent.Size = torrentSize
 	}
-	task.Meta.ReleaseGroup = req.ReleaseGroup
-	task.Status = TaskStatusInitSuccess
 
 	if err := m.repository.SaveTask(ctx, task); err != nil {
 		return fmt.Errorf("保存下载任务失败: %w", err)
 	}
 
-	if req.ContinueDownload != nil && *req.ContinueDownload {
+	if resume != nil && *resume {
 		if err := m.downloader.ContinueDownload(ctx, task.Torrent.Hash); err != nil {
 			return fmt.Errorf("继续下载任务失败: %w", err)
 		}
@@ -608,14 +636,58 @@ func (m *Manager) UpdateTask(ctx context.Context, req UpdateTaskReq) error {
 	return nil
 }
 
-func (m *Manager) dealTorrentDownload(ctx context.Context, hash string, files []TorrentFile, curSize int64) (int64, error) {
-	torrent, err := m.torrentOp.Get(ctx, hash)
+// 已保存的勾选可能从未下发到下载器，以完成清单为准。正在补下载时排除已提交的文件。
+func (m *Manager) pendingFiles(ctx context.Context, task Task, torrent downloader.Torrent) ([]string, error) {
+	done := make(map[string]bool, len(torrent.FileNames))
+	for _, name := range torrent.FileNames {
+		done[name] = true
+	}
+	if torrent.Status.IsDownloading() {
+		saved, err := m.repository.GetTask(ctx, task.TaskID)
+		if err != nil {
+			return nil, err
+		}
+		for _, file := range saved.Torrent.Files {
+			if file.Download {
+				done[file.FileName] = true
+			}
+		}
+	}
+	var pending []string
+	for _, file := range task.Torrent.Files {
+		if file.Download && !done[file.FileName] {
+			pending = append(pending, file.FileName)
+		}
+	}
+	return pending, nil
+}
+
+func (m *Manager) supplementDownload(ctx context.Context, task Task, torrent downloader.Torrent) error {
+	pending, err := m.pendingFiles(ctx, task, torrent)
 	if err != nil {
-		return 0, fmt.Errorf("获取种子信息失败: %w", err)
+		return err
 	}
-	if !torrent.Status.IsDownloading() {
-		return 0, nil
+	if len(pending) == 0 {
+		return m.repository.SaveTask(ctx, task)
 	}
+	completed, err := m.downloader.SupplementTorrent(ctx, task.Torrent.Hash, pending)
+	if err != nil {
+		return fmt.Errorf("补下载失败: %w", err)
+	}
+	status := downloader.TorrentStatusDownloading
+	if len(completed) > 0 {
+		status = downloader.TorrentStatusDownloaded
+		// 只采纳已完成的新增项，不提前结束或唤醒正在下载、暂停或出错的上一批。
+		if torrent.Status.IsDownloading() {
+			status = torrent.Status
+		}
+		completed = lo.Uniq(append(torrent.FileNames, completed...))
+	}
+	// 下载器操作已成功，即使客户端断开也应完成本地提交。
+	return m.repository.SaveSupplement(context.WithoutCancel(ctx), task, status, completed)
+}
+
+func (m *Manager) dealTorrentDownload(ctx context.Context, hash string, files []TorrentFile, curSize int64) (int64, error) {
 	if len(files) == 0 {
 		return 0, errs.NewBadRequest("未选择任何文件，无法开始下载")
 	}
