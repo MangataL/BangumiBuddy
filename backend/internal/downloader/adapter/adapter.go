@@ -104,6 +104,6 @@ func (a *Adapter) currentDownloader() downloader.Downloader {
 	return a.downloader
 }
 
-func (a *Adapter) SupplementTorrent(ctx context.Context, hash string, names []string) ([]string, error) {
+func (a *Adapter) SupplementTorrent(ctx context.Context, hash string, names []string) (downloader.SupplementResult, error) {
 	return a.currentDownloader().SupplementTorrent(ctx, hash, names)
 }

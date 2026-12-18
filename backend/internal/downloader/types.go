@@ -40,6 +40,11 @@ type DownloadStatus struct {
 	Size          int64         // 种子大小，单位 bytes
 }
 
+type SupplementResult struct {
+	Ready        bool  // 本次补选的文件是否均已下载完成
+	SelectedSize int64 // 补选后所有已选文件的总字节数
+}
+
 // TorrentFileSelection 种子文件下载选择
 type TorrentFileSelection struct {
 	FileName string // 文件名

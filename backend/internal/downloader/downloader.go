@@ -58,8 +58,8 @@ type Downloader interface {
 	ListTorrentsStatus(ctx context.Context) ([]DownloadStatus, error)
 	SetTorrentFilePriorities(ctx context.Context, hash string, files []TorrentFileSelection) error
 
-	// SupplementTorrent 只追加下载指定文件，已全部就绪时返回完成清单，否则返回空清单。
-	SupplementTorrent(ctx context.Context, hash string, names []string) ([]string, error)
+	// SupplementTorrent 只追加下载指定文件，返回本批就绪状态及补选后的总大小。
+	SupplementTorrent(ctx context.Context, hash string, names []string) (SupplementResult, error)
 	DeleteTorrent(ctx context.Context, hash string) error
 	ContinueDownload(ctx context.Context, hash string) error
 }
@@ -383,6 +383,6 @@ func (m *Manager) ContinueDownload(ctx context.Context, hash string) error {
 	return m.downloader.ContinueDownload(ctx, hash)
 }
 
-func (m *Manager) SupplementTorrent(ctx context.Context, hash string, names []string) ([]string, error) {
+func (m *Manager) SupplementTorrent(ctx context.Context, hash string, names []string) (SupplementResult, error) {
 	return m.downloader.SupplementTorrent(ctx, hash, names)
 }

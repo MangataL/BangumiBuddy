@@ -330,51 +330,54 @@ func (q *QBittorrent) ContinueDownload(ctx context.Context, hash string) error {
 }
 
 // 补下载只提升新增文件的优先级，不覆盖用户在 qB 中的其他选择。
-func (q *QBittorrent) SupplementTorrent(ctx context.Context, hash string, names []string) ([]string, error) {
+func (q *QBittorrent) SupplementTorrent(ctx context.Context, hash string, names []string) (downloader.SupplementResult, error) {
 	files, err := q.torrentFiles(ctx, hash)
 	if err != nil {
-		return nil, err
+		return downloader.SupplementResult{}, err
 	}
 	if len(files) == 0 {
-		return nil, fmt.Errorf("下载器中未找到种子或文件清单")
+		return downloader.SupplementResult{}, fmt.Errorf("下载器中未找到种子或文件清单")
 	}
-	ids, ready, err := supplementSelection(files, names)
+	ids, result, err := supplementSelection(files, names)
 	if err != nil {
-		return nil, err
+		return downloader.SupplementResult{}, err
 	}
 	if len(ids) > 0 {
 		if err := q.client.SetFilePriorityCtx(ctx, hash, strings.Join(ids, "|"), 1); err != nil {
-			return nil, fmt.Errorf("设置补下载优先级失败: %w", err)
+			return downloader.SupplementResult{}, fmt.Errorf("设置补下载优先级失败: %w", err)
 		}
 	}
-	if ready {
-		return names, nil
+	if !result.Ready {
+		if err := q.ContinueDownload(ctx, hash); err != nil {
+			return downloader.SupplementResult{}, fmt.Errorf("恢复补下载失败: %w", err)
+		}
 	}
-	if err := q.ContinueDownload(ctx, hash); err != nil {
-		return nil, fmt.Errorf("恢复补下载失败: %w", err)
-	}
-	return nil, nil
+	return result, nil
 }
 
-func supplementSelection(files qbittorrent.TorrentFiles, names []string) ([]string, bool, error) {
+func supplementSelection(files qbittorrent.TorrentFiles, names []string) ([]string, downloader.SupplementResult, error) {
 	wanted := make(map[string]bool, len(names))
 	for _, name := range names {
 		wanted[name] = true
 	}
 	var ids []string
-	ready := true
+	result := downloader.SupplementResult{Ready: true}
 	for _, file := range files {
+		// 进度以 qB 全部已选文件为分母。按文件只计一次，包含在 qB 手动勾选的文件。
+		if file.Priority > 0 || wanted[file.Name] {
+			result.SelectedSize += file.Size
+		}
 		if !wanted[file.Name] {
 			continue
 		}
 		delete(wanted, file.Name)
-		ready = ready && file.Progress >= 1
+		result.Ready = result.Ready && file.Progress >= 1
 		if file.Priority == 0 {
 			ids = append(ids, strconv.Itoa(file.Index))
 		}
 	}
 	if len(wanted) > 0 {
-		return nil, false, fmt.Errorf("补下载文件与下载器中的种子清单不匹配")
+		return nil, downloader.SupplementResult{}, fmt.Errorf("补下载文件与下载器中的种子清单不匹配")
 	}
-	return ids, ready, nil
+	return ids, result, nil
 }

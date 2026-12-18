@@ -26,21 +26,24 @@ func TestSupplementCommitAndRecovery(t *testing.T) {
 	db := open()
 	torrents := downloader.NewTorrentOperator(db)
 	repo := New(db)
-	task := magnet.Task{TaskID: "task", Torrent: magnet.Torrent{Hash: "hash", Files: []magnet.TorrentFile{{FileName: "01.ass"}}}}
+	task := magnet.Task{TaskID: "task", Torrent: magnet.Torrent{Hash: "hash", Size: 100, Files: []magnet.TorrentFile{{FileName: "01.ass"}}}}
 	require.NoError(t, repo.SaveTask(ctx, task))
 	require.NoError(t, torrents.Save(ctx, downloader.Torrent{Hash: "hash", TaskID: "task", Status: downloader.TorrentStatusTransferredError, StatusDetail: "old", FileNames: []string{"01.mkv"}}))
 	task.Torrent.Files[0].Download = true
+	task.Torrent.Size = 200
 	require.NoError(t, db.Exec("CREATE TRIGGER reject_status BEFORE UPDATE ON torrents BEGIN SELECT RAISE(ABORT,'fail'); END").Error)
 	require.Error(t, repo.SaveSupplement(ctx, task, downloader.TorrentStatusDownloading, nil))
 	before, err := repo.GetTask(ctx, "task")
 	require.NoError(t, err)
 	require.False(t, before.Torrent.Files[0].Download)
+	require.Equal(t, int64(100), before.Torrent.Size)
 	require.NoError(t, db.Exec("DROP TRIGGER reject_status").Error)
 	require.NoError(t, repo.SaveSupplement(ctx, task, downloader.TorrentStatusDownloading, nil))
 	reopened := open()
 	after, err := New(reopened).GetTask(ctx, "task")
 	require.NoError(t, err)
 	require.True(t, after.Torrent.Files[0].Download)
+	require.Equal(t, int64(200), after.Torrent.Size)
 	state, err := downloader.NewTorrentOperator(reopened).Get(ctx, "hash")
 	require.NoError(t, err)
 	require.Equal(t, downloader.TorrentStatusDownloading, state.Status)

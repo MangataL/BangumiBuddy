@@ -559,6 +559,9 @@ func (w *Web) getMagnetTask(ctx context.Context, task magnet.Task) (MagnetTask, 
 		}
 		dt.DownloadSpeed = ds[0].DownloadSpeed
 		dt.Progress = ds[0].Progress
+		if ds[0].Size > 0 {
+			dt.Torrent.Size = ds[0].Size
+		}
 		dt.DownloadStatus = ds[0].Status
 		dt.DownloadStatusDetail = ds[0].Error
 	}

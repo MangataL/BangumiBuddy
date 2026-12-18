@@ -121,10 +121,10 @@ func (mr *MockInterfaceMockRecorder) SetTorrentFilePriorities(ctx, hash, files i
 }
 
 // SupplementTorrent mocks base method.
-func (m *MockInterface) SupplementTorrent(ctx context.Context, hash string, names []string) ([]string, error) {
+func (m *MockInterface) SupplementTorrent(ctx context.Context, hash string, names []string) (SupplementResult, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "SupplementTorrent", ctx, hash, names)
-	ret0, _ := ret[0].([]string)
+	ret0, _ := ret[0].(SupplementResult)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }

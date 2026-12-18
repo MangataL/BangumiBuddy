@@ -670,18 +670,22 @@ func (m *Manager) supplementDownload(ctx context.Context, task Task, torrent dow
 	if len(pending) == 0 {
 		return m.repository.SaveTask(ctx, task)
 	}
-	completed, err := m.downloader.SupplementTorrent(ctx, task.Torrent.Hash, pending)
+	result, err := m.downloader.SupplementTorrent(ctx, task.Torrent.Hash, pending)
 	if err != nil {
 		return fmt.Errorf("补下载失败: %w", err)
 	}
+	if result.SelectedSize > 0 {
+		task.Torrent.Size = result.SelectedSize
+	}
+	var completed []string
 	status := downloader.TorrentStatusDownloading
-	if len(completed) > 0 {
+	if result.Ready {
 		status = downloader.TorrentStatusDownloaded
 		// 只采纳已完成的新增项，不提前结束或唤醒正在下载、暂停或出错的上一批。
 		if torrent.Status.IsDownloading() {
 			status = torrent.Status
 		}
-		completed = lo.Uniq(append(torrent.FileNames, completed...))
+		completed = lo.Uniq(append(torrent.FileNames, pending...))
 	}
 	// 下载器操作已成功，即使客户端断开也应完成本地提交。
 	return m.repository.SaveSupplement(context.WithoutCancel(ctx), task, status, completed)

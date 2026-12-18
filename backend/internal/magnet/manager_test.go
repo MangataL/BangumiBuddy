@@ -722,7 +722,7 @@ func TestSupplementCompletedTask(t *testing.T) {
 	task := Task{TaskID: "id", Status: TaskStatusInitSuccess, Torrent: Torrent{Hash: "hash", Files: files}}
 	repo.EXPECT().GetTask(ctx, "id").Return(task, nil).AnyTimes()
 	op.EXPECT().Get(ctx, "hash").Return(downloader.Torrent{Hash: "hash", TaskID: "id", FileNames: []string{"01.mkv"}, Status: downloader.TorrentStatusTransferredError}, nil)
-	client.EXPECT().SupplementTorrent(ctx, "hash", []string{"Fonts.7z"}).Return(nil, nil)
+	client.EXPECT().SupplementTorrent(ctx, "hash", []string{"Fonts.7z"}).Return(downloader.SupplementResult{}, nil)
 	repo.EXPECT().SaveSupplement(gomock.Any(), task, downloader.TorrentStatusDownloading, nil).Return(nil)
 	m := New(Dependency{Repository: repo, TorrentOp: op, Downloader: client})
 	assert.NoError(t, m.UpdateTask(ctx, UpdateTaskReq{TaskID: "id", Torrent: task.Torrent}))
@@ -762,12 +762,13 @@ func TestSupplementSelection(t *testing.T) {
 				if tc.offline {
 					err = downloader.ErrDownloaderNotSet
 				} else {
-					repo.EXPECT().SaveSupplement(gomock.Any(), gomock.Any(), state, names).Return(nil)
+					want := task
+					want.Torrent = update
+					want.Torrent.Size = 200
+					want.Meta.ReleaseGroup = "changed"
+					repo.EXPECT().SaveSupplement(gomock.Any(), want, state, names).Return(nil)
 				}
-				if tc.ready {
-					names = []string{"02.mkv"}
-				}
-				client.EXPECT().SupplementTorrent(ctx, "hash", []string{"02.mkv"}).Return(names, err)
+				client.EXPECT().SupplementTorrent(ctx, "hash", []string{"02.mkv"}).Return(downloader.SupplementResult{Ready: tc.ready, SelectedSize: 200}, err)
 			}
 			if !tc.selected {
 				task.Torrent = update
@@ -807,7 +808,7 @@ func TestSupplementCompletedWhilePaused(t *testing.T) {
 	task := Task{TaskID: "id", Status: TaskStatusInitSuccess, Torrent: Torrent{Hash: "hash", Files: []TorrentFile{{FileName: "01.mkv", Download: true}, {FileName: "01.ass", Download: true}, {FileName: "Fonts.7z"}}}}
 	repo.EXPECT().GetTask(ctx, "id").Return(task, nil).AnyTimes()
 	op.EXPECT().Get(ctx, "hash").Return(downloader.Torrent{Hash: "hash", TaskID: "id", FileNames: []string{"01.mkv"}, Status: downloader.TorrentStatusDownloadPaused}, nil)
-	client.EXPECT().SupplementTorrent(ctx, "hash", []string{"Fonts.7z"}).Return([]string{"Fonts.7z"}, nil)
+	client.EXPECT().SupplementTorrent(ctx, "hash", []string{"Fonts.7z"}).Return(downloader.SupplementResult{Ready: true}, nil)
 	repo.EXPECT().SaveSupplement(gomock.Any(), gomock.Any(), downloader.TorrentStatusDownloadPaused, []string{"01.mkv", "Fonts.7z"}).Return(nil)
 	update := task.Torrent
 	update.Files = append([]TorrentFile(nil), task.Torrent.Files...)

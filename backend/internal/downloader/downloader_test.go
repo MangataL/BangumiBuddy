@@ -387,8 +387,8 @@ func TestMonitorRequiresCompletedSelectedFiles(t *testing.T) {
 	}
 }
 
-func (s *stubDownloader) SupplementTorrent(ctx context.Context, hash string, names []string) ([]string, error) {
-	return nil, nil
+func (s *stubDownloader) SupplementTorrent(ctx context.Context, hash string, names []string) (SupplementResult, error) {
+	return SupplementResult{}, nil
 }
 
 func TestMonitorPreservesReadyMagnetInventory(t *testing.T) {

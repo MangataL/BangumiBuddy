@@ -214,11 +214,12 @@ func TestGetDownloadStatusesPopulatesPathsFromAPIJSON(t *testing.T) {
 func TestSupplementTorrent(t *testing.T) {
 	for _, tc := range []struct {
 		name, files         string
+		size                int64
 		fail, change, ready bool
 	}{
-		{name: "only enable missing file", files: `[{"index":1,"name":"01.mkv","priority":7,"progress":1},{"index":5,"name":"01.ass","priority":0},{"index":6,"name":"02.mkv","priority":0}]`, change: true},
-		{name: "completed in qB", files: `[{"name":"01.mkv","priority":1,"progress":1},{"name":"01.ass","priority":1,"progress":1},{"name":"skip","priority":0}]`, ready: true},
-		{name: "completed but skipped", files: `[{"index":5,"name":"01.ass","priority":0,"progress":1},{"name":"extra.mkv","priority":1,"progress":0.3}]`, ready: true, change: true},
+		{name: "only enable missing file", files: `[{"index":1,"name":"01.mkv","size":100,"priority":7,"progress":1},{"index":5,"name":"01.ass","size":100,"priority":0},{"index":6,"name":"02.mkv","size":500,"priority":0}]`, size: 200, change: true},
+		{name: "completed in qB", files: `[{"name":"01.mkv","size":4294967296,"priority":1,"progress":1},{"name":"01.ass","size":100,"priority":1,"progress":1},{"name":"skip","size":20,"priority":0}]`, size: 4294967396, ready: true},
+		{name: "completed but skipped", files: `[{"index":5,"name":"01.ass","size":20,"priority":0,"progress":1},{"name":"extra.mkv","size":300,"priority":1,"progress":0.3}]`, size: 320, ready: true, change: true},
 		{name: "missing torrent", files: "[]", fail: true},
 		{name: "renamed file", files: `[{"name":"02.ass"}]`, fail: true},
 		{name: "offline", fail: true},
@@ -251,13 +252,10 @@ func TestSupplementTorrent(t *testing.T) {
 				}
 			}))
 			t.Cleanup(server.Close)
-			files, err := NewQBittorrent(Config{Host: server.URL}).SupplementTorrent(t.Context(), "hash", []string{"01.ass"})
+			result, err := NewQBittorrent(Config{Host: server.URL}).SupplementTorrent(t.Context(), "hash", []string{"01.ass"})
 			require.Equal(t, tc.fail, err != nil, "%v", err)
-			if tc.ready {
-				require.Equal(t, []string{"01.ass"}, files)
-			} else {
-				require.Empty(t, files)
-			}
+			require.Equal(t, tc.ready, result.Ready)
+			require.Equal(t, tc.size, result.SelectedSize)
 			require.Equal(t, tc.change, changed.Load() == 1)
 			require.Equal(t, tc.change && !tc.ready, resumed.Load() == 1)
 		})

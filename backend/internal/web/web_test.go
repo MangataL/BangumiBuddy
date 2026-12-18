@@ -276,3 +276,28 @@ func TestFillLinkFileClearsStaleLinkWhenRecordMissing(t *testing.T) {
 	assert.Empty(t, got.Torrent.Files[0].LinkFile)
 	assert.Equal(t, "/library/S01E01.mkv", got.Torrent.Files[1].LinkFile)
 }
+
+func TestMagnetProgressUsesCurrentSelectedSize(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		live, want int64
+	}{
+		{"supplement in progress", 200, 200},
+		{"size not reported", 0, 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			ctrl := gomock.NewController(t)
+			op := downloader.NewMockTorrentOperator(ctrl)
+			client := downloader.NewMockInterface(ctrl)
+			op.EXPECT().Get(ctx, "hash").Return(downloader.Torrent{Hash: "hash", Status: downloader.TorrentStatusDownloading}, nil)
+			client.EXPECT().GetDownloadStatuses(ctx, []string{"hash"}).Return([]downloader.DownloadStatus{{Status: downloader.TorrentStatusDownloading, Progress: 0.5, Size: tc.live}}, nil)
+			w := &Web{torrentOperator: op, downloader: client}
+			task := magnet.Task{Status: magnet.TaskStatusInitSuccess, Torrent: magnet.Torrent{Hash: "hash", Size: 100}}
+			got, err := w.getMagnetTask(ctx, task)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got.Torrent.Size)
+			require.Equal(t, 0.5, got.Progress)
+		})
+	}
+}
