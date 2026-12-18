@@ -181,6 +181,25 @@ export interface FontMetaSetStats {
   initDone: boolean; // 是否已初始化
 }
 
+// 字体库同步结果类型
+export interface FontSyncResult {
+  added: number;
+  updated: number;
+  removed: number;
+  unchanged: number;
+  failed: number;
+  total: number;
+}
+
+// 手动上传字体入库结果类型
+export interface FontImportResult {
+  importedFiles: number;
+  addedFaces: number;
+  skippedFiles: number;
+  failedDetails?: Record<string, string>;
+  total: number;
+}
+
 // 字体信息类型
 export interface Font {
   familyName: string;
@@ -334,9 +353,20 @@ export const configAPI = {
   setSubtitleOperatorConfig: (config: SubtitleOperatorConfig): Promise<void> =>
     http.put("/config/subtitle", config) as Promise<void>,
 
-  // 初始化字幕字体库
-  initSubtitleFontMetaSet: (): Promise<void> =>
-    http.post("/subtitle/meta-sets") as Promise<void>,
+  // 初始化/同步字幕字体库（默认增量同步，force=true 为全量重建）
+  initSubtitleFontMetaSet: (force: boolean = false): Promise<FontSyncResult> =>
+    http.post("/subtitle/meta-sets", undefined, {
+      params: force ? { force: true } : undefined,
+    }) as Promise<FontSyncResult>,
+
+  // 手动上传字体或字体压缩包并增量入库
+  uploadFonts: (files: File[]): Promise<FontImportResult> => {
+    const formData = new FormData();
+    files.forEach((file) => {
+      formData.append("files", file, file.name);
+    });
+    return http.post<FontImportResult>("/subtitle/meta-sets/fonts", formData);
+  },
 
   // 获取字体库状态
   getSubtitleFontMetaSetStats: (): Promise<FontMetaSetStats> =>

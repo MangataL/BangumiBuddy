@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
@@ -6,6 +6,8 @@ import { Badge } from "@/components/ui/badge";
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
   DialogTrigger,
@@ -38,19 +40,33 @@ import {
   Loader2,
   Info,
   RefreshCw,
+  RotateCcw,
   CheckCircle,
   AlertCircle,
   Type,
   Eye,
+  Upload,
+  FileArchive,
+  X,
 } from "lucide-react";
 import { useToast } from "@/hooks/useToast";
 import {
   configAPI,
   type SubtitleOperatorConfig,
   type FontMetaSetStats,
+  type FontImportResult,
   type Font,
 } from "@/api/config";
 import { extractErrorMessage } from "@/utils/error";
+
+const ACCEPTED_FONT_INPUT =
+  ".ttf,.otf,.ttc,.otc,.zip,.rar,.7z,.tar,.gz,.tgz,.bz2,.xz";
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 interface SubtitleConfigProps {
   subtitleConfig: SubtitleOperatorConfig;
@@ -69,6 +85,7 @@ export function SubtitleConfig({
 }: SubtitleConfigProps) {
   const { toast } = useToast();
   const [initLoading, setInitLoading] = useState(false);
+  const [rebuildLoading, setRebuildLoading] = useState(false);
   const [statsLoading, setStatsLoading] = useState(false);
   const [fontStats, setFontStats] = useState<FontMetaSetStats>({
     total: 0,
@@ -82,6 +99,16 @@ export function SubtitleConfig({
   const [page, setPage] = useState(1);
   const [pageSize] = useState(200);
   const [showFontsDialog, setShowFontsDialog] = useState(false);
+
+  // 手动上传字体状态
+  const [showUploadDialog, setShowUploadDialog] = useState(false);
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [uploadResult, setUploadResult] = useState<FontImportResult | null>(
+    null
+  );
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   // 获取字体列表
   const loadFonts = async (currentPage: number) => {
@@ -126,29 +153,105 @@ export function SubtitleConfig({
     }
   }, [page, pageSize, showFontsDialog]);
 
-  // 初始化字体库
-  const initFontMetaSet = async () => {
+  // 初始化 / 增量同步 / 全量重建字体库
+  const syncFontMetaSet = async (force: boolean = false) => {
+    const isInitial = !fontStats.initDone && fontStats.total === 0;
     try {
-      setInitLoading(true);
-      await configAPI.initSubtitleFontMetaSet();
+      if (force) {
+        setRebuildLoading(true);
+      } else {
+        setInitLoading(true);
+      }
+      const res = await configAPI.initSubtitleFontMetaSet(force);
+      const title = force
+        ? "全量重建成功"
+        : isInitial
+          ? "初始化成功"
+          : "增量同步成功";
+      const summaryParts = [
+        `新增 ${res.added}`,
+        `更新 ${res.updated}`,
+        `移除 ${res.removed}`,
+      ];
+      if (res.failed > 0) {
+        summaryParts.push(`失败 ${res.failed}`);
+      }
       toast({
-        title: "初始化成功",
-        description: "字体库已成功初始化",
+        title,
+        description: `${summaryParts.join("，")}，当前共 ${res.total.toLocaleString()} 个字体条目`,
         variant: "default",
       });
-      // 重新加载状态
       await loadFontStats();
-      // 通知父组件更新字体库状态
+      if (showFontsDialog) {
+        await loadFonts(page);
+      }
       onFontStatsUpdate?.();
     } catch (error) {
       const description = extractErrorMessage(error);
       toast({
-        title: "初始化失败",
+        title: force ? "全量重建失败" : isInitial ? "初始化失败" : "同步失败",
         description,
         variant: "destructive",
       });
     } finally {
       setInitLoading(false);
+      setRebuildLoading(false);
+    }
+  };
+
+  const appendSelectedFiles = (fileList: FileList | File[]) => {
+    const incoming = Array.from(fileList);
+    if (incoming.length === 0) return;
+    setUploadResult(null);
+    setSelectedFiles((prev) => {
+      const existingKeys = new Set(
+        prev.map((f) => `${f.name}-${f.size}-${f.lastModified}`)
+      );
+      const next = [...prev];
+      for (const file of incoming) {
+        const key = `${file.name}-${file.size}-${file.lastModified}`;
+        if (!existingKeys.has(key)) {
+          existingKeys.add(key);
+          next.push(file);
+        }
+      }
+      return next;
+    });
+  };
+
+  const removeSelectedFile = (index: number) => {
+    setSelectedFiles((prev) => prev.filter((_, idx) => idx !== index));
+  };
+
+  const handleUploadFonts = async () => {
+    if (selectedFiles.length === 0) return;
+    try {
+      setUploading(true);
+      const res = await configAPI.uploadFonts(selectedFiles);
+      setUploadResult(res);
+      setSelectedFiles([]);
+      const failedCount = res.failedDetails
+        ? Object.keys(res.failedDetails).length
+        : 0;
+      toast({
+        title: "字体上传完成",
+        description: `入库 ${res.importedFiles} 个文件（新增 ${res.addedFaces} 条索引），跳过 ${res.skippedFiles} 个已收录文件${failedCount > 0 ? `，失败 ${failedCount} 个` : ""}`,
+        variant: failedCount > 0 && res.importedFiles === 0 ? "destructive" : "default",
+      });
+      await loadFontStats();
+      if (showFontsDialog) {
+        await loadFonts(page);
+      }
+      onFontStatsUpdate?.();
+    } catch (error) {
+      const description = extractErrorMessage(error);
+      toast({
+        title: "上传字体失败",
+        description,
+        variant: "destructive",
+      });
+    } finally {
+      setUploading(false);
     }
   };
 
@@ -753,26 +856,228 @@ export function SubtitleConfig({
                 </Dialog>
               )}
 
+              <Dialog
+                open={showUploadDialog}
+                onOpenChange={(open) => {
+                  setShowUploadDialog(open);
+                  if (!open) {
+                    setSelectedFiles([]);
+                    setUploadResult(null);
+                    setIsDragging(false);
+                  }
+                }}
+              >
+                <DialogTrigger asChild>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="rounded-lg h-8 w-8 p-0 sm:w-auto sm:px-3"
+                    title="上传字体"
+                  >
+                    <Upload className="h-4 w-4 sm:mr-2" />
+                    <span className="hidden sm:inline">上传字体</span>
+                  </Button>
+                </DialogTrigger>
+                <DialogContent className="max-w-lg w-[95dvw] rounded-xl border-primary/20 bg-card/95 backdrop-blur-md">
+                  <DialogHeader>
+                    <DialogTitle className="flex items-center gap-2">
+                      <Upload className="h-5 w-5 text-primary" />
+                      上传字体入库
+                    </DialogTitle>
+                    <DialogDescription>
+                      支持多选字体文件（TTF / OTF / TTC / OTC）或字体压缩包（ZIP / RAR / 7Z / TAR），未收录的字体将自动增量写入索引。
+                    </DialogDescription>
+                  </DialogHeader>
+
+                  <div className="space-y-4">
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      multiple
+                      accept={ACCEPTED_FONT_INPUT}
+                      className="hidden"
+                      onChange={(e) => {
+                        if (e.target.files) {
+                          appendSelectedFiles(e.target.files);
+                        }
+                        e.target.value = "";
+                      }}
+                    />
+
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => fileInputRef.current?.click()}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          fileInputRef.current?.click();
+                        }
+                      }}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        setIsDragging(true);
+                      }}
+                      onDragLeave={(e) => {
+                        e.preventDefault();
+                        setIsDragging(false);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        setIsDragging(false);
+                        if (e.dataTransfer.files) {
+                          appendSelectedFiles(e.dataTransfer.files);
+                        }
+                      }}
+                      className={`flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed p-6 text-center transition-colors cursor-pointer ${
+                        isDragging
+                          ? "border-primary bg-primary/5"
+                          : "border-muted-foreground/25 hover:border-primary/50 hover:bg-muted/30"
+                      }`}
+                    >
+                      <FileArchive className="h-8 w-8 text-primary/70" />
+                      <div className="text-sm font-medium">
+                        点击选择或拖拽字体文件 / 字体压缩包到此处
+                      </div>
+                      <div className="text-xs text-muted-foreground">
+                        单文件上限 100MB，单次总大小上限 200MB
+                      </div>
+                    </div>
+
+                    {selectedFiles.length > 0 && (
+                      <div className="max-h-44 overflow-auto rounded-lg border bg-background/50 divide-y">
+                        {selectedFiles.map((file, index) => (
+                          <div
+                            key={`${file.name}-${file.size}-${index}`}
+                            className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate font-medium">
+                                {file.name}
+                              </div>
+                              <div className="text-muted-foreground">
+                                {formatFileSize(file.size)}
+                              </div>
+                            </div>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              className="h-6 w-6 p-0 shrink-0"
+                              disabled={uploading}
+                              onClick={() => removeSelectedFile(index)}
+                              title="移除"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {uploadResult && (
+                      <div className="rounded-lg border bg-muted/30 p-3 text-xs space-y-2">
+                        <div className="font-medium">
+                          导入结果：入库 {uploadResult.importedFiles} 个文件（新增{" "}
+                          {uploadResult.addedFaces} 条索引），跳过{" "}
+                          {uploadResult.skippedFiles} 个已收录文件
+                        </div>
+                        {uploadResult.failedDetails &&
+                          Object.keys(uploadResult.failedDetails).length > 0 && (
+                            <div className="space-y-1 text-destructive">
+                              <div className="font-medium">失败明细：</div>
+                              <div className="max-h-28 overflow-auto space-y-0.5">
+                                {Object.entries(uploadResult.failedDetails).map(
+                                  ([name, reason]) => (
+                                    <div key={name} className="break-all">
+                                      • {name}：{reason}
+                                    </div>
+                                  )
+                                )}
+                              </div>
+                            </div>
+                          )}
+                      </div>
+                    )}
+                  </div>
+
+                  <DialogFooter>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      disabled={uploading}
+                      onClick={() => setShowUploadDialog(false)}
+                    >
+                      关闭
+                    </Button>
+                    <Button
+                      type="button"
+                      disabled={uploading || selectedFiles.length === 0}
+                      onClick={handleUploadFonts}
+                    >
+                      {uploading ? (
+                        <>
+                          <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                          上传入库中
+                        </>
+                      ) : (
+                        <>
+                          <Upload className="h-4 w-4 mr-2" />
+                          开始上传（{selectedFiles.length}）
+                        </>
+                      )}
+                    </Button>
+                  </DialogFooter>
+                </DialogContent>
+              </Dialog>
+
               <Button
-                onClick={initFontMetaSet}
-                disabled={initLoading}
+                onClick={() => syncFontMetaSet(false)}
+                disabled={initLoading || rebuildLoading}
                 variant="outline"
                 size="sm"
                 className="rounded-lg h-8 w-8 p-0 sm:w-auto sm:px-3"
-                title="初始化"
+                title={fontStats.initDone ? "增量同步字体库" : "初始化字体库"}
               >
                 {initLoading ? (
                   <>
                     <Loader2 className="h-4 w-4 sm:mr-2 animate-spin" />
-                    <span className="hidden sm:inline">初始化中</span>
+                    <span className="hidden sm:inline">
+                      {fontStats.initDone ? "同步中" : "初始化中"}
+                    </span>
                   </>
                 ) : (
                   <>
                     <Database className="h-4 w-4 sm:mr-2" />
-                    <span className="hidden sm:inline">初始化</span>
+                    <span className="hidden sm:inline">
+                      {fontStats.initDone ? "同步" : "初始化"}
+                    </span>
                   </>
                 )}
               </Button>
+
+              {(fontStats.initDone || fontStats.total > 0) && (
+                <Button
+                  onClick={() => syncFontMetaSet(true)}
+                  disabled={initLoading || rebuildLoading}
+                  variant={fontStats.needsRebuild ? "default" : "ghost"}
+                  size="sm"
+                  className="rounded-lg h-8 w-8 p-0 sm:w-auto sm:px-3"
+                  title="强制全量重建字体索引"
+                >
+                  {rebuildLoading ? (
+                    <>
+                      <Loader2 className="h-4 w-4 sm:mr-2 animate-spin" />
+                      <span className="hidden sm:inline">重建中</span>
+                    </>
+                  ) : (
+                    <>
+                      <RotateCcw className="h-4 w-4 sm:mr-2" />
+                      <span className="hidden sm:inline">重建</span>
+                    </>
+                  )}
+                </Button>
+              )}
             </div>
           </div>
 

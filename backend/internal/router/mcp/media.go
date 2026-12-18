@@ -151,24 +151,5 @@ func registerMedia(c *catalog, d Dependencies) {
 			return mediaResult(empty{}, d.Scraper.TriggerScrapeAll(ctx), "执行全部刮削任务失败")
 		})
 
-	addTool(c, mcpoauth.LibraryRead, "list_fonts", "分页列出字幕字体索引中的字体。", readOnly,
-		func(ctx context.Context, in mediaPage) (fontsOutput, error) {
-			page, size, err := in.values()
-			if err != nil {
-				return fontsOutput{}, err
-			}
-			fonts, err := d.SubtitleOperator.ListFonts(ctx, subtitle.ListFontsReq{Page: page, PageSize: size})
-			return mediaResult(fontsOutput{Fonts: append([]subtitle.Font{}, fonts...)}, err, "读取字体列表失败")
-		})
-
-	addTool(c, mcpoauth.LibraryRead, "get_font_index_stats", "查询字幕字体索引的条目数、初始化状态及是否需要重建。", readOnly,
-		func(ctx context.Context, _ empty) (subtitle.FontMetaSetStats, error) {
-			stats, err := d.SubtitleOperator.GetFontMetaSetStats(ctx)
-			return mediaResult(stats, err, "读取字体索引统计失败")
-		})
-
-	addTool(c, mcpoauth.LibraryWrite, "rebuild_font_index", "扫描字体目录并重建字幕字体索引。", write,
-		func(ctx context.Context, _ empty) (empty, error) {
-			return mediaResult(empty{}, d.SubtitleOperator.InitFontMetaSet(ctx), "重建字体索引失败")
-		})
+	registerFontTools(c, d)
 }

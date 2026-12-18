@@ -202,6 +202,7 @@ func registerRoutes(r *gin.Engine, router *ginrouter.Router) {
 	apisRouter.POST("/subtitle/meta-sets", router.InitSubtitleMetaSet)
 	apisRouter.GET("/subtitle/meta-sets/stats", router.GetSubtitleMetaSetStats)
 	apisRouter.GET("/subtitle/meta-sets/fonts", router.ListFonts)
+	apisRouter.POST("/subtitle/meta-sets/fonts", router.UploadFonts)
 
 	r.NoRoute(func(c *gin.Context) {
 		http.ServeFileFS(c.Writer, c.Request, html, "/web/index.html")
@@ -388,7 +389,7 @@ func main() {
 		oauth.Register(mux)
 		mcprouter.Register(mux, origin, cmp.Or(upgrade.BuildVersion, "dev"), oauth, mcprouter.Dependencies{
 			ConfigRepo: conf, Subscriber: subscriberService, Discovery: discoveryService, Web: webService,
-			Magnet: magnetService, Parser: metaParser, SubtitleOperator: subtitleOperator, Scraper: scraperService, Washer: washerService,
+			Magnet: magnetService, Torrents: torrentOperator, Parser: metaParser, SubtitleOperator: subtitleOperator, Scraper: scraperService, Washer: washerService,
 		})
 		mux.HandleFunc("GET /mcp-consent", func(w http.ResponseWriter, req *http.Request) {
 			w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")

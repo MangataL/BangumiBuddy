@@ -1,8 +1,11 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -22,6 +25,7 @@ import (
 	webauth "github.com/MangataL/BangumiBuddy/internal/auth"
 	"github.com/MangataL/BangumiBuddy/internal/mcpoauth"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
+	"github.com/MangataL/BangumiBuddy/pkg/subtitle"
 )
 
 type testIssuer struct{}
@@ -31,6 +35,10 @@ func (testIssuer) VerifyToken(_ context.Context, token string, _ *http.Request) 
 	switch token {
 	case "read-token":
 		info.Scopes = []string{mcpoauth.LibraryRead}
+	case "write-token":
+		info.Scopes = []string{mcpoauth.LibraryWrite}
+	case "admin-token":
+		info.Scopes = []string{mcpoauth.InstanceAdmin}
 	case "old-token":
 		info.Scopes = []string{"subscriptions:read"}
 	}
@@ -200,11 +208,11 @@ func TestConsentedToolGroupsOverHTTP(t *testing.T) {
 			list_subscriptions list_subscription_groups get_subscription parse_subscription_rss preview_rss_matches
 			list_rss_matches list_subscription_episodes list_subscription_torrents list_recent_torrents list_torrent_files
 			list_magnet_tasks get_magnet_task find_similar_task_files preview_wash preview_subtitle_matches
-			list_scrape_tasks list_fonts get_font_index_stats`,
+			list_scrape_tasks list_fonts get_font_index_stats check_subtitle_missing_fonts`,
 			[]string{"create_subscription", "delete_subscription", "apply_wash", "update_settings"}},
 		{mcpoauth.LibraryWrite, `create_subscription update_subscription set_rss_processed run_subscription_download transfer_torrent
 			create_magnet_task initialize_magnet_task update_magnet_task attach_subtitles upload_subtitles run_scrape_task
-			run_all_scrape_tasks rebuild_font_index delete_subscription delete_torrent delete_magnet_task apply_wash`,
+			run_all_scrape_tasks rebuild_font_index import_fonts delete_subscription delete_torrent delete_magnet_task apply_wash`,
 			[]string{"get_settings", "update_settings", "list_subscriptions"}},
 		{mcpoauth.InstanceAdmin, "get_settings update_settings get_logs list_directories check_qbittorrent",
 			[]string{"delete_subscription", "apply_wash", "list_subscriptions"}},
@@ -241,4 +249,142 @@ func TestConsentedToolGroupsOverHTTP(t *testing.T) {
 			}
 		})
 	}
+}
+
+type stubImportSubtitleOperator struct {
+	subtitle.Subsetter
+	gotFileName string
+	gotSize     int
+}
+
+func (s *stubImportSubtitleOperator) ImportFonts(_ context.Context, files []subtitle.UploadedFont) (subtitle.FontImportResult, error) {
+	if len(files) == 0 {
+		return subtitle.FontImportResult{}, nil
+	}
+	raw, err := io.ReadAll(files[0].Content)
+	if err != nil {
+		return subtitle.FontImportResult{}, err
+	}
+	s.gotFileName = files[0].FileName
+	s.gotSize = len(raw)
+	return subtitle.FontImportResult{ImportedFiles: 1, AddedFaces: 1, Total: 1}, nil
+}
+
+type countingReadCloser struct {
+	r     io.Reader
+	reads int
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	c.reads++
+	return c.r.Read(p)
+}
+
+func (c *countingReadCloser) Close() error { return nil }
+
+func TestMCPRequestBodyLimitsByScope(t *testing.T) {
+	mux := http.NewServeMux()
+	serverURL, err := PublicOrigin("https://buddy.example")
+	require.NoError(t, err)
+	Register(mux, serverURL, "test", testIssuer{}, Dependencies{})
+
+	// 1. 未认证与无有效 scope 请求均在进入 transport 前拒绝，请求体读取次数严格为 0
+	for _, tc := range []struct {
+		name  string
+		token string
+		want  int
+	}{
+		{name: "unauthenticated", token: "", want: http.StatusUnauthorized},
+		{name: "insufficient_scope", token: "old-token", want: http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &countingReadCloser{r: strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`)}
+			req := httptest.NewRequest(http.MethodPost, serverURL.String()+Path, body)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			if tc.token != "" {
+				req.Header.Set("Authorization", "Bearer "+tc.token)
+			}
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			require.Equal(t, tc.want, rec.Code)
+			require.Zero(t, body.reads, "鉴权或 scope 拒绝前不应读取请求体")
+		})
+	}
+
+	// 2. instance:admin 保持 4MiB 默认上限：超过 4MiB 直接返回 413
+	adminBody := bytes.NewReader(bytes.Repeat([]byte("a"), int(maxMCPDefaultRequestBodyBytes)+1024))
+	adminReq := httptest.NewRequest(http.MethodPost, serverURL.String()+Path, adminBody)
+	adminReq.Header.Set("Content-Type", "application/json")
+	adminReq.Header.Set("Accept", "application/json, text/event-stream")
+	adminReq.Header.Set("Authorization", "Bearer admin-token")
+	adminRec := httptest.NewRecorder()
+	mux.ServeHTTP(adminRec, adminReq)
+	require.Equal(t, http.StatusRequestEntityTooLarge, adminRec.Code)
+	require.Contains(t, adminRec.Body.String(), "request body exceeds")
+
+	// 3. library:read 允许 10MB 内联字幕 Base64（约 15.3MiB 上限），超过该上限返回 413
+	readOverBody := bytes.NewReader(bytes.Repeat([]byte("a"), int(maxMCPReadRequestBodyBytes)+1024))
+	readOverReq := httptest.NewRequest(http.MethodPost, serverURL.String()+Path, readOverBody)
+	readOverReq.Header.Set("Content-Type", "application/json")
+	readOverReq.Header.Set("Accept", "application/json, text/event-stream")
+	readOverReq.Header.Set("Authorization", "Bearer read-token")
+	readOverRec := httptest.NewRecorder()
+	mux.ServeHTTP(readOverRec, readOverReq)
+	require.Equal(t, http.StatusRequestEntityTooLarge, readOverRec.Code)
+	require.Contains(t, readOverRec.Body.String(), "request body exceeds")
+
+	// 4. library:read 在 5MiB（>4MiB 且 <maxMCPReadRequestBodyBytes）不会被 413 拦截
+	readWithinBody := bytes.NewReader(bytes.Repeat([]byte("a"), 5<<20))
+	readWithinReq := httptest.NewRequest(http.MethodPost, serverURL.String()+Path, readWithinBody)
+	readWithinReq.Header.Set("Content-Type", "application/json")
+	readWithinReq.Header.Set("Accept", "application/json, text/event-stream")
+	readWithinReq.Header.Set("Authorization", "Bearer read-token")
+	readWithinRec := httptest.NewRecorder()
+	mux.ServeHTTP(readWithinRec, readWithinReq)
+	require.Equal(t, http.StatusBadRequest, readWithinRec.Code)
+	require.Contains(t, readWithinRec.Body.String(), "malformed payload")
+}
+
+func TestImportFontsLargeBase64OverHTTP(t *testing.T) {
+	mux := http.NewServeMux()
+	host := httptest.NewTLSServer(mux)
+	t.Cleanup(host.Close)
+	origin, err := PublicOrigin(host.URL + "/")
+	require.NoError(t, err)
+
+	stub := &stubImportSubtitleOperator{}
+	Register(mux, origin, "test", testIssuer{}, Dependencies{SubtitleOperator: stub})
+
+	// 构造超过默认 4MiB 及 library:read 上限的 Base64 字体载荷（13.8MB 原始字节 ≈ 18.4MB Base64）
+	rawFont := bytes.Repeat([]byte{0x00, 0x01, 0x00, 0x00}, (14*1024*1024)/4)
+	encoded := base64.StdEncoding.EncodeToString(rawFont)
+	require.Greater(t, int64(len(encoded)), maxMCPReadRequestBodyBytes)
+	require.GreaterOrEqual(t, maxMCPWriteRequestBodyBytes, (subtitle.MaxFontUploadTotalSize*4)/3)
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "large-font-test", Version: "1"}, nil)
+	session, err := client.Connect(t.Context(), &mcp.StreamableClientTransport{
+		Endpoint: host.URL + Path,
+		HTTPClient: &http.Client{Transport: &oauth2.Transport{
+			Source: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "write-token"}), Base: host.Client().Transport,
+		}},
+	}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = session.Close() })
+
+	result, err := session.CallTool(t.Context(), &mcp.CallToolParams{
+		Name: "import_fonts",
+		Arguments: map[string]any{
+			"files": []map[string]any{
+				{
+					"fileName":      "large-cjk.ttf",
+					"contentBase64": encoded,
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.False(t, result.IsError)
+	require.Equal(t, "large-cjk.ttf", stub.gotFileName)
+	require.Equal(t, len(rawFont), stub.gotSize)
 }

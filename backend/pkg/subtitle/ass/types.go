@@ -48,6 +48,33 @@ type FontLocation struct {
 	Index int
 }
 
+// FileFingerprint 记录字体文件的 (dev, ino, size, modTime) 联合指纹，用于增量同步与同盘重命名追踪。
+type FileFingerprint struct {
+	Dev     uint64
+	Ino     uint64
+	Size    int64
+	ModTime int64
+}
+
+func (f FileFingerprint) Equal(other FileFingerprint) bool {
+	return f.Dev == other.Dev && f.Ino == other.Ino && f.Size == other.Size && f.ModTime == other.ModTime
+}
+
+func (f FileFingerprint) HasInode() bool {
+	return f.Ino != 0
+}
+
+type IndexedFileRecord struct {
+	Fingerprint FileFingerprint
+	FullNames   []string
+}
+
+type FontMetaDelta struct {
+	RemovePaths []string
+	RenamePaths map[string]string
+	UpsertFonts []FontMeta
+}
+
 type FontType string
 
 const (
@@ -69,6 +96,7 @@ type FontMeta struct {
 	ChineseFullName       string // 中文完整字体名
 	ChinesePostScriptName string // 中文PostScript名称
 	Location              FontLocation
+	File                  FileFingerprint
 	BoldWeight            int  // 字重
 	Italic                bool // 是否斜体
 	Type                  FontType

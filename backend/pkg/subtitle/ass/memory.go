@@ -14,14 +14,22 @@ func NewMemoryRepository() FontMetaRepository {
 }
 
 type MemoryRepository struct {
-	mu    sync.RWMutex
-	fonts []FontMeta
+	mu          sync.RWMutex
+	fonts       []FontMeta
+	fileEntries map[string]IndexedFileRecord
 }
 
 func (r *MemoryRepository) Replace(ctx context.Context, fontMetas []FontMeta) error {
 	fonts := make([]FontMeta, 0, len(fontMetas))
 	positions := make(map[string]int, len(fontMetas))
+	entries := make(map[string]IndexedFileRecord)
 	for _, m := range fontMetas {
+		if m.Location.Path != "" {
+			rec := entries[m.Location.Path]
+			rec.Fingerprint = m.File
+			rec.FullNames = append(rec.FullNames, m.FullName)
+			entries[m.Location.Path] = rec
+		}
 		key := strings.ToLower(m.FullName)
 		if i, ok := positions[key]; ok {
 			fonts[i] = m
@@ -33,7 +41,78 @@ func (r *MemoryRepository) Replace(ctx context.Context, fontMetas []FontMeta) er
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.fonts = fonts
+	r.fileEntries = entries
 	return nil
+}
+
+func (r *MemoryRepository) ApplyDelta(ctx context.Context, delta FontMetaDelta) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	removeSet := make(map[string]struct{}, len(delta.RemovePaths)+len(delta.UpsertFonts))
+	for _, p := range delta.RemovePaths {
+		removeSet[p] = struct{}{}
+	}
+	for _, m := range delta.UpsertFonts {
+		removeSet[m.Location.Path] = struct{}{}
+	}
+
+	kept := make([]FontMeta, 0, len(r.fonts)+len(delta.UpsertFonts))
+	existingNames := make(map[string]struct{}, len(r.fonts))
+	for _, m := range r.fonts {
+		if _, removed := removeSet[m.Location.Path]; removed {
+			continue
+		}
+		if newPath, renamed := delta.RenamePaths[m.Location.Path]; renamed {
+			m.Location.Path = newPath
+		}
+		kept = append(kept, m)
+		existingNames[strings.ToLower(m.FullName)] = struct{}{}
+	}
+
+	nextEntries := make(map[string]IndexedFileRecord, len(r.fileEntries)+len(delta.UpsertFonts))
+	for p, rec := range r.fileEntries {
+		if _, removed := removeSet[p]; removed {
+			continue
+		}
+		if newPath, renamed := delta.RenamePaths[p]; renamed {
+			p = newPath
+		}
+		nextEntries[p] = rec
+	}
+
+	added := 0
+	for _, m := range delta.UpsertFonts {
+		if m.Location.Path != "" {
+			rec := nextEntries[m.Location.Path]
+			rec.Fingerprint = m.File
+			rec.FullNames = append(rec.FullNames, m.FullName)
+			nextEntries[m.Location.Path] = rec
+		}
+		key := strings.ToLower(m.FullName)
+		if _, exists := existingNames[key]; exists {
+			continue
+		}
+		existingNames[key] = struct{}{}
+		kept = append(kept, m)
+		added++
+	}
+	r.fonts = kept
+	r.fileEntries = nextEntries
+	return added, nil
+}
+
+func (r *MemoryRepository) ListIndexedFiles(ctx context.Context) (map[string]IndexedFileRecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	files := make(map[string]IndexedFileRecord, len(r.fileEntries))
+	for p, rec := range r.fileEntries {
+		files[p] = IndexedFileRecord{
+			Fingerprint: rec.Fingerprint,
+			FullNames:   append([]string(nil), rec.FullNames...),
+		}
+	}
+	return files, nil
 }
 
 func hasFontName(m FontMeta, kind uint16, name string) bool {

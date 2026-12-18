@@ -20,6 +20,14 @@ func (r *TempFontMetaRepository) Replace(ctx context.Context, fontMetas []FontMe
 	return r.firstRepo.Replace(ctx, fontMetas)
 }
 
+func (r *TempFontMetaRepository) ApplyDelta(ctx context.Context, delta FontMetaDelta) (int, error) {
+	return r.firstRepo.ApplyDelta(ctx, delta)
+}
+
+func (r *TempFontMetaRepository) ListIndexedFiles(ctx context.Context) (map[string]IndexedFileRecord, error) {
+	return r.firstRepo.ListIndexedFiles(ctx)
+}
+
 func (r *TempFontMetaRepository) Find(ctx context.Context, req FindFontMetaReq) ([]FontMeta, error) {
 	fontMetas, err := r.firstRepo.Find(ctx, req)
 	if err != nil {
