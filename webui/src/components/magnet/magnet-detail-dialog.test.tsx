@@ -170,3 +170,15 @@ it("存在未保存的字幕组草稿时，只写字幕成功刷新不覆盖用�
   // 草稿内容必须保持不被后台刷新覆盖
   expect(groupInput.value).toBe("MyDraftGroup");
 });
+
+it("已转移任务补选字体包时提示补下载，取消后恢复普通更新", async () => {
+  const current = task("A");
+  current.downloadStatus = "transferred";
+  current.torrent.files.push({ ...current.torrent.files[0], fileName: "Fonts.7z", media: false, download: false });
+  vi.spyOn(magnetAPI, "getTask").mockResolvedValue({ ...current, completedFiles: ["A.mkv"] });
+  render(<MagnetDetailDialog open taskID="A" onOpenChange={() => {}} />);
+  fireEvent.click(await screen.findByTitle("点击加入下载"));
+  expect(screen.getByRole("button", { name: "更新并补下载" })).toBeTruthy();
+  fireEvent.click(screen.getAllByTitle("点击取消下载")[1]);
+  expect(screen.getByRole("button", { name: "更新" })).toBeTruthy();
+});

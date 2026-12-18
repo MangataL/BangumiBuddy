@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import {
   Loader2,
   Film,
@@ -89,7 +89,7 @@ function TaskDetail({
   const detailController = useRef<AbortController | null>(null);
 
   // 获取任务详情
-  const fetchTaskDetail = async (background = false) => {
+  const fetchTaskDetail = useCallback(async (background = false) => {
     const signal = detailController.current?.signal;
     if (!taskID || !signal || signal.aborted) return;
 
@@ -113,7 +113,7 @@ function TaskDetail({
     } finally {
       if (!signal.aborted) setLoading(false);
     }
-  };
+  }, [taskID, toast, onOpenChange]);
 
   useEffect(() => {
     if (!open || !taskID) return;
@@ -121,7 +121,7 @@ function TaskDetail({
     detailController.current = controller;
     fetchTaskDetail();
     return () => controller.abort();
-  }, [open, taskID]);
+  }, [open, taskID, fetchTaskDetail]);
 
   // 处理文件变更
   const handleFileChange = (
@@ -207,6 +207,11 @@ function TaskDetail({
     }
   };
 
+  const completed = new Set(savedTask?.completedFiles);
+  const supplement =
+    task && canTransfer(task) && savedTask?.completedFiles &&
+    task.torrent.files.some((file) => file.download && !completed.has(file.fileName));
+
   // 处理更新任务
   const handleUpdate = async (continueDownload?: boolean) => {
     if (!taskID || !task) return;
@@ -231,7 +236,9 @@ function TaskDetail({
       });
       toast({
         title: "更新成功",
-        description: continueDownload ? "任务已确认，开始下载" : "任务已更新",
+        description: supplement
+          ? "已提交补下载，完成后将自动转移"
+          : continueDownload ? "任务已确认，开始下载" : "任务已更新",
       });
       onUpdated?.();
       onOpenChange(false);
@@ -328,7 +335,7 @@ function TaskDetail({
     }
 
     return {
-      text: "更新",
+      text: supplement ? "更新并补下载" : "更新",
       action: () => handleUpdate(),
       variant: "default" as const,
     };

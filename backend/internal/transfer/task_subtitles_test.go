@@ -273,3 +273,49 @@ func TestAutomaticMagnetRetrySkipsCurrentFilesAndRestoresMissingTarget(t *testin
 	require.NoError(t, err)
 	require.Equal(t, "video", string(got))
 }
+
+func TestAutoReconcilesCompanionsOfLinkedVideo(t *testing.T) {
+	ctx := t.Context()
+	root, library := t.TempDir(), t.TempDir()
+	src, dst := filepath.Join(root, "01"), filepath.Join(library, "S01E01")
+	require.NoError(t, os.WriteFile(src+".mkv", []byte("video"), 0600))
+	require.NoError(t, os.Link(src+".mkv", dst+".mkv"))
+	for _, ext := range []string{".sc.srt", ".flac"} {
+		require.NoError(t, os.WriteFile(src+ext, []byte(ext), 0600))
+	}
+	ctrl := gomock.NewController(t)
+	records := NewMockTransferFilesRepo(ctrl)
+	records.EXPECT().Get(ctx, GetFileTransferredReq{OriginFile: src + ".mkv"}).Return(FileTransferred{OriginFile: src + ".mkv", NewFile: dst + ".mkv"}, nil).AnyTimes()
+	// 模拟此前忽略缺字体仅入库了原字幕，补字体后应生成子集副本。
+	const script = "[V4+ Styles]\nFormat: Name, Fontname, Bold, Italic\nStyle: Default,多言語テスト 標準,0,0\n[Events]\nFormat: Style, Text\nDialogue: Default,A"
+	require.NoError(t, os.WriteFile(src+".ass", []byte(script), 0600))
+	require.NoError(t, os.Link(src+".ass", dst+".ass"))
+	fonts := ass.NewFontMetaSet("../../pkg/subtitle/ass/testdata", ass.NewMemoryRepository())
+	require.NoError(t, fonts.Init(ctx, false))
+	subsetter := ass.NewSubsetter(fonts, ass.FontSubsetterConfig{GenerateNewFile: true})
+	tr := NewTransfer(Dependency{Config: Config{TransferType: "hardlink", EnableSubtitleSubset: true}, FontOperator: subsetter, TransferFiles: records})
+	meta := Meta{FileName: "01.mkv", FilePath: src + ".mkv"}
+	// 修改集号后补下载，也只同步到原视频路径。
+	other := filepath.Join(library, "S01E02")
+	require.NoError(t, os.WriteFile(other+".mkv", []byte("another episode"), 0600))
+	for _, want := range []reconcileOutcome{reconcileTransferred, reconcileAlreadyUpToDate} {
+		_, _, got, err := tr.reconcileOneMedia(ctx, meta, other, "", 0, true)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		data, err := os.ReadFile(dst + ".subset.ass")
+		require.NoError(t, err)
+		require.Contains(t, string(data), "[Fonts]")
+		for _, ext := range []string{".mkv", ".ass", ".sc.srt", ".flac"} {
+			require.True(t, sameFileOnDisk("hardlink", src+ext, dst+ext), ext)
+		}
+	}
+	data, err := os.ReadFile(other + ".mkv")
+	require.NoError(t, err)
+	require.Equal(t, "another episode", string(data))
+	require.NoFileExists(t, other+".sc.srt")
+	require.NoError(t, os.Remove(dst+".mkv"))
+	require.NoError(t, os.Link(other+".mkv", dst+".mkv"))
+	_, _, _, err = tr.reconcileOneMedia(ctx, meta, dst, "", 0, true)
+	require.ErrorContains(t, err, "占用")
+	require.True(t, sameFileOnDisk("hardlink", other+".mkv", dst+".mkv"))
+}

@@ -210,3 +210,54 @@ func TestGetDownloadStatusesPopulatesPathsFromAPIJSON(t *testing.T) {
 	require.Len(t, statuses, 1)
 	require.Equal(t, "/final", statuses[0].SavePath)
 }
+
+func TestSupplementTorrent(t *testing.T) {
+	for _, tc := range []struct {
+		name, files         string
+		size                int64
+		fail, change, ready bool
+	}{
+		{name: "only enable missing file", files: `[{"index":1,"name":"01.mkv","size":100,"priority":7,"progress":1},{"index":5,"name":"01.ass","size":100,"priority":0},{"index":6,"name":"02.mkv","size":500,"priority":0}]`, size: 200, change: true},
+		{name: "completed in qB", files: `[{"name":"01.mkv","size":4294967296,"priority":1,"progress":1},{"name":"01.ass","size":100,"priority":1,"progress":1},{"name":"skip","size":20,"priority":0}]`, size: 4294967396, ready: true},
+		{name: "completed but skipped", files: `[{"index":5,"name":"01.ass","size":20,"priority":0,"progress":1},{"name":"extra.mkv","size":300,"priority":1,"progress":0.3}]`, size: 320, ready: true, change: true},
+		{name: "missing torrent", files: "[]", fail: true},
+		{name: "renamed file", files: `[{"name":"02.ass"}]`, fail: true},
+		{name: "offline", fail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var changed, resumed atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v2/torrents/tags":
+					fmt.Fprint(w, `["BangumiBuddy"]`)
+				case "/api/v2/torrents/files":
+					if tc.files == "" {
+						http.Error(w, "offline", 503)
+						return
+					}
+					fmt.Fprint(w, tc.files)
+				case "/api/v2/torrents/filePrio":
+					if r.FormValue("id") != "5" || r.FormValue("priority") != "1" {
+						t.Errorf("unexpected selection: %v", r.Form)
+					}
+					changed.Add(1)
+				case "/api/v2/torrents/resume", "/api/v2/torrents/start":
+					resumed.Add(1)
+				case "/api/v2/app/webapiVersion":
+					fmt.Fprint(w, "2.11.0")
+				case "/api/v2/app/version":
+					fmt.Fprint(w, "v5.0.5")
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(server.Close)
+			result, err := NewQBittorrent(Config{Host: server.URL}).SupplementTorrent(t.Context(), "hash", []string{"01.ass"})
+			require.Equal(t, tc.fail, err != nil, "%v", err)
+			require.Equal(t, tc.ready, result.Ready)
+			require.Equal(t, tc.size, result.SelectedSize)
+			require.Equal(t, tc.change, changed.Load() == 1)
+			require.Equal(t, tc.change && !tc.ready, resumed.Load() == 1)
+		})
+	}
+}

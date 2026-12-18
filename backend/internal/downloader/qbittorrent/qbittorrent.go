@@ -123,6 +123,7 @@ func (q *QBittorrent) GetCompletedTorrentFileNames(ctx context.Context, hash str
 	if err != nil {
 		return nil, err
 	}
+
 	var names []string
 	for _, file := range files {
 		if file.Priority == 0 {
@@ -326,4 +327,57 @@ func (q *QBittorrent) ContinueDownload(ctx context.Context, hash string) error {
 		return err
 	}
 	return q.client.ResumeCtx(ctx, []string{hash})
+}
+
+// 补下载只提升新增文件的优先级，不覆盖用户在 qB 中的其他选择。
+func (q *QBittorrent) SupplementTorrent(ctx context.Context, hash string, names []string) (downloader.SupplementResult, error) {
+	files, err := q.torrentFiles(ctx, hash)
+	if err != nil {
+		return downloader.SupplementResult{}, err
+	}
+	if len(files) == 0 {
+		return downloader.SupplementResult{}, fmt.Errorf("下载器中未找到种子或文件清单")
+	}
+	ids, result, err := supplementSelection(files, names)
+	if err != nil {
+		return downloader.SupplementResult{}, err
+	}
+	if len(ids) > 0 {
+		if err := q.client.SetFilePriorityCtx(ctx, hash, strings.Join(ids, "|"), 1); err != nil {
+			return downloader.SupplementResult{}, fmt.Errorf("设置补下载优先级失败: %w", err)
+		}
+	}
+	if !result.Ready {
+		if err := q.ContinueDownload(ctx, hash); err != nil {
+			return downloader.SupplementResult{}, fmt.Errorf("恢复补下载失败: %w", err)
+		}
+	}
+	return result, nil
+}
+
+func supplementSelection(files qbittorrent.TorrentFiles, names []string) ([]string, downloader.SupplementResult, error) {
+	wanted := make(map[string]bool, len(names))
+	for _, name := range names {
+		wanted[name] = true
+	}
+	var ids []string
+	result := downloader.SupplementResult{Ready: true}
+	for _, file := range files {
+		// 进度以 qB 全部已选文件为分母。按文件只计一次，包含在 qB 手动勾选的文件。
+		if file.Priority > 0 || wanted[file.Name] {
+			result.SelectedSize += file.Size
+		}
+		if !wanted[file.Name] {
+			continue
+		}
+		delete(wanted, file.Name)
+		result.Ready = result.Ready && file.Progress >= 1
+		if file.Priority == 0 {
+			ids = append(ids, strconv.Itoa(file.Index))
+		}
+	}
+	if len(wanted) > 0 {
+		return nil, downloader.SupplementResult{}, fmt.Errorf("补下载文件与下载器中的种子清单不匹配")
+	}
+	return ids, result, nil
 }

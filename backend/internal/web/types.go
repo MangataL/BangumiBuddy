@@ -143,6 +143,7 @@ type RecentUpdatedTorrent struct {
 }
 
 type MagnetTask struct {
+	CompletedFiles       []string `json:"completedFiles,omitempty"`
 	magnet.Task          `json:",inline"`
 	DownloadStatus       downloader.TorrentStatus `json:"downloadStatus"`
 	DownloadStatusDetail string                   `json:"downloadStatusDetail"`

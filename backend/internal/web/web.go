@@ -545,6 +545,10 @@ func (w *Web) getMagnetTask(ctx context.Context, task magnet.Task) (MagnetTask, 
 	dt.DownloadStatusDetail = torrent.StatusDetail
 
 	// 如果种子还在下载中，查询下载进度和大小
+	if torrent.Status == downloader.TorrentStatusDownloaded && len(torrent.FileNames) > 0 {
+		dt.Progress = 1
+		return dt, nil
+	}
 	if torrent.Status != downloader.TorrentStatusTransferred && torrent.Status != downloader.TorrentStatusTransferredError {
 		ds, err := w.downloader.GetDownloadStatuses(ctx, []string{torrent.Hash})
 		if err != nil {
@@ -555,6 +559,9 @@ func (w *Web) getMagnetTask(ctx context.Context, task magnet.Task) (MagnetTask, 
 		}
 		dt.DownloadSpeed = ds[0].DownloadSpeed
 		dt.Progress = ds[0].Progress
+		if ds[0].Size > 0 {
+			dt.Torrent.Size = ds[0].Size
+		}
 		dt.DownloadStatus = ds[0].Status
 		dt.DownloadStatusDetail = ds[0].Error
 	}
@@ -580,6 +587,7 @@ func (w *Web) fillLinkFile(ctx context.Context, mt MagnetTask) (MagnetTask, erro
 	}
 
 	// 尚未确认或完成下载的任务仍可编辑文件，两种状态都没有可转移文件。
+	mt.CompletedFiles = torrent.FileNames
 	available, _ := mt.Task.TransferableFiles(torrent)
 	for _, file := range available {
 		mt.TransferableFiles = append(mt.TransferableFiles, file.FileName)

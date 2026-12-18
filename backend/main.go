@@ -29,6 +29,7 @@ import (
 	sqlitedriver "github.com/glebarez/sqlite"
 	"go.uber.org/zap/zapcore"
 	"gorm.io/gorm"
+	"k8s.io/utils/keymutex"
 
 	"github.com/MangataL/BangumiBuddy/internal/auth"
 	"github.com/MangataL/BangumiBuddy/internal/auth/crypto/pbkdf2"
@@ -262,8 +263,11 @@ func main() {
 	conf.RegisterReloadable(viper.ComponentNameDownloader, downloadAdapter)
 
 	bus := &events.Bus{}
+	// 补下载、状态同步和转移按种子串行，避免旧任务回写覆盖新一轮下载。
+	torrentLocks := keymutex.NewHashed(0)
 	downloadManagerConfig := mustLoad(ctx, "get download manager config", conf.GetDownloadManagerConfig)
 	downloadManager := downloader.NewManager(downloader.Dependency{
+		TorrentLocks:    torrentLocks,
 		Downloader:      downloadAdapter,
 		TorrentOperator: torrentOperator,
 		Config:          downloadManagerConfig,
@@ -289,6 +293,7 @@ func main() {
 	conf.RegisterReloadable(viper.ComponentNameDiscovery, discoveryService)
 
 	magnetService := magnet.New(magnet.Dependency{
+		TorrentLocks:      torrentLocks,
 		Downloader:        downloadManager,
 		TorrentOp:         torrentOperator,
 		MetaParser:        metaParser,
@@ -329,6 +334,7 @@ func main() {
 
 	transferConfig := mustLoad(ctx, "get transfer config", conf.GetTransferConfig)
 	transferService := transfer.NewTransfer(transfer.Dependency{
+		TorrentLocks:      torrentLocks,
 		Config:            transferConfig,
 		TorrentOperator:   torrentOperator,
 		Subscriber:        subscriberService,

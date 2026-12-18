@@ -3,6 +3,7 @@ package transfer
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -146,4 +147,20 @@ func (t *Transfer) hasMagnetOwner(ctx context.Context, occupant FileTransferred)
 		}
 	}
 	return false, nil
+}
+
+// 持有目标锁后再次确认归属。缺失的目标可修复，其他任务或用户替换的视频不能覆盖。
+func checkSupplementTarget(meta Meta, record FileTransferred, found bool, dst string) error {
+	if found && (record.SubscriptionID != "" || filepath.Clean(record.NewFile) != dst) {
+		return errors.Errorf("补下载时视频归属已变更: %s", dst)
+	}
+	if _, err := os.Lstat(dst); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if !sameFileOnDisk("hardlink", meta.FilePath, dst) && !sameFileOnDisk("softlink", meta.FilePath, dst) {
+		return errors.Errorf("补下载目标已被其他文件占用: %s", dst)
+	}
+	return nil
 }
