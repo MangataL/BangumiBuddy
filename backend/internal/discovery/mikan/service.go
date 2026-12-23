@@ -1,365 +1,72 @@
 package mikan
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
-	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/PuerkitoBio/goquery"
-	"github.com/hashicorp/golang-lru/v2/expirable"
-	"golang.org/x/sync/singleflight"
-
 	"github.com/MangataL/BangumiBuddy/internal/discovery"
 	"github.com/MangataL/BangumiBuddy/internal/network"
-	"github.com/MangataL/BangumiBuddy/internal/subscriber"
 	"github.com/MangataL/BangumiBuddy/pkg/errs"
-	"github.com/MangataL/BangumiBuddy/pkg/log"
-)
-
-type subscriptionLister interface {
-	List(ctx context.Context, req subscriber.ListBangumiReq) ([]subscriber.Bangumi, error)
-}
-
-type detailScope string
-
-const (
-	initialPage  detailScope = "initial"
-	allResources detailScope = "all"
 )
 
 const (
-	defaultSearchPageSize       = 20
-	maxSearchPageSize           = 100
-	defaultBatchConcurrency     = 6
-	defaultDetailCacheTTL       = 5 * time.Minute
-	defaultDetailCacheSize      = 512
+	defaultBatchConcurrency     = 3
 	maxBatchReleaseGroupEntries = 30
+	site                        = "蜜柑计划"
 )
+
+var numericID = regexp.MustCompile(`^[0-9]+$`)
 
 type Service struct {
-	mu               sync.RWMutex
-	baseURL          string
-	network          network.HTTPClientProvider
-	subscriptions    subscriptionLister
-	detailCache      *expirable.LRU[string, discovery.BangumiDetail]
-	detailRequests   singleflight.Group
-	detailSemaphore  chan struct{}
-	batchConcurrency int
+	mu            sync.RWMutex
+	baseURL       string
+	network       network.HTTPClientProvider
+	subscriptions discovery.SubscriptionLister
+	seasons       *discovery.Cache[[]discovery.BangumiCandidate]
+	searches      *discovery.Cache[discovery.SearchResp]
+	previews      *discovery.Cache[bangumiPage]
+	pages         *discovery.Cache[bangumiPage]
+	tables        *discovery.Cache[discovery.GroupResources]
+	batchSlots    chan struct{}
+	tableSlots    chan struct{}
 }
 
-func New(
-	config discovery.Config,
-	subscriptions subscriptionLister,
-	provider network.HTTPClientProvider,
-) *Service {
+func New(config discovery.Config, subscriptions discovery.SubscriptionLister, provider network.HTTPClientProvider) *Service {
 	return &Service{
-		baseURL:          normalizeBaseURL(config.MikanHost),
-		network:          provider,
-		subscriptions:    subscriptions,
-		detailCache:      expirable.NewLRU[string, discovery.BangumiDetail](defaultDetailCacheSize, nil, defaultDetailCacheTTL),
-		detailSemaphore:  make(chan struct{}, defaultBatchConcurrency),
-		batchConcurrency: defaultBatchConcurrency,
+		baseURL:       normalizeBaseURL(config.MikanHost),
+		network:       provider,
+		subscriptions: subscriptions,
+		seasons:       discovery.NewCache[[]discovery.BangumiCandidate](32, 15*time.Minute),
+		searches:      discovery.NewCache[discovery.SearchResp](32, 3*time.Minute),
+		previews:      discovery.NewCache[bangumiPage](256, 5*time.Minute),
+		pages:         discovery.NewCache[bangumiPage](32, 5*time.Minute),
+		tables:        discovery.NewCache[discovery.GroupResources](128, 5*time.Minute),
+		batchSlots:    make(chan struct{}, defaultBatchConcurrency),
+		tableSlots:    make(chan struct{}, 4),
 	}
 }
 
 func (s *Service) Reload(config interface{}) error {
-	discoveryConfig, ok := config.(*discovery.Config)
+	cfg, ok := config.(*discovery.Config)
 	if !ok {
 		return errs.NewBadRequest("invalid discovery config")
 	}
 	s.mu.Lock()
-	s.baseURL = normalizeBaseURL(discoveryConfig.MikanHost)
-	s.mu.Unlock()
-	s.detailCache.Purge()
+	defer s.mu.Unlock()
+	s.baseURL = normalizeBaseURL(cfg.MikanHost)
+	s.seasons.Purge()
+	s.searches.Purge()
+	s.previews.Purge()
+	s.pages.Purge()
+	s.tables.Purge()
 	return nil
-}
-
-func (s *Service) ListBangumis(
-	ctx context.Context,
-	req discovery.ListBangumiReq,
-) ([]discovery.BangumiCandidate, error) {
-	if req.Year == 0 || req.Season == "" {
-		return nil, errs.NewBadRequest("年份和季度不能为空")
-	}
-	baseURL := s.currentBaseURL()
-	body, err := s.get(ctx, baseURL, "/Home/BangumiCoverFlowByDayOfWeek", url.Values{
-		"year":      {fmt.Sprintf("%d", req.Year)},
-		"seasonStr": {seasonLabel(req.Season)},
-	})
-	if err != nil {
-		return nil, err
-	}
-	defer body.Close()
-	return parseSeasonDocument(body, baseURL)
-}
-
-func (s *Service) Search(ctx context.Context, req discovery.SearchReq) (discovery.SearchResp, error) {
-	if strings.TrimSpace(req.Query) == "" {
-		return discovery.SearchResp{}, errs.NewBadRequest("搜索关键词不能为空")
-	}
-	baseURL := s.currentBaseURL()
-	body, err := s.get(ctx, baseURL, "/Home/Search", url.Values{"searchstr": {req.Query}})
-	if err != nil {
-		return discovery.SearchResp{}, err
-	}
-	defer body.Close()
-	resp, err := parseSearchDocument(body, baseURL)
-	if err != nil {
-		return discovery.SearchResp{}, err
-	}
-	resp.Bangumis = s.enrichSearchBangumiMetadata(ctx, baseURL, resp.Bangumis)
-	page, pageSize := normalizeSearchPage(req.Page, req.PageSize)
-	resp.BangumiTotal = len(resp.Bangumis)
-	resp.ResourceTotal = len(resp.Resources)
-	resp.ResourcePage = page
-	resp.ResourcePageSize = pageSize
-	resp.Resources = paginate(resp.Resources, page, pageSize)
-	return resp, nil
-}
-
-func (s *Service) enrichSearchBangumiMetadata(
-	ctx context.Context,
-	baseURL string,
-	bangumis []discovery.BangumiCandidate,
-) []discovery.BangumiCandidate {
-	if len(bangumis) == 0 {
-		return bangumis
-	}
-
-	enriched := append([]discovery.BangumiCandidate(nil), bangumis...)
-	jobs := make(chan int)
-	workerCount := s.batchConcurrency
-	if workerCount < 1 {
-		workerCount = 1
-	}
-	if workerCount > len(enriched) {
-		workerCount = len(enriched)
-	}
-
-	var workers sync.WaitGroup
-	workers.Add(workerCount)
-	for range workerCount {
-		go func() {
-			defer workers.Done()
-			for index := range jobs {
-				detail, loadErr := s.getCachedBangumiDetail(
-					ctx,
-					baseURL,
-					enriched[index].MikanBangumiID,
-					initialPage,
-				)
-				if loadErr != nil {
-					continue
-				}
-				enriched[index].AirStartDate = detail.AirStartDate
-				if enriched[index].PosterURL == "" {
-					enriched[index].PosterURL = detail.PosterURL
-				}
-			}
-		}()
-	}
-	for index := range enriched {
-		jobs <- index
-	}
-	close(jobs)
-	workers.Wait()
-	return enriched
-}
-
-func (s *Service) BatchReleaseGroups(
-	ctx context.Context,
-	req discovery.BatchReleaseGroupsReq,
-) (discovery.BatchReleaseGroupsResp, error) {
-	ids, err := normalizeBatchBangumiIDs(req.BangumiIDs)
-	if err != nil {
-		return discovery.BatchReleaseGroupsResp{}, err
-	}
-
-	subscriptions, err := s.subscriptions.List(ctx, subscriber.ListBangumiReq{})
-	if err != nil {
-		return discovery.BatchReleaseGroupsResp{}, err
-	}
-	subscriptionIndex := newSubscriptionIndex(subscriptions)
-
-	type batchResult struct {
-		summary *discovery.ReleaseGroupSummary
-		failure *discovery.ReleaseGroupSummaryFailure
-	}
-	results := make([]batchResult, len(ids))
-	jobs := make(chan int)
-	workerCount := s.batchConcurrency
-	if workerCount < 1 {
-		workerCount = 1
-	}
-	if workerCount > len(ids) {
-		workerCount = len(ids)
-	}
-
-	baseURL := s.currentBaseURL()
-	var workers sync.WaitGroup
-	workers.Add(workerCount)
-	for range workerCount {
-		go func() {
-			defer workers.Done()
-			for index := range jobs {
-				id := ids[index]
-				detail, loadErr := s.getCachedBangumiDetail(ctx, baseURL, id, initialPage)
-				if loadErr != nil {
-					results[index].failure = &discovery.ReleaseGroupSummaryFailure{
-						MikanBangumiID: id,
-						Message:        loadErr.Error(),
-					}
-					continue
-				}
-				groups := subscriptionIndex.enrichReleaseGroups(id, detail.ReleaseGroups)
-				results[index].summary = &discovery.ReleaseGroupSummary{
-					MikanBangumiID: id,
-					ReleaseGroups:  groups,
-				}
-			}
-		}()
-	}
-	for index := range ids {
-		jobs <- index
-	}
-	close(jobs)
-	workers.Wait()
-
-	resp := discovery.BatchReleaseGroupsResp{
-		Items:    make([]discovery.ReleaseGroupSummary, 0, len(ids)),
-		Failures: make([]discovery.ReleaseGroupSummaryFailure, 0),
-	}
-	for _, result := range results {
-		if result.summary != nil {
-			resp.Items = append(resp.Items, *result.summary)
-		}
-		if result.failure != nil {
-			resp.Failures = append(resp.Failures, *result.failure)
-		}
-	}
-	return resp, nil
-}
-
-func (s *Service) GetBangumiDetail(ctx context.Context, id string) (discovery.BangumiDetail, error) {
-	if strings.TrimSpace(id) == "" {
-		return discovery.BangumiDetail{}, errs.NewBadRequest("蜜柑番剧ID不能为空")
-	}
-	baseURL := s.currentBaseURL()
-	detail, err := s.getCachedBangumiDetail(ctx, baseURL, id, allResources)
-	if err != nil {
-		return discovery.BangumiDetail{}, err
-	}
-	return s.enrichWithSubscriptions(ctx, detail)
-}
-
-func (s *Service) fetchBangumiDetail(
-	ctx context.Context,
-	baseURL string,
-	id string,
-	scope detailScope,
-) (discovery.BangumiDetail, error) {
-	body, err := s.get(ctx, baseURL, "/Home/Bangumi/"+id, nil)
-	if err != nil {
-		return discovery.BangumiDetail{}, err
-	}
-	defer body.Close()
-	if scope == initialPage {
-		return parseDetailDocument(body, id, baseURL)
-	}
-	doc, err := goquery.NewDocumentFromReader(body)
-	if err != nil {
-		return discovery.BangumiDetail{}, err
-	}
-	links := doc.Find(".js-expand-episode")
-	for i := range links.Length() {
-		if err := s.expandEpisodeTable(ctx, baseURL, id, links.Eq(i)); err != nil {
-			return discovery.BangumiDetail{}, err
-		}
-	}
-	return detailFromDocument(doc, id, baseURL), nil
-}
-
-func (s *Service) getCachedBangumiDetail(
-	ctx context.Context,
-	baseURL string,
-	id string,
-	scope detailScope,
-) (discovery.BangumiDetail, error) {
-	cacheKey := string(scope) + "\x00" + baseURL + "\x00" + id
-	if detail, ok := s.detailCache.Get(cacheKey); ok {
-		return detail, nil
-	}
-
-	value, err, _ := s.detailRequests.Do(cacheKey, func() (any, error) {
-		if detail, ok := s.detailCache.Get(cacheKey); ok {
-			return detail, nil
-		}
-		select {
-		case s.detailSemaphore <- struct{}{}:
-			defer func() { <-s.detailSemaphore }()
-		case <-ctx.Done():
-			return discovery.BangumiDetail{}, ctx.Err()
-		}
-		detail, fetchErr := s.fetchBangumiDetail(ctx, baseURL, id, scope)
-		if fetchErr != nil {
-			return discovery.BangumiDetail{}, fetchErr
-		}
-		s.detailCache.Add(cacheKey, detail)
-		return detail, nil
-	})
-	if err != nil {
-		return discovery.BangumiDetail{}, err
-	}
-	detail, ok := value.(discovery.BangumiDetail)
-	if !ok {
-		return discovery.BangumiDetail{}, fmt.Errorf("invalid cached bangumi detail")
-	}
-	return detail, nil
-}
-
-func (s *Service) BuildCandidateRSS(req discovery.CandidateRSSReq) (string, error) {
-	bangumiID := strings.TrimSpace(req.MikanBangumiID)
-	subgroupID := strings.TrimSpace(req.MikanSubgroupID)
-	if bangumiID == "" || subgroupID == "" {
-		return "", errs.NewBadRequest("蜜柑番剧ID和发布组ID不能为空")
-	}
-	return buildRSSLink(s.currentBaseURL(), bangumiID, subgroupID), nil
-}
-
-func (s *Service) get(ctx context.Context, baseURL, path string, query url.Values) (io.ReadCloser, error) {
-	reqURL, err := s.buildURL(baseURL, path, query)
-	if err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := s.httpClient().Do(req)
-	if err != nil {
-		log.Warnf(ctx, "fetch mikan page failed: %v", err)
-		return nil, errs.NewBadRequest("蜜柑计划暂时不可用，请稍后重试")
-	}
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		log.Warnf(ctx, "fetch mikan page returned status %d, location: %s", resp.StatusCode, resp.Header.Get("Location"))
-		_ = resp.Body.Close()
-		return nil, errs.NewBadRequest("蜜柑计划暂时不可用，请稍后重试")
-	}
-	return resp.Body, nil
-}
-
-var defaultHTTPClient = &http.Client{Timeout: 10 * time.Second}
-
-func (s *Service) httpClient() *http.Client {
-	if s.network == nil {
-		return defaultHTTPClient
-	}
-	return s.network.HTTPClient(10 * time.Second)
 }
 
 func (s *Service) currentBaseURL() string {
@@ -368,61 +75,124 @@ func (s *Service) currentBaseURL() string {
 	return s.baseURL
 }
 
-func (s *Service) buildURL(baseURL, path string, query url.Values) (string, error) {
-	base, err := url.Parse(baseURL)
+func (s *Service) ListBangumis(ctx context.Context, req discovery.ListBangumiReq) ([]discovery.BangumiCandidate, error) {
+	if req.Year <= 0 || req.Season == "" {
+		return nil, errs.NewBadRequest("年份和季度不能为空")
+	}
+	base := s.currentBaseURL()
+	query := url.Values{"year": {fmt.Sprint(req.Year)}, "seasonStr": {seasonLabel(req.Season)}}
+	items, err := s.seasons.Load(ctx, base+"?"+query.Encode(), req.Refresh, func(ctx context.Context) ([]discovery.BangumiCandidate, error) {
+		return network.ReadPage(ctx, s.network, site, base, "/Home/BangumiCoverFlowByDayOfWeek", query, func(body io.Reader) ([]discovery.BangumiCandidate, error) {
+			return parseSeasonDocument(body, base)
+		})
+	})
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	ref := &url.URL{Path: path, RawQuery: query.Encode()}
-	return base.ResolveReference(ref).String(), nil
-}
-
-func (s *Service) enrichWithSubscriptions(
-	ctx context.Context,
-	detail discovery.BangumiDetail,
-) (discovery.BangumiDetail, error) {
-	if len(detail.ReleaseGroups) == 0 {
-		return detail, nil
-	}
-	subscriptions, err := s.subscriptions.List(ctx, subscriber.ListBangumiReq{})
+	index, err := discovery.LoadSubscriptions(ctx, s.subscriptions, normalizeRSSKey)
 	if err != nil {
-		return discovery.BangumiDetail{}, err
+		return nil, err
 	}
-	subscriptionIndex := newSubscriptionIndex(subscriptions)
-	detail.ReleaseGroups = subscriptionIndex.enrichReleaseGroups(
-		detail.MikanBangumiID,
-		detail.ReleaseGroups,
-	)
-	return detail, nil
+	return index.EnrichCandidates(items), nil
 }
 
-func normalizeSearchPage(page, pageSize int) (int, int) {
-	if page < 1 {
-		page = 1
+func (s *Service) Search(ctx context.Context, req discovery.SearchReq) (discovery.SearchResp, error) {
+	q := strings.TrimSpace(req.Query)
+	if q == "" {
+		return discovery.SearchResp{}, errs.NewBadRequest("搜索关键词不能为空")
 	}
-	if pageSize < 1 {
-		pageSize = defaultSearchPageSize
+	base := s.currentBaseURL()
+	result, err := s.searches.Load(ctx, base+"\x00"+q, req.Refresh, func(ctx context.Context) (discovery.SearchResp, error) {
+		return network.ReadPage(ctx, s.network, site, base, "/Home/Search", url.Values{"searchstr": {q}}, func(body io.Reader) (discovery.SearchResp, error) {
+			return parseSearchDocument(body, base)
+		})
+	})
+	if err != nil {
+		return discovery.SearchResp{}, err
 	}
-	if pageSize > maxSearchPageSize {
-		pageSize = maxSearchPageSize
+	index, err := discovery.LoadSubscriptions(ctx, s.subscriptions, normalizeRSSKey)
+	if err != nil {
+		return discovery.SearchResp{}, err
 	}
-	return page, pageSize
+	result.Bangumis = index.EnrichCandidates(result.Bangumis)
+	// Only fill missing metadata if the user has already visited this anime.
+	for i := range result.Bangumis {
+		item := &result.Bangumis[i]
+		if page, ok := s.cachedPage(base, item.MikanBangumiID); ok {
+			item.AirStartDate = cmp.Or(item.AirStartDate, page.detail.AirStartDate)
+			item.PosterURL = cmp.Or(item.PosterURL, page.detail.PosterURL)
+		}
+	}
+	return result.Paginated(req), nil
 }
 
-func paginate[T any](items []T, page, pageSize int) []T {
-	if len(items) == 0 {
-		return []T{}
+func (s *Service) BatchReleaseGroups(ctx context.Context, req discovery.BatchReleaseGroupsReq) (discovery.BatchReleaseGroupsResp, error) {
+	ids, err := normalizeBatchBangumiIDs(req.BangumiIDs)
+	if err != nil {
+		return discovery.BatchReleaseGroupsResp{}, err
 	}
-	maxPage := (len(items)-1)/pageSize + 1
-	if page > maxPage {
-		return []T{}
+	index, err := discovery.LoadSubscriptions(ctx, s.subscriptions, normalizeRSSKey)
+	if err != nil {
+		return discovery.BatchReleaseGroupsResp{}, err
 	}
-	start := (page - 1) * pageSize
-	end := start + pageSize
-	if end > len(items) {
-		end = len(items)
+
+	base := s.currentBaseURL()
+	results := make([]discovery.ReleaseGroupSummary, len(ids))
+	failures := make([]error, len(ids))
+	var workers sync.WaitGroup
+	for i, id := range ids {
+		if ctx.Err() != nil {
+			break
+		}
+		workers.Go(func() {
+			// Queue only batch work. A clicked title can always start its own
+			// request or join an already running fetch for that title.
+			select {
+			case s.batchSlots <- struct{}{}:
+				defer func() { <-s.batchSlots }()
+			case <-ctx.Done():
+				return
+			}
+			page, err := s.page(ctx, base, id, true)
+			if err != nil {
+				failures[i] = err
+				return
+			}
+			results[i] = discovery.ReleaseGroupSummary{
+				MikanBangumiID: id,
+				ReleaseGroups:  index.EnrichReleaseGroups(id, page.detail.ReleaseGroups),
+			}
+		})
 	}
-	return items[start:end]
+	workers.Wait()
+	if err := ctx.Err(); err != nil {
+		return discovery.BatchReleaseGroupsResp{}, err
+	}
+	resp := discovery.BatchReleaseGroupsResp{
+		Items:    make([]discovery.ReleaseGroupSummary, 0, len(ids)),
+		Failures: []discovery.ReleaseGroupSummaryFailure{},
+	}
+	for i, failure := range failures {
+		if failure != nil {
+			resp.Failures = append(resp.Failures, discovery.ReleaseGroupSummaryFailure{MikanBangumiID: ids[i], Message: failure.Error()})
+		} else {
+			resp.Items = append(resp.Items, results[i])
+		}
+	}
+	return resp, nil
+}
+
+func (s *Service) BuildRSSLink(bangumiID, subgroupID string) (string, error) {
+	bangumiID = strings.TrimSpace(bangumiID)
+	subgroupID = strings.TrimSpace(subgroupID)
+	if !numericID.MatchString(bangumiID) || !numericID.MatchString(subgroupID) {
+		return "", errs.NewBadRequest("蜜柑番剧和字幕组 ID 必须是数字")
+	}
+	return buildRSSLink(s.currentBaseURL(), bangumiID, subgroupID), nil
+}
+
+func (s *Service) BuildCandidateRSS(req discovery.CandidateRSSReq) (string, error) {
+	return s.BuildRSSLink(req.MikanBangumiID, req.MikanSubgroupID)
 }
 
 func normalizeBatchBangumiIDs(ids []string) ([]string, error) {
@@ -436,8 +206,8 @@ func normalizeBatchBangumiIDs(ids []string) ([]string, error) {
 	result := make([]string, 0, len(ids))
 	for _, value := range ids {
 		id := strings.TrimSpace(value)
-		if id == "" {
-			return nil, errs.NewBadRequest("蜜柑番剧ID不能为空")
+		if !numericID.MatchString(id) {
+			return nil, errs.NewBadRequest("蜜柑番剧 ID 必须是数字")
 		}
 		if seen[id] {
 			continue

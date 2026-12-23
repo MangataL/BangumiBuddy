@@ -78,6 +78,7 @@ export interface BangumiBase {
 
 // RSS匹配项（与后端types.go中的RSSMatch结构保持一致）
 export interface RSSMatch {
+  title?: string;
   guid: string;
   match: boolean;
   processed: boolean;
@@ -246,12 +247,11 @@ export const subscriptionAPI = {
   },
 
   // 预览RSS匹配
-  previewRSSMatch: async (data: {
-    rssLink: string;
-    includeRegs: string[];
-    excludeRegs: string[];
-  }): Promise<RSSMatch[]> => {
-    return http.post("/bangumis/rss_match/preview", data);
+  previewRSSMatch: async (
+    data: { rssLink: string; includeRegs: string[]; excludeRegs: string[] },
+    signal?: AbortSignal
+  ): Promise<RSSMatch[]> => {
+    return http.post("/bangumis/rss_match/preview", data, { signal });
   },
 
   // 标记RSS记录的处理状态

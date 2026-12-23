@@ -126,6 +126,15 @@ func TestRepository_List(t *testing.T) {
 		SubscriptionID: "sub1", Name: "番剧1", Season: 1, Active: true,
 		ReleaseGroup: "ANi", Priority: 10,
 	}}, summaries)
+
+	discovery, err := repo.List(ctx, subscriber.ListBangumiReq{
+		SubscriptionIDs: []string{"sub1"}, DiscoveryOnly: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []subscriber.Bangumi{{
+		SubscriptionID: "sub1", RSSLink: "https://example.com/rss1",
+		ReleaseGroup: "ANi", Priority: 10,
+	}}, discovery)
 }
 
 func TestRepository_UpdateEpisodeTotalNum(t *testing.T) {

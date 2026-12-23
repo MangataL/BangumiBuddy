@@ -1,15 +1,15 @@
-import { useCallback, useRef, useState } from "react";
+import { useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 
 import {
   DISCOVERY_SEARCH_PAGE_SIZE,
   discoveryAPI,
-  SearchDiscoveryResp,
+  type DiscoverySource,
+  type SearchDiscoveryResp,
 } from "@/api/discovery";
-import { extractErrorMessage } from "@/utils/error";
+import { useCatalogQuery } from "./use-catalog-query";
 
-export type DiscoverySearchState = SearchDiscoveryResp;
-
-const emptySearchState: DiscoverySearchState = {
+const emptySearch: SearchDiscoveryResp = {
   bangumis: [],
   resources: [],
   bangumiTotal: 0,
@@ -18,82 +18,56 @@ const emptySearchState: DiscoverySearchState = {
   resourcePageSize: DISCOVERY_SEARCH_PAGE_SIZE,
 };
 
-export function useDiscoverySearch() {
+export function useDiscoverySearch(source: DiscoverySource) {
+  const client = useQueryClient();
   const [query, setQuery] = useState("");
   const [submittedQuery, setSubmittedQuery] = useState("");
-  const [data, setData] = useState<DiscoverySearchState>(emptySearchState);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
-  const requestIDRef = useRef(0);
-
-  const runSearch = useCallback(
-    async (value: string, page = 1) => {
-      const normalizedQuery = value.trim();
-      if (!normalizedQuery) {
-        requestIDRef.current += 1;
-        setSubmittedQuery("");
-        setData(emptySearchState);
-        setError("");
-        setLoading(false);
-        return;
+  const [page, setPage] = useState(1);
+  const searchKey = ["discovery", source, "search", submittedQuery];
+  const result = useCatalogQuery(
+    [...searchKey, page],
+    Boolean(submittedQuery),
+    async (signal, refresh) => {
+      const data = await discoveryAPI.search(
+        source,
+        { q: submittedQuery, page, refresh },
+        signal
+      );
+      // Page boundaries can shift when a new release arrives.
+      if (refresh && !signal.aborted) {
+        client.removeQueries({ queryKey: searchKey, type: "inactive" });
       }
-
-      const requestID = requestIDRef.current + 1;
-      requestIDRef.current = requestID;
-      const isNewQuery = normalizedQuery !== submittedQuery;
-      setSubmittedQuery(normalizedQuery);
-      setLoading(true);
-      setError("");
-      if (isNewQuery) {
-        setData(emptySearchState);
-      }
-      try {
-        const resp = await discoveryAPI.search(
-          normalizedQuery,
-          page,
-          DISCOVERY_SEARCH_PAGE_SIZE
-        );
-        if (requestID !== requestIDRef.current) return;
-        setData((current) => ({
-          bangumis: page === 1 ? resp.bangumis : current.bangumis,
-          resources: resp.resources,
-          bangumiTotal: resp.bangumiTotal,
-          resourceTotal: resp.resourceTotal,
-          resourcePage: resp.resourcePage,
-          resourcePageSize: resp.resourcePageSize,
-        }));
-      } catch (searchError) {
-        if (requestID !== requestIDRef.current) return;
-        setError(extractErrorMessage(searchError));
-      } finally {
-        if (requestID === requestIDRef.current) {
-          setLoading(false);
-        }
-      }
+      return data;
     },
-    [submittedQuery]
+    (key) => key[1] === source && key[3] === submittedQuery
   );
 
-  const submit = useCallback(() => runSearch(query, 1), [query, runSearch]);
-
-  const clear = useCallback(() => {
-    requestIDRef.current += 1;
-    setQuery("");
-    setSubmittedQuery("");
-    setData(emptySearchState);
-    setError("");
-    setLoading(false);
-  }, []);
-
   return {
+    ...result,
     query,
     setQuery,
     submittedQuery,
-    data,
-    loading,
-    error,
-    submit,
-    searchPage: (page: number) => runSearch(submittedQuery, page),
-    clear,
+    data: result.data ?? emptySearch,
+    hasResponse: result.data !== undefined,
+    submit: () => {
+      const value = query.trim();
+      if (value && value === submittedQuery && page === 1) {
+        void result.refresh();
+        return;
+      }
+      setSubmittedQuery(value);
+      setPage(1);
+    },
+    setPage,
+    findByName: (name: string) => {
+      setQuery(name);
+      setSubmittedQuery(name.trim());
+      setPage(1);
+    },
+    clear: () => {
+      setQuery("");
+      setSubmittedQuery("");
+      setPage(1);
+    },
   };
 }

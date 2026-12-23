@@ -1,15 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import type {
-  BangumiCandidate,
-  ReleaseGroupSummary,
-} from "@/api/discovery";
+import type { BangumiCandidate } from "@/api/discovery";
 
 import {
   filterScheduleBangumis,
   getCurrentSeason,
   groupBangumisByWeekday,
   isMovieBangumi,
+  matchSeasonBangumis,
   weekdayOptions,
 } from "./discovery-options";
 
@@ -19,27 +17,12 @@ function candidate(
   releaseGroupsKnownEmpty = false
 ): BangumiCandidate {
   return {
-    mikanBangumiID: id,
+    bangumiID: id,
     name: `番剧 ${id}`,
     posterURL: "",
     weekday,
     airStartDate: "",
     releaseGroupsKnownEmpty,
-  };
-}
-
-function summary(
-  id: string,
-  releaseGroupCount: number,
-  subscribedReleaseGroupCount = 0
-): ReleaseGroupSummary {
-  return {
-    mikanBangumiID: id,
-    releaseGroups: Array.from({ length: releaseGroupCount }, (_, index) => ({
-      mikanSubgroupID: `${id}-${index}`,
-      name: `字幕组 ${index}`,
-      subscribed: index < subscribedReleaseGroupCount,
-    })),
   };
 }
 
@@ -57,11 +40,13 @@ describe("discovery view model", () => {
       candidate("2", 5),
       candidate("3", 0),
       candidate("movie", 7),
+      candidate("other", 8),
     ]);
 
-    expect(groups[5].map((item) => item.mikanBangumiID)).toEqual(["1", "2"]);
-    expect(groups[0].map((item) => item.mikanBangumiID)).toEqual(["3"]);
-    expect(groups[7].map((item) => item.mikanBangumiID)).toEqual(["movie"]);
+    expect(groups[5].map((item) => item.bangumiID)).toEqual(["1", "2"]);
+    expect(groups[0].map((item) => item.bangumiID)).toEqual(["3"]);
+    expect(groups[7].map((item) => item.bangumiID)).toEqual(["movie"]);
+    expect(groups[8].map((item) => item.bangumiID)).toEqual(["other"]);
     expect(weekdayOptions.some((item) => item.value === 7)).toBe(false);
   });
 
@@ -74,22 +59,20 @@ describe("discovery view model", () => {
     const items = [
       candidate("none", 1, true),
       candidate("available", 1),
-      candidate("subscribed", 1),
+      { ...candidate("subscribed", 1), subscribedGroupCount: 1 },
     ];
-    const summaries = {
-      available: summary("available", 3),
-      subscribed: summary("subscribed", 4, 1),
-    };
 
     expect(
-      filterScheduleBangumis(items, summaries, "available").map(
-        (item) => item.mikanBangumiID
-      )
+      filterScheduleBangumis(items, "available").map((item) => item.bangumiID)
     ).toEqual(["available", "subscribed"]);
     expect(
-      filterScheduleBangumis(items, summaries, "subscribed").map(
-        (item) => item.mikanBangumiID
-      )
+      filterScheduleBangumis(items, "subscribed").map((item) => item.bangumiID)
     ).toEqual(["subscribed"]);
+  });
+
+  it("在当前季度中忽略大小写、全角和空格匹配番名", () => {
+    const items = [{ ...candidate("fx", 4), name: "ＦＸ战士 久留美" }];
+    expect(matchSeasonBangumis(items, "fx 战士")).toEqual(items);
+    expect(matchSeasonBangumis(items, " ")).toEqual([]);
   });
 });

@@ -4,12 +4,11 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+
+	"github.com/MangataL/BangumiBuddy/internal/discovery"
 )
 
-type rssKey struct {
-	BangumiID  string
-	SubgroupID string
-}
+type rssKey = discovery.RSSKey
 
 func buildRSSLink(baseURL, bangumiID, subgroupID string) string {
 	return fmt.Sprintf("%s/RSS/Bangumi?bangumiId=%s&subgroupid=%s", strings.TrimRight(baseURL, "/"), bangumiID, subgroupID)
@@ -17,7 +16,7 @@ func buildRSSLink(baseURL, bangumiID, subgroupID string) string {
 
 func normalizeRSSKey(link string) (rssKey, bool) {
 	u, err := url.Parse(link)
-	if err != nil {
+	if err != nil || !strings.EqualFold(u.Path, "/RSS/Bangumi") {
 		return rssKey{}, false
 	}
 

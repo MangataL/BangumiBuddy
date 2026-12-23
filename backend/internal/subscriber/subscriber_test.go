@@ -171,6 +171,33 @@ func TestSubscriber_OnSubscriptionFileProcessed(t *testing.T) {
 	}
 }
 
+func TestSubscriber_FilterOnTitleAndDeduplicateOnID(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	rec := NewMockRSSRecordRepository(ctrl)
+	dl := downloader.NewMockInterface(ctrl)
+	parser := NewMockRSSParser(ctrl)
+	s := &Subscriber{rssRecord: rec, downloader: dl, rssParser: parser, events: &events.Bus{}}
+	b := &Bangumi{SubscriptionID: "s", IncludeRegs: []string{"1080p"}}
+	item := RSSItem{GUID: "rel_a", Title: "01 1080p", InfoHash: "abcdef0123456789abcdef0123456789abcdef01", TorrentLink: "https://anibt.net/api/torrent/rel_a.torrent"}
+	parser.EXPECT().Parse(gomock.Any(), "rss").Return(RSS{Items: []RSSItem{item}}, nil)
+	preview, err := s.PreviewRSSMatch(t.Context(), PreviewRSSMatchReq{RSSLink: "rss", IncludeRegs: b.IncludeRegs})
+	require.NoError(t, err)
+	require.Len(t, preview, 1)
+	require.True(t, preview[0].Match)
+	require.Equal(t, item.Title, preview[0].Title)
+	require.Equal(t, item.GUID, preview[0].GUID)
+	rec.EXPECT().IsProcessed(gomock.Any(), "s", "rel_a").Return(false, nil)
+	dl.EXPECT().Download(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req downloader.DownloadReq) error {
+		require.Equal(t, item.InfoHash, req.Hash)
+		require.Equal(t, item.Title, req.RSSGUID)
+		return nil
+	})
+	rec.EXPECT().MarkProcessed(gomock.Any(), "s", "rel_a").Return(nil)
+	require.NoError(t, s.processRSSItem(t.Context(), b, item))
+	item.Title = "01 720p"
+	require.NoError(t, s.processRSSItem(t.Context(), b, item))
+}
+
 func TestSubscriber_HandleBangumiSubscriptionPassesRSSPublishedAt(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()

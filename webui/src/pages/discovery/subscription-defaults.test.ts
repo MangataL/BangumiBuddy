@@ -6,7 +6,7 @@ import { getDefaultSubscriptionPriority } from "./subscription-defaults";
 
 function group(previousMaxPriority?: number): ReleaseGroupCandidate {
   return {
-    mikanSubgroupID: "10",
+    groupID: "10",
     name: "测试字幕组",
     subscribed: false,
     previousMaxPriority,

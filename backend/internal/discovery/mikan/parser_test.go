@@ -37,6 +37,7 @@ func TestParseSearchDocument(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got.Bangumis, 1)
 	assert.Equal(t, "681", got.Bangumis[0].MikanBangumiID)
+	assert.Equal(t, discovery.WeekdayOther, got.Bangumis[0].Weekday)
 	assert.Equal(t, "哆啦A梦", got.Bangumis[0].Name)
 	assert.Equal(t, "https://mikanime.tv/images/dora.jpg", got.Bangumis[0].PosterURL)
 	require.Len(t, got.Resources, 1)
@@ -44,6 +45,21 @@ func TestParseSearchDocument(t *testing.T) {
 	assert.Equal(t, "magnet:?xt=urn:btih:abc", got.Resources[0].MagnetLink)
 	assert.Equal(t, "1.4GB", got.Resources[0].Size)
 	assert.Equal(t, downloader.DownloadTypeMovie, got.Resources[0].SuggestedDownloadType)
+}
+
+func TestScheduleDayOnlyComesFromItsOwnSection(t *testing.T) {
+	got, err := parseSeasonDocument(strings.NewReader(`
+		<div class="sk-bangumi" data-dayofweek="0"><li><a href="/Home/Bangumi/1">周日播出</a></li></div>
+		<div class="sk-bangumi"><div class="row">星期二</div><li><a href="/Home/Bangumi/2">周二播出</a></li></div>
+		<div class="sk-bangumi"><li><a href="/Home/Bangumi/3">星期一的故事</a></li></div>
+		<div class="sk-bangumi" data-dayofweek="99"><li><a href="/Home/Bangumi/4">待定</a></li></div>
+	`), defaultTestBaseURL)
+	require.NoError(t, err)
+	require.Len(t, got, 4)
+	assert.Equal(t, time.Sunday, got[0].Weekday)
+	assert.Equal(t, time.Tuesday, got[1].Weekday)
+	assert.Equal(t, discovery.WeekdayOther, got[2].Weekday)
+	assert.Equal(t, discovery.WeekdayOther, got[3].Weekday)
 }
 
 func TestParseWeekdayReportsMatch(t *testing.T) {

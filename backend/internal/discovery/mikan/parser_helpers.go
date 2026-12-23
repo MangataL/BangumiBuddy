@@ -95,15 +95,6 @@ func pickImageURL(sel *goquery.Selection) string {
 	return ""
 }
 
-func detectWeekday(sel *goquery.Selection) (time.Weekday, bool) {
-	for node := sel; node.Length() > 0; node = node.Parent() {
-		if weekday, ok := parseWeekday(node.Text()); ok {
-			return weekday, true
-		}
-	}
-	return time.Sunday, false
-}
-
 func parseWeekday(text string) (time.Weekday, bool) {
 	switch {
 	case strings.Contains(text, "星期日"):

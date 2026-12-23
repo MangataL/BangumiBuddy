@@ -66,47 +66,48 @@
 /* Discovery poster shelf */
 .discovery-poster__image {
   transform: scale(1);
-  will-change: transform;
+}
+
+.discovery-poster__action {
+  opacity: 0.92;
+  transition: opacity 160ms ease, transform 160ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .discovery-poster:hover .discovery-poster__image {
-    transform: scale(1.05);
-  }
-}
-
-.discovery-poster-enter {
-  --poster-index: 0;
-  opacity: 0;
-  transform: translateY(8px);
-  animation: discovery-poster-enter 240ms cubic-bezier(0.23, 1, 0.32, 1) forwards;
-  animation-delay: calc(min(var(--poster-index), 10) * 24ms);
-}
-
-@keyframes discovery-poster-enter {
-  from {
+  .discovery-poster__action {
     opacity: 0;
-    transform: translateY(8px);
+    transform: translateY(4px) scale(0.96);
   }
 
-  to {
+  .discovery-poster:hover .discovery-poster__action,
+  .discovery-poster:focus-within .discovery-poster__action {
     opacity: 1;
-    transform: translateY(0);
+    transform: translateY(0) scale(1);
+  }
+
+  .discovery-poster:hover .discovery-poster__image {
+    transform: scale(1.035);
+  }
+
+  .discovery-group:hover .discovery-group__name {
+    @apply text-sky-700 dark:text-sky-300;
+  }
+
+  .discovery-group:hover .discovery-group__chevron {
+    transform: translateX(2px);
+    opacity: 1;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .discovery-poster-enter {
-    opacity: 1;
-    transform: none;
-    animation: none;
-  }
-
-  .discovery-poster__image {
+  .discovery-poster__image,
+  .discovery-poster__action,
+  .discovery-group__chevron {
     transition: none !important;
   }
 
-  .discovery-poster:hover .discovery-poster__image {
+  .discovery-poster:hover .discovery-poster__image,
+  .discovery-group:hover .discovery-group__chevron {
     transform: none;
   }
 }

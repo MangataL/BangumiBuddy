@@ -17,7 +17,7 @@ var (
 	subgroupIDPattern = regexp.MustCompile(`(?i)(?:subgroupid|subgroup_id|subgroup)=(\d+)`)
 	sizePattern       = regexp.MustCompile(`(?i)\d+(?:\.\d+)?\s*(?:GB|MB|GiB|MiB)`)
 	dateTimePattern   = regexp.MustCompile(`\d{4}/\d{1,2}/\d{1,2}(?:\s+\d{1,2}:\d{2})?`)
-	releaseGroupPat   = regexp.MustCompile(`^\[([^\]]+)\]`)
+	releaseGroupPat   = regexp.MustCompile(`^[\[【]([^\]】]+)[\]】]`)
 	cssURLPattern     = regexp.MustCompile(`url\(['"]?([^'")]+)['"]?\)`)
 )
 
@@ -79,9 +79,7 @@ func parseBangumiCandidates(doc *goquery.Document, baseURL string) []discovery.B
 			MikanBangumiID: id,
 			Name:           cleanText(pickBangumiName(sel)),
 			PosterURL:      absoluteMikanURL(pickImageURL(sel), baseURL),
-		}
-		if weekday, ok := detectWeekday(sel); ok {
-			candidate.Weekday = weekday
+			Weekday:        parseMikanDayOfWeek(sel.Closest(".sk-bangumi,[data-dayofweek]")),
 		}
 		candidates = append(candidates, candidate)
 	})
@@ -166,7 +164,7 @@ func parseResourceCandidates(doc *goquery.Document) []discovery.ResourceCandidat
 			Size:                  firstMatch(sizePattern, container.Text()),
 			PublishedAt:           parseTimePtr(firstMatch(dateTimePattern, container.Text())),
 			ReleaseGroup:          parseReleaseGroup(title),
-			SuggestedDownloadType: suggestDownloadType(title),
+			SuggestedDownloadType: discovery.SuggestDownloadType(title),
 		})
 	})
 	return resources
@@ -175,14 +173,16 @@ func parseResourceCandidates(doc *goquery.Document) []discovery.ResourceCandidat
 func parseMikanDayOfWeek(sel *goquery.Selection) time.Weekday {
 	if raw, ok := sel.Attr("data-dayofweek"); ok {
 		parsed, err := strconv.Atoi(strings.TrimSpace(raw))
-		if err == nil && parsed >= 0 {
+		if err == nil && parsed >= 0 && parsed <= int(discovery.WeekdayOther) {
 			return time.Weekday(parsed)
 		}
 	}
-	if weekday, ok := detectWeekday(sel); ok {
+	// Only the schedule header describes the day. A title or an adjacent
+	// section can also contain a weekday, and search pages often have none.
+	if weekday, ok := parseWeekday(sel.Find(".row").First().Text()); ok {
 		return weekday
 	}
-	return time.Sunday
+	return discovery.WeekdayOther
 }
 
 func parseReleaseGroups(doc *goquery.Document) []discovery.ReleaseGroupCandidate {

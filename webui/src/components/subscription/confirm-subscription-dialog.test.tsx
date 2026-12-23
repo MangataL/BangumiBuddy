@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { useState } from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import {
   act,
@@ -101,6 +102,29 @@ function openConfirmation(result = rss) {
     />
   );
 }
+
+it("首次进入过滤规则才读取预览，按标题展示，重新切换页签不重复请求", async () => {
+  vi.mocked(subscriptionAPI.previewRSSMatch).mockResolvedValue([
+    { guid: "rel_a", title: "测试番剧 01 1080p", match: true, processed: false, publishedAt: "2026-10-12" },
+  ]);
+  openConfirmation();
+  expect(subscriptionAPI.previewRSSMatch).not.toHaveBeenCalled();
+  const activate = (name: string) =>
+    fireEvent.mouseDown(screen.getByRole("tab", { name }), { button: 0 });
+  activate("过滤规则");
+  expect(await screen.findByText("测试番剧 01 1080p")).toBeTruthy();
+  expect(screen.queryByText("rel_a")).toBeNull();
+  activate("基础信息");
+  activate("过滤规则");
+  expect(subscriptionAPI.previewRSSMatch).toHaveBeenCalledTimes(1);
+  const field = screen.getByPlaceholderText("添加包含匹配条件");
+  input(field, "1080p");
+  await act(async () => fireEvent.keyDown(field, { key: "Enter" }));
+  expect(subscriptionAPI.previewRSSMatch).toHaveBeenCalledTimes(2);
+  expect(subscriptionAPI.previewRSSMatch).toHaveBeenLastCalledWith(
+    expect.objectContaining({ includeRegs: ["1080p"] }), expect.any(AbortSignal)
+  );
+});
 
 it("保留推荐季，切季后使用该季海报，并且仅提交最终的订阅字段", async () => {
   openConfirmation();
@@ -268,28 +292,27 @@ it("RSS 入口每次打开都使用本次解析的季；关闭后迟到的解析
 it("发现入口使用字幕组的解析结果和原有优先级", async () => {
   vi.spyOn(discoveryAPI, "listBangumis").mockResolvedValue([
     {
-      mikanBangumiID: "10",
+      bangumiID: "10",
       name: "发现番剧",
       weekday: new Date().getDay(),
       posterURL: "",
       airStartDate: "",
     },
   ]);
-  vi.spyOn(discoveryAPI, "batchReleaseGroups").mockResolvedValue({
-    items: [
+  const preview = vi.spyOn(discoveryAPI, "getPreview").mockResolvedValue({
+    name: "发现番剧",
+    posterURL: "",
+    airStartDate: "",
+    episodeTotalText: "",
+    overview: "",
+    releaseGroups: [
       {
-        mikanBangumiID: "10",
-        releaseGroups: [
-          {
-            mikanSubgroupID: "20",
-            name: "字幕组 A",
-            subscribed: false,
-            previousMaxPriority: 9,
-          },
-        ],
+        groupID: "20",
+        name: "字幕组 A",
+        subscribed: false,
+        previousMaxPriority: 9,
       },
     ],
-    failures: [],
   });
   vi.spyOn(discoveryAPI, "parseCandidateRSS").mockResolvedValue({
     ...rss,
@@ -299,13 +322,15 @@ it("发现入口使用字幕组的解析结果和原有优先级", async () => {
     recommendationDate: undefined,
   });
   render(
-    <MemoryRouter>
-      <DiscoveryPage />
-    </MemoryRouter>
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter>
+        <DiscoveryPage />
+      </MemoryRouter>
+    </QueryClientProvider>
   );
-  fireEvent.click(
-    await screen.findByRole("button", { name: "为 发现番剧 选择字幕组" })
-  );
+  const open = await screen.findByRole("button", { name: "为 发现番剧 选择字幕组" });
+  expect(preview).not.toHaveBeenCalled();
+  fireEvent.click(open);
   fireEvent.click(
     await screen.findByRole("button", { name: "订阅字幕组 字幕组 A" })
   );

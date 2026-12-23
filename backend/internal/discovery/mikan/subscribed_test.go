@@ -58,7 +58,7 @@ func TestApplySubscribedStateMatchesByNormalizedRSSKey(t *testing.T) {
 		},
 	}
 
-	got := newSubscriptionIndex(subscriptions).enrichReleaseGroups("681", groups)
+	got := discovery.NewSubscriptionIndex(subscriptions, normalizeRSSKey).EnrichReleaseGroups("681", groups)
 
 	assert.True(t, got[0].Subscribed)
 	assert.Equal(t, "sub-1", got[0].SubscriptionID)
@@ -77,7 +77,7 @@ func TestApplySubscribedStateIgnoresRSSHost(t *testing.T) {
 		},
 	}
 
-	got := newSubscriptionIndex(subscriptions).enrichReleaseGroups("681", groups)
+	got := discovery.NewSubscriptionIndex(subscriptions, normalizeRSSKey).EnrichReleaseGroups("681", groups)
 
 	require.Len(t, got, 1)
 	assert.True(t, got[0].Subscribed)
@@ -85,7 +85,7 @@ func TestApplySubscribedStateIgnoresRSSHost(t *testing.T) {
 }
 
 func TestSubscriptionIndexEnrichesMultipleBangumis(t *testing.T) {
-	index := newSubscriptionIndex([]subscriber.Bangumi{
+	index := discovery.NewSubscriptionIndex([]subscriber.Bangumi{
 		{
 			SubscriptionID: "sub-681",
 			RSSLink:        "https://mikanani.me/RSS/Bangumi?bangumiId=681&subgroupid=370",
@@ -96,13 +96,13 @@ func TestSubscriptionIndexEnrichesMultipleBangumis(t *testing.T) {
 			RSSLink:        "https://mikanani.me/RSS/Bangumi?bangumiId=682&subgroupid=370",
 			Priority:       8,
 		},
-	})
+	}, normalizeRSSKey)
 	groups := []discovery.ReleaseGroupCandidate{
 		{MikanSubgroupID: "370", Name: "LoliHouse"},
 	}
 
-	first := index.enrichReleaseGroups("681", groups)
-	second := index.enrichReleaseGroups("682", groups)
+	first := index.EnrichReleaseGroups("681", groups)
+	second := index.EnrichReleaseGroups("682", groups)
 
 	require.Len(t, first, 1)
 	require.Len(t, second, 1)
@@ -113,13 +113,13 @@ func TestSubscriptionIndexEnrichesMultipleBangumis(t *testing.T) {
 }
 
 func TestSubscriptionIndexFallsBackToNormalizedGroupNameForPriority(t *testing.T) {
-	index := newSubscriptionIndex([]subscriber.Bangumi{{
+	index := discovery.NewSubscriptionIndex([]subscriber.Bangumi{{
 		RSSLink:      "https://mikanani.me/RSS/Bangumi?bangumiId=681&subgroupid=370",
 		ReleaseGroup: "【Loli House】",
 		Priority:     9,
-	}})
+	}}, normalizeRSSKey)
 
-	got := index.enrichReleaseGroups("682", []discovery.ReleaseGroupCandidate{{
+	got := index.EnrichReleaseGroups("682", []discovery.ReleaseGroupCandidate{{
 		MikanSubgroupID: "999",
 		Name:            "LoliHouse",
 	}})

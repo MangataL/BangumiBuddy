@@ -1,123 +1,164 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 
 import {
   discoveryAPI,
-  ReleaseGroupCandidate,
-  ResourceCandidate,
-  Season,
+  discoverySources,
+  isDiscoverySource,
+  type BangumiCandidate,
+  type DiscoverySource,
+  type ReleaseGroupCandidate,
+  type ResourceCandidate,
 } from "@/api/discovery";
-import magnetAPI, {
-  DownloadType,
-  DownloadTypeSet,
-} from "@/api/magnet";
+import magnetAPI, { DownloadTypeSet, type DownloadType } from "@/api/magnet";
 import type { ParseRSSResponse } from "@/api/subscription";
 import { ConfirmSubscriptionDialog } from "@/components/subscription/confirm-subscription-dialog";
 import { useToast } from "@/hooks/useToast";
 import { extractErrorMessage } from "@/utils/error";
 
-import { BangumiInspector } from "@/pages/discovery/components/bangumi-inspector";
-import { DiscoverySearchWorkspace } from "@/pages/discovery/components/discovery-search-workspace";
+import { BangumiInspector } from "./components/bangumi-inspector";
+import { DiscoverySearchWorkspace } from "./components/discovery-search-workspace";
+import { SourceAlternative } from "./components/discovery-state-views";
 import { DiscoveryToolbar } from "./components/discovery-toolbar";
 import { ManualTMDBParseDialog } from "./components/manual-tmdb-parse-dialog";
 import { ResourceConfirmDialog } from "./components/resource-confirm-dialog";
 import { ScheduleWorkspace } from "./components/schedule-workspace";
+import { matchSeasonBangumis } from "./discovery-options";
 import { useBangumiDetail } from "./hooks/use-bangumi-detail";
 import { useDiscoverySearch } from "./hooks/use-discovery-search";
 import { useSeasonDiscovery } from "./hooks/use-season-discovery";
-import { resolveDiscoveryBangumiName, isTMDBMatchFailure } from "./parse-fallback";
+import {
+  isTMDBMatchFailure,
+  resolveDiscoveryBangumiName,
+} from "./parse-fallback";
 import { getDefaultSubscriptionPriority } from "./subscription-defaults";
 
 interface ManualParseContext {
-  bangumiID: string;
   group: ReleaseGroupCandidate;
   errorMessage: string;
   suggestedName: string;
 }
 
+const sourceKey = "discovery.source";
+const subscriptionQueries = {
+  queryKey: ["discovery"],
+  predicate: ({ queryKey }: { queryKey: readonly unknown[] }) =>
+    queryKey[2] !== "resources",
+};
+
 export default function DiscoveryPage() {
   const navigate = useNavigate();
   const { toast } = useToast();
-  const seasonDiscovery = useSeasonDiscovery();
-  const search = useDiscoverySearch();
-  const detail = useBangumiDetail();
-  const [parseRSSResponse, setParseRSSResponse] =
-    useState<ParseRSSResponse>();
-  const [defaultSubscriptionPriority, setDefaultSubscriptionPriority] =
-    useState(1);
+  const client = useQueryClient();
+  const [source, setSource] = useState<DiscoverySource>(() => {
+    const saved = localStorage.getItem(sourceKey);
+    return isDiscoverySource(saved) ? saved : discoverySources[0].id;
+  });
+  const search = useDiscoverySearch(source);
+  const searchMode = Boolean(search.submittedQuery);
+  const schedule = useSeasonDiscovery(source, !searchMode);
+  const [selection, setSelection] = useState<{
+    item: BangumiCandidate;
+    showOverview: boolean;
+  }>();
+  const detail = useBangumiDetail(source, selection?.item.bangumiID);
+  const [confirmation, setConfirmation] = useState<{
+    response: ParseRSSResponse;
+    priority: number;
+  }>();
   const [resource, setResource] = useState<ResourceCandidate>();
   const [resourceSubmitting, setResourceSubmitting] = useState(false);
   const [downloadType, setDownloadType] = useState<DownloadType>(
     DownloadTypeSet.TV
   );
   const [manualParse, setManualParse] = useState<ManualParseContext>();
-  const [manualParseSubmitting, setManualParseSubmitting] = useState(false);
-  const [selectedIsMovie, setSelectedIsMovie] = useState(false);
-  const candidateRequestIDRef = useRef(0);
-  const pendingSubscriptionBangumiIDRef = useRef<string | undefined>(
-    undefined
-  );
-  const searchMode = Boolean(search.submittedQuery);
+  const [parsingGroupID, setParsingGroupID] = useState<string>();
+  const parseController = useRef<AbortController | null>(null);
 
-  const invalidateCandidateRequest = () => {
-    candidateRequestIDRef.current += 1;
+  useEffect(() => {
+    return () => {
+      parseController.current?.abort();
+      // Subscriptions can change on the management page. Revalidate their
+      // badges on return without fetching anything as the user leaves.
+      void client.invalidateQueries({
+        ...subscriptionQueries,
+        refetchType: "none",
+      });
+    };
+  }, [client]);
+
+  const cancelParse = () => {
+    parseController.current?.abort();
+    parseController.current = null;
+    setParsingGroupID(undefined);
+    setManualParse(undefined);
+  };
+
+  const closeDetail = () => {
+    cancelParse();
+    setSelection(undefined);
   };
 
   const parseCandidate = async (
-    bangumiID: string,
     group: ReleaseGroupCandidate,
     tmdbID?: number
   ) => {
-    const requestID = candidateRequestIDRef.current + 1;
-    candidateRequestIDRef.current = requestID;
-    pendingSubscriptionBangumiIDRef.current = undefined;
+    if (!selection) return;
+    const { bangumiID } = selection.item;
+    parseController.current?.abort();
+    const controller = new AbortController();
+    parseController.current = controller;
+    setParsingGroupID(group.groupID);
     try {
-      const response = await discoveryAPI.parseCandidateRSS({
-        mikanBangumiID: bangumiID,
-        mikanSubgroupID: group.mikanSubgroupID,
-        tmdbID,
+      const response = await discoveryAPI.parseCandidateRSS(
+        source,
+        bangumiID,
+        group.groupID,
+        controller.signal,
+        tmdbID
+      );
+      if (controller.signal.aborted) return;
+      setConfirmation({
+        // A release title can credit a collaborator instead of the selected group.
+        response: {
+          ...response,
+          releaseGroup: group.name || response.releaseGroup,
+        },
+        priority: getDefaultSubscriptionPriority(group),
       });
-      if (requestID !== candidateRequestIDRef.current) return;
-      pendingSubscriptionBangumiIDRef.current = bangumiID;
-      setDefaultSubscriptionPriority(getDefaultSubscriptionPriority(group));
-      setParseRSSResponse(response);
       setManualParse(undefined);
     } catch (error) {
-      if (requestID !== candidateRequestIDRef.current) return;
+      if (controller.signal.aborted) return;
       const errorMessage = extractErrorMessage(error);
       if (tmdbID || !isTMDBMatchFailure(errorMessage)) {
-        showError(toast, "字幕组解析失败", error);
+        toast({
+          title: "字幕组解析失败",
+          description: errorMessage,
+          variant: "destructive",
+        });
         return;
       }
       setManualParse({
-        bangumiID,
         group,
         errorMessage,
-        suggestedName: resolveDiscoveryBangumiName({
-          bangumiID,
-          detail: detail.detail,
-          bangumis: seasonDiscovery.bangumis,
-          searchBangumis: search.data.bangumis,
-          errorMessage,
-        }),
+        suggestedName: resolveDiscoveryBangumiName(
+          detail.data?.name,
+          selection.item.name,
+          errorMessage
+        ),
       });
-    }
-  };
-
-  const retryParseWithTMDB = async (tmdbID: number) => {
-    if (!manualParse || manualParseSubmitting) return;
-    setManualParseSubmitting(true);
-    try {
-      await parseCandidate(manualParse.bangumiID, manualParse.group, tmdbID);
     } finally {
-      setManualParseSubmitting(false);
+      if (parseController.current === controller) {
+        parseController.current = null;
+        setParsingGroupID(undefined);
+      }
     }
   };
 
-  const openResourceDialog = (nextResource: ResourceCandidate) => {
-    setDownloadType(nextResource.suggestedDownloadType);
-    setResource(nextResource);
-    setResourceSubmitting(false);
+  const openResourceDialog = (next: ResourceCandidate) => {
+    setDownloadType(next.suggestedDownloadType);
+    setResource(next);
   };
 
   const addResource = async () => {
@@ -128,141 +169,117 @@ export default function DiscoveryPage() {
       setResource(undefined);
       navigate(`/download?taskID=${task.taskID}`);
     } catch (error) {
-      showError(toast, "创建下载任务失败", error);
+      toast({
+        title: "创建下载任务失败",
+        description: extractErrorMessage(error),
+        variant: "destructive",
+      });
     } finally {
       setResourceSubmitting(false);
     }
   };
 
-  const setYear = (year: number) => {
-    invalidateCandidateRequest();
-    detail.close();
-    search.clear();
-    seasonDiscovery.setYear(year);
+  const openDetail = (item: BangumiCandidate, showOverview = false) => {
+    cancelParse();
+    setSelection({ item, showOverview });
   };
 
-  const setSeason = (season: Season) => {
-    invalidateCandidateRequest();
-    detail.close();
-    search.clear();
-    seasonDiscovery.setSeason(season);
+  const changeSource = (next: DiscoverySource) => {
+    if (source === next) return;
+    closeDetail();
+    search.setPage(1);
+    setSource(next);
+    localStorage.setItem(sourceKey, next);
   };
 
-  const submitSearch = () => {
-    invalidateCandidateRequest();
-    detail.close();
-    void search.submit();
-  };
-
-  const browseMovies = () => {
-    invalidateCandidateRequest();
-    detail.close();
-    seasonDiscovery.setActiveWeekday(7);
-  };
-
-  const closeSearch = () => {
-    invalidateCandidateRequest();
-    detail.close();
-    search.clear();
-  };
-
-  const refreshCurrent = () => {
-    if (searchMode) {
-      void search.searchPage(search.data.resourcePage);
-      return;
-    }
-    void seasonDiscovery.refresh();
-  };
-
-  const handleSubscribed = () => {
-    const targetID =
-      pendingSubscriptionBangumiIDRef.current ?? detail.selectedID;
-    pendingSubscriptionBangumiIDRef.current = undefined;
-    if (!targetID) return;
-    if (detail.selectedID === targetID) {
-      void detail.open(targetID);
-    }
-    void seasonDiscovery.refreshReleaseGroups(targetID);
-  };
-
-  const openDetail = (id: string, isMovie: boolean) => {
-    invalidateCandidateRequest();
-    setSelectedIsMovie(isMovie);
-    void detail.open(id);
-  };
-
-  const changeActiveWeekday = (weekday: number) => {
-    invalidateCandidateRequest();
-    detail.close();
-    seasonDiscovery.setActiveWeekday(weekday);
-  };
+  const current = searchMode ? search : schedule;
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-3 overflow-hidden sm:gap-5">
+    <div className="flex h-full min-h-0 flex-col gap-3 overflow-hidden sm:gap-4">
       <DiscoveryToolbar
-        year={seasonDiscovery.year}
-        season={seasonDiscovery.season}
+        source={source}
+        year={schedule.year}
+        season={schedule.season}
         query={search.query}
-        loading={searchMode ? search.loading : seasonDiscovery.loading}
-        onYearChange={setYear}
-        onSeasonChange={setSeason}
+        loading={current.loading}
+        onSourceChange={changeSource}
+        onYearChange={(year) => {
+          search.clear();
+          schedule.setYear(year);
+        }}
+        onSeasonChange={(season) => {
+          search.clear();
+          schedule.setSeason(season);
+        }}
         onQueryChange={search.setQuery}
-        onSearch={submitSearch}
-        onRefresh={refreshCurrent}
+        onSearch={search.submit}
+        onClear={search.clear}
+        onRefresh={current.refresh}
       />
+
+      {current.loading && (
+        <SourceAlternative
+          key={`${source}-${search.submittedQuery}-${schedule.year}-${schedule.season}`}
+          source={source}
+          waiting
+          onSwitch={changeSource}
+        />
+      )}
 
       {searchMode ? (
         <DiscoverySearchWorkspace
+          key={`${source}-${search.submittedQuery}`}
           query={search.submittedQuery}
           data={search.data}
+          localMatches={
+            search.hasResponse
+              ? []
+              : matchSeasonBangumis(schedule.bangumis, search.submittedQuery)
+          }
           loading={search.loading}
           error={search.error}
-          onClear={closeSearch}
-          onRetry={() => void search.searchPage(search.data.resourcePage)}
-          onPageChange={(page) => void search.searchPage(page)}
+          onClear={search.clear}
+          onRetry={search.refresh}
+          onPageChange={search.setPage}
           onOpenDetail={openDetail}
           onAddResource={openResourceDialog}
         />
       ) : (
         <ScheduleWorkspace
-          bangumis={seasonDiscovery.bangumis}
-          activeBangumis={seasonDiscovery.activeBangumis}
-          activeWeekday={seasonDiscovery.activeWeekday}
-          currentWeekday={seasonDiscovery.currentWeekday}
-          loading={seasonDiscovery.loading}
-          error={seasonDiscovery.error}
-          summaries={seasonDiscovery.summaries}
-          summaryLoadingIDs={seasonDiscovery.summaryLoadingIDs}
-          summaryErrors={seasonDiscovery.summaryErrors}
-          onActiveWeekdayChange={changeActiveWeekday}
-          onBrowseMovies={browseMovies}
-          onRetry={() => void seasonDiscovery.refresh()}
+          key={`${source}-${schedule.year}-${schedule.season}`}
+          bangumis={schedule.bangumis}
+          activeWeekday={schedule.activeWeekday}
+          currentWeekday={schedule.currentWeekday}
+          loading={schedule.loading}
+          error={schedule.error}
+          onActiveWeekdayChange={schedule.setActiveWeekday}
+          onRetry={schedule.refresh}
           onOpenDetail={openDetail}
-          onEnsureSummary={(id) =>
-            void seasonDiscovery.retryReleaseGroups(id)
-          }
-          onAddGroup={parseCandidate}
-          onViewSubscription={(id) => navigate(`/?subscriptionID=${id}`)}
         />
       )}
 
-      <BangumiInspector
-        open={Boolean(detail.selectedID)}
-        detail={detail.detail}
-        loading={detail.loading}
-        error={detail.error}
-        isMovie={selectedIsMovie}
-        onOpenChange={(open) => {
-          if (!open) {
-            invalidateCandidateRequest();
-            detail.close();
+      {selection && (
+        <BangumiInspector
+          key={selection.item.bangumiID}
+          source={source}
+          item={selection.item}
+          showOverview={selection.showOverview}
+          detail={detail.data}
+          error={detail.error}
+          parsingGroupID={parsingGroupID}
+          onClose={closeDetail}
+          onSearchElsewhere={(next) => {
+            changeSource(next);
+            search.findByName(selection.item.name);
+          }}
+          onRetry={() => void detail.refetch()}
+          onAddGroup={parseCandidate}
+          onViewSubscription={(id) =>
+            navigate(`/?subscriptionID=${encodeURIComponent(id)}`)
           }
-        }}
-        onRetry={() => void detail.retry()}
-        onAddGroup={parseCandidate}
-        onViewSubscription={(id) => navigate(`/?subscriptionID=${id}`)}
-        onAddResource={openResourceDialog}
-      />
+          onAddResource={openResourceDialog}
+        />
+      )}
 
       <ResourceConfirmDialog
         resource={resource}
@@ -280,34 +297,24 @@ export default function DiscoveryPage() {
         errorMessage={manualParse?.errorMessage ?? ""}
         suggestedName={manualParse?.suggestedName ?? ""}
         releaseGroupName={manualParse?.group.name ?? ""}
-        submitting={manualParseSubmitting}
-        onOpenChange={(open) => {
-          if (!open && !manualParseSubmitting) setManualParse(undefined);
-        }}
-        onConfirm={(tmdbID) => void retryParseWithTMDB(tmdbID)}
+        submitting={Boolean(parsingGroupID)}
+        onOpenChange={(open) => !open && cancelParse()}
+        onConfirm={(tmdbID) =>
+          manualParse && void parseCandidate(manualParse.group, tmdbID)
+        }
       />
 
-      {parseRSSResponse && (
+      {confirmation && (
         <ConfirmSubscriptionDialog
-          key={parseRSSResponse.rssLink}
-          parseRSSRsp={parseRSSResponse}
-          defaultPriority={defaultSubscriptionPriority}
-          onClose={() => setParseRSSResponse(undefined)}
-          onSubscribed={handleSubscribed}
+          key={confirmation.response.rssLink}
+          parseRSSRsp={confirmation.response}
+          defaultPriority={confirmation.priority}
+          onClose={() => setConfirmation(undefined)}
+          onSubscribed={() =>
+            void client.invalidateQueries(subscriptionQueries)
+          }
         />
       )}
     </div>
   );
-}
-
-function showError(
-  toast: ReturnType<typeof useToast>["toast"],
-  title: string,
-  error: unknown
-) {
-  toast({
-    title,
-    description: extractErrorMessage(error),
-    variant: "destructive",
-  });
 }

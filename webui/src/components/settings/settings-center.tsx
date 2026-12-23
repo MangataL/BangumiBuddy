@@ -963,6 +963,7 @@ export default function SettingsCenter() {
           if (!validateMikanHost(discoveryConfig.mikanHost)) return;
           if (!validateNetworkConfig()) return;
           await configAPI.setDiscoveryConfig(discoveryConfig);
+          queryClient.removeQueries({ queryKey: ["discovery", "mikan"] });
           await configAPI.setNetworkConfig(networkConfig);
           const newDiscoveryConfig = await configAPI.getDiscoveryConfig();
           const newNetworkConfig = await configAPI.getNetworkConfig();
@@ -1588,7 +1589,7 @@ export default function SettingsCenter() {
                   <div className="space-y-1">
                     <Label htmlFor="proxy-enabled">启用代理</Label>
                     <p className="text-sm text-muted-foreground">
-                      开启后，后台访问蜜柑、TMDB 和 Telegram 通知时会使用代理。
+                      开启后，后台访问蜜柑、AniBT、TMDB 和 Telegram 通知时会使用代理。
                     </p>
                   </div>
                   <Switch
