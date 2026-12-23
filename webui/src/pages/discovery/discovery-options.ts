@@ -1,14 +1,6 @@
-import type {
-  BangumiCandidate,
-  ReleaseGroupSummary,
-  Season,
-} from "@/api/discovery";
+import type { BangumiCandidate, Season } from "@/api/discovery";
 import { SeasonSet } from "@/api/discovery";
 
-import {
-  getSubscribedReleaseGroupCount,
-  hasLoadedNoReleaseGroups,
-} from "./release-group-state";
 import type { WeekdayOption } from "./weekday-schedule";
 
 export const seasonOptions: { value: Season; label: string }[] = [
@@ -46,7 +38,7 @@ export function groupBangumisByWeekday(
   bangumis: BangumiCandidate[]
 ): Record<number, BangumiCandidate[]> {
   return bangumis.reduce<Record<number, BangumiCandidate[]>>((groups, item) => {
-    const weekday = item.weekday ?? 0;
+    const weekday = item.weekday ?? 8;
     groups[weekday] = groups[weekday] ?? [];
     groups[weekday].push(item);
     return groups;
@@ -55,30 +47,40 @@ export function groupBangumisByWeekday(
 
 export function filterScheduleBangumis(
   bangumis: BangumiCandidate[],
-  summaries: Record<string, ReleaseGroupSummary>,
   filter: ScheduleFilter
 ): BangumiCandidate[] {
   if (filter === "available") {
-    return bangumis.filter((item) => {
-      const summary = summaries[item.mikanBangumiID];
-      return !hasLoadedNoReleaseGroups(item, summary);
-    });
+    return bangumis.filter((item) => !item.releaseGroupsKnownEmpty);
   }
   if (filter === "subscribed") {
-    return bangumis.filter(
-      (item) =>
-        getSubscribedReleaseGroupCount(summaries[item.mikanBangumiID]) > 0
-    );
+    return bangumis.filter((item) => (item.subscribedGroupCount ?? 0) > 0);
   }
   return bangumis;
 }
 
+export function matchSeasonBangumis(
+  bangumis: BangumiCandidate[],
+  query: string
+) {
+  const normalize = (value: string) =>
+    value.normalize("NFKC").toLowerCase().replace(/\s+/g, "");
+  const term = normalize(query);
+  return term
+    ? bangumis.filter((item) => normalize(item.name).includes(term))
+    : [];
+}
+
 export function formatWeekdayLabel(value: number) {
-  return weekdayOptions.find((weekday) => weekday.value === value)?.label ?? "放送日未知";
+  if (value === 8) return "其他";
+  return (
+    weekdayOptions.find((weekday) => weekday.value === value)?.label ??
+    "放送日未知"
+  );
 }
 
 export function formatDate(value?: string) {
   if (!value) return "";
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value.replaceAll("-", "/");
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
   return date.toLocaleDateString("zh-CN", {

@@ -34,6 +34,8 @@ import (
 	"github.com/MangataL/BangumiBuddy/internal/auth"
 	"github.com/MangataL/BangumiBuddy/internal/auth/crypto/pbkdf2"
 	"github.com/MangataL/BangumiBuddy/internal/auth/token/jwt"
+	"github.com/MangataL/BangumiBuddy/internal/discovery"
+	discoveryanibt "github.com/MangataL/BangumiBuddy/internal/discovery/anibt"
 	discoverymikan "github.com/MangataL/BangumiBuddy/internal/discovery/mikan"
 	"github.com/MangataL/BangumiBuddy/internal/downloader"
 	downloadadapter "github.com/MangataL/BangumiBuddy/internal/downloader/adapter"
@@ -52,6 +54,8 @@ import (
 	scraperepo "github.com/MangataL/BangumiBuddy/internal/scrape/repository"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
 	subscriberrepo "github.com/MangataL/BangumiBuddy/internal/subscriber/repository"
+	"github.com/MangataL/BangumiBuddy/internal/subscriber/rss"
+	"github.com/MangataL/BangumiBuddy/internal/subscriber/rss/anibt"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber/rss/mikan"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber/washer"
 	"github.com/MangataL/BangumiBuddy/internal/transfer"
@@ -154,11 +158,9 @@ func registerRoutes(r *gin.Engine, router *ginrouter.Router) {
 	apisRouter.POST("/bangumis/wash", router.WashBangumis)
 
 	// 注册发现相关路由
-	apisRouter.GET("/discovery/mikan/bangumis", router.ListDiscoveryBangumis)
-	apisRouter.GET("/discovery/mikan/search", router.SearchDiscovery)
+	router.RegisterCatalogs(apisRouter.Group("/discovery"))
 	apisRouter.POST("/discovery/mikan/bangumis/release-groups/batch", router.BatchDiscoveryReleaseGroups)
 	apisRouter.GET("/discovery/mikan/bangumis/:id", router.GetDiscoveryBangumi)
-	apisRouter.POST("/discovery/mikan/rss/parse", router.ParseDiscoveryCandidateRSS)
 
 	// 注册torrent相关路由
 	apisRouter.DELETE("/torrents/:hash", router.DeleteTorrent)
@@ -248,7 +250,10 @@ func main() {
 	})
 	conf.RegisterReloadable(viper.ComponentNameNetwork, networkManager)
 
-	rssParser := mikan.NewParser(bfParser, networkManager)
+	rssParser := rss.NewRouter(
+		mikan.NewParser(bfParser, networkManager),
+		anibt.Parser{Network: networkManager},
+	)
 	tmdbConfig := mustLoad(ctx, "get tmdb config", conf.GetTMDBConfig)
 	metaParser := tmdb.NewParser(tmdbConfig, networkManager)
 	conf.RegisterReloadable(viper.ComponentNameTMDB, metaParser)
@@ -371,7 +376,11 @@ func main() {
 		Upgrade:          upgrades,
 		ConfigRepo:       conf,
 		Subscriber:       subscriberService,
-		Discovery:        discoveryService,
+		Discovery: discoveryService,
+		Catalogs: map[string]discovery.Catalog{
+			"mikan": discoveryService,
+			"anibt": discoveryanibt.New(subscriberService, networkManager),
+		},
 		Web:              webService,
 		Magnet:           magnetService,
 		Parser:           metaParser,

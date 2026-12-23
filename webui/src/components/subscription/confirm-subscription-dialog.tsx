@@ -146,21 +146,24 @@ export function ConfirmSubscriptionDialog({
   const [previewMatches, setPreviewMatches] = useState<RSSMatch[]>([]);
   const [isPreviewLoading, setIsPreviewLoading] = useState(false);
 
-  const previewRequest = useRef(0);
+  const [previewRequested, setPreviewRequested] = useState(false);
+  const previewRequest = useRef<AbortController | null>(null);
   const { rssLink, includeRegs, excludeRegs } = subscription;
   const handlePreview = useCallback(async () => {
     if (!rssLink) return;
-    const request = ++previewRequest.current;
+    previewRequest.current?.abort();
+    const request = new AbortController();
+    previewRequest.current = request;
     setIsPreviewLoading(true);
     try {
-      const matches = await subscriptionAPI.previewRSSMatch({
-        rssLink,
-        includeRegs,
-        excludeRegs,
-      });
-      if (request === previewRequest.current) setPreviewMatches(matches);
+      const matches = await subscriptionAPI.previewRSSMatch(
+        { rssLink, includeRegs, excludeRegs },
+        request.signal
+      );
+      if (!request.signal.aborted) setPreviewMatches(matches);
     } catch (error) {
-      if (request === previewRequest.current) {
+      if (!request.signal.aborted) {
+        setPreviewMatches([]);
         toast({
           title: "预览失败",
           description: extractErrorMessage(error),
@@ -168,17 +171,15 @@ export function ConfirmSubscriptionDialog({
         });
       }
     } finally {
-      if (request === previewRequest.current) setIsPreviewLoading(false);
+      if (!request.signal.aborted) setIsPreviewLoading(false);
     }
   }, [rssLink, includeRegs, excludeRegs, toast]);
 
   useEffect(() => {
-    const timer = setTimeout(handlePreview, 500);
-    return () => {
-      clearTimeout(timer);
-      previewRequest.current++;
-    };
-  }, [handlePreview]);
+    if (!previewRequested) return;
+    void handlePreview();
+    return () => previewRequest.current?.abort();
+  }, [handlePreview, previewRequested]);
 
   const handleSubscribe = async () => {
     const { airWeekday } = subscription;
@@ -310,7 +311,7 @@ export function ConfirmSubscriptionDialog({
             className="w-full"
             onValueChange={(val) => {
               if (val === "filter") {
-                handlePreview();
+                setPreviewRequested(true);
               }
             }}
           >
@@ -574,7 +575,7 @@ export function ConfirmSubscriptionDialog({
                         >
                           {/* 标题 - 自动换行，最多显示2行 */}
                           <div className="font-medium leading-relaxed break-all line-clamp-2 text-foreground/90">
-                            {m.guid}
+                            {m.title || m.guid}
                           </div>
 
                           {/* 底部信息栏 */}

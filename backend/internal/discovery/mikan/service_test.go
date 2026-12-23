@@ -128,7 +128,7 @@ func TestSearchPaginatesBangumisAndResources(t *testing.T) {
 			requests: map[string]int{},
 		},
 	)
-	service.batchConcurrency = 1
+	service.batchSlots = make(chan struct{}, 1)
 
 	got, err := service.Search(context.Background(), discovery.SearchReq{
 		Query:    "番剧",
@@ -151,7 +151,7 @@ func TestSearchPaginatesBangumisAndResources(t *testing.T) {
 	assert.Equal(t, "[组二] 资源二", got.Resources[0].Title)
 }
 
-func TestSearchEnrichesBangumiAirStartDateAndMissingPoster(t *testing.T) {
+func TestSearchOnlyUsesCachedDetailsAndSharesPages(t *testing.T) {
 	requests := map[string]int{}
 	service := New(
 		discovery.Config{MikanHost: discovery.DefaultMikanHost},
@@ -178,13 +178,22 @@ func TestSearchEnrichesBangumiAirStartDateAndMissingPoster(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Len(t, got.Bangumis, 1)
+	assert.Empty(t, got.Bangumis[0].AirStartDate)
+	assert.Zero(t, requests["/Home/Bangumi/681"])
+
+	_, err = service.GetBangumiPreview(t.Context(), "681")
+	require.NoError(t, err)
+	got, err = service.Search(t.Context(), discovery.SearchReq{Query: " 哆啦A梦 ", Page: 2})
+	require.NoError(t, err)
+	assert.Equal(t, 1, requests["/Home/Search"])
 	assert.Equal(t, "4/15/2005", got.Bangumis[0].AirStartDate)
 	assert.Equal(t, "https://mikanani.me/images/doraemon.jpg", got.Bangumis[0].PosterURL)
 	assert.Equal(t, 1, requests["/Home/Bangumi/681"])
 }
 
 func TestPaginateHandlesPagesBeyondIntegerMultiplicationRange(t *testing.T) {
-	assert.Empty(t, paginate([]int{1, 2, 3}, int(^uint(0)>>1), 100))
+	response := discovery.SearchResp{Resources: []discovery.ResourceCandidate{{Title: "1"}}}
+	assert.Empty(t, response.Paginated(discovery.SearchReq{Page: int(^uint(0) >> 1), PageSize: 100}).Resources)
 }
 
 type staticSubscriptionLister struct {
@@ -222,7 +231,7 @@ func TestBatchReleaseGroupsDeduplicatesCachesAndAppliesSubscriptions(t *testing.
 			requests: requests,
 		},
 	)
-	service.batchConcurrency = 1
+	service.batchSlots = make(chan struct{}, 1)
 
 	got, err := service.BatchReleaseGroups(context.Background(), discovery.BatchReleaseGroupsReq{
 		BangumiIDs: []string{"1", "1", "2"},
@@ -256,7 +265,7 @@ func TestBatchReleaseGroupsReturnsPartialFailures(t *testing.T) {
 			statuses: map[string]int{"/Home/Bangumi/2": http.StatusBadGateway},
 		},
 	)
-	service.batchConcurrency = 1
+	service.batchSlots = make(chan struct{}, 1)
 
 	got, err := service.BatchReleaseGroups(context.Background(), discovery.BatchReleaseGroupsReq{
 		BangumiIDs: []string{"1", "2"},
@@ -308,7 +317,7 @@ func TestBatchReleaseGroupsLimitsConcurrency(t *testing.T) {
 		gate:    gate,
 	}
 	service := New(discovery.Config{MikanHost: discovery.DefaultMikanHost}, &staticSubscriptionLister{}, provider)
-	service.batchConcurrency = 2
+	service.batchSlots = make(chan struct{}, 2)
 
 	done := make(chan error, 1)
 	go func() {

@@ -33,7 +33,7 @@ interface ResourceConfirmDialogProps {
 export function ResourceConfirmDialog(props: ResourceConfirmDialogProps) {
   return (
     <Dialog open={Boolean(props.resource)} onOpenChange={props.onOpenChange}>
-      <DialogContent className="rounded-2xl motion-reduce:animate-none motion-reduce:transition-none">
+      <DialogContent className="max-h-[90dvh] overflow-y-auto rounded-2xl motion-reduce:animate-none motion-reduce:transition-none">
         <DialogHeader>
           <DialogTitle>下载资源</DialogTitle>
           <DialogDescription>
@@ -41,7 +41,7 @@ export function ResourceConfirmDialog(props: ResourceConfirmDialogProps) {
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-4">
-          <p className="line-clamp-3 rounded-xl bg-muted/60 p-3 text-sm leading-6 text-muted-foreground">
+          <p className="max-h-40 overflow-y-auto break-all rounded-xl bg-muted/60 p-3 text-sm leading-6 text-muted-foreground">
             {props.resource?.title}
           </p>
           <div className="grid gap-2">

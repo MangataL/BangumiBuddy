@@ -330,12 +330,12 @@ func (s *Subscriber) submitRSSDownload(ctx context.Context, bangumi *Bangumi, it
 		DownloadType:   downloader.DownloadTypeTV,
 		SubscriptionID: bangumi.SubscriptionID,
 		Hash:           hash,
-		RSSGUID:        item.GUID,
+		RSSGUID:        item.displayTitle(),
 		RSSPublishedAt: optionalTimePtr(item.PublishedAt),
 	})
 	s.events.RSSDownloadSubmissionFinished.Publish(ctx, events.RSSDownloadSubmissionFinished{
 		SubscriptionID: bangumi.SubscriptionID, Media: bangumi.EventMedia(),
-		RSSGUID: item.GUID, Hash: hash, Err: err,
+		RSSGUID: item.displayTitle(), Hash: hash, Err: err,
 	})
 	if err != nil {
 		return fmt.Errorf("下载失败 [%s]: %w", item.GUID, err)
@@ -344,7 +344,7 @@ func (s *Subscriber) submitRSSDownload(ctx context.Context, bangumi *Bangumi, it
 }
 
 func (s *Subscriber) shouldSkipRSSItem(ctx context.Context, bangumi *Bangumi, item RSSItem) (bool, error) {
-	if !s.matchesFilters(ctx, item.GUID, bangumi.IncludeRegs, bangumi.ExcludeRegs) {
+	if !s.matchesFilters(ctx, item.displayTitle(), bangumi.IncludeRegs, bangumi.ExcludeRegs) {
 		return true, nil
 	}
 	downloaded, err := s.isAlreadyDownloaded(ctx, bangumi.SubscriptionID, item.GUID)
@@ -364,9 +364,9 @@ func (s *Subscriber) processRSSItem(ctx context.Context, bangumi *Bangumi, item 
 		return err
 	}
 
-	hash, err := extractHashFromTorrentLink(item.TorrentLink)
-	if err != nil {
-		return fmt.Errorf("提取哈希值失败 [%s]: %w", item.GUID, err)
+	hash := item.InfoHash
+	if hash == "" {
+		hash = strings.TrimSuffix(path.Base(item.TorrentLink), ".torrent")
 	}
 
 	if err := s.submitRSSDownload(ctx, bangumi, item, hash); err != nil {
@@ -392,16 +392,6 @@ func (s *Subscriber) handleBangumiSubscription(ctx context.Context, bangumi *Ban
 		}
 	}
 	return errs.ErrorOrNil()
-}
-
-func extractHashFromTorrentLink(torrentLink string) (string, error) {
-	// 获取URL的最后一部分
-	base := path.Base(torrentLink)
-
-	// 去除.torrent后缀
-	hash := strings.TrimSuffix(base, ".torrent")
-
-	return hash, nil
 }
 
 // matchesFilters 检查是否符合过滤规则
@@ -518,8 +508,9 @@ func (s *Subscriber) GetRSSMatch(ctx context.Context, subscriptionID string) ([]
 	matches := make([]RSSMatch, 0, len(rss.Items))
 	for _, item := range rss.Items {
 		matches = append(matches, RSSMatch{
+			Title:       item.Title,
 			GUID:        item.GUID,
-			Match:       s.matchesFilters(ctx, item.GUID, bangumi.IncludeRegs, bangumi.ExcludeRegs),
+			Match:       s.matchesFilters(ctx, item.displayTitle(), bangumi.IncludeRegs, bangumi.ExcludeRegs),
 			Processed:   processedMap[item.GUID],
 			PublishedAt: item.PublishedAt,
 		})
@@ -535,8 +526,9 @@ func (s *Subscriber) PreviewRSSMatch(ctx context.Context, req PreviewRSSMatchReq
 	matches := make([]RSSMatch, 0, len(rss.Items))
 	for _, item := range rss.Items {
 		matches = append(matches, RSSMatch{
+			Title:       item.Title,
 			GUID:        item.GUID,
-			Match:       s.matchesFilters(ctx, item.GUID, req.IncludeRegs, req.ExcludeRegs),
+			Match:       s.matchesFilters(ctx, item.displayTitle(), req.IncludeRegs, req.ExcludeRegs),
 			Processed:   false,
 			PublishedAt: item.PublishedAt,
 		})

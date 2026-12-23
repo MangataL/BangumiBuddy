@@ -38,8 +38,8 @@ export function PosterImage({
           alt={alt}
           loading="lazy"
           className={cn(
-            "h-full w-full object-cover object-center transition-[transform,filter,opacity] duration-300 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none",
-            muted && "opacity-55 grayscale",
+            "h-full w-full object-cover object-center transition-[transform,filter,opacity] duration-300 ease-out motion-reduce:transition-none",
+            muted && "opacity-60 saturate-[0.35]",
             imageClassName
           )}
           onError={() => setFailed(true)}

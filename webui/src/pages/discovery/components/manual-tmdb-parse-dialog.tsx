@@ -33,10 +33,7 @@ export function ManualTMDBParseDialog(props: ManualTMDBParseDialogProps) {
   return (
     <Dialog
       open={props.open}
-      onOpenChange={(open) => {
-        if (!open && props.submitting) return;
-        props.onOpenChange(open);
-      }}
+      onOpenChange={props.onOpenChange}
     >
       <DialogContent className="rounded-2xl motion-reduce:animate-none motion-reduce:transition-none">
         <DialogHeader>
@@ -80,7 +77,6 @@ export function ManualTMDBParseDialog(props: ManualTMDBParseDialogProps) {
             type="button"
             variant="outline"
             className="rounded-xl"
-            disabled={props.submitting}
             onClick={() => props.onOpenChange(false)}
           >
             取消

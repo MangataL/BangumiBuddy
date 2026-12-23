@@ -1,51 +1,31 @@
-import { useCallback, useRef, useState } from "react";
+import { useQuery, useInfiniteQuery } from "@tanstack/react-query";
 
-import { BangumiDetail, discoveryAPI } from "@/api/discovery";
-import { extractErrorMessage } from "@/utils/error";
+import { discoveryAPI, type DiscoverySource } from "@/api/discovery";
 
-export function useBangumiDetail() {
-  const [selectedID, setSelectedID] = useState<string>();
-  const [detail, setDetail] = useState<BangumiDetail>();
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
-  const requestIDRef = useRef(0);
+export function useBangumiDetail(source: DiscoverySource, id?: string) {
+  return useQuery({
+    queryKey: ["discovery", source, "preview", id],
+    enabled: Boolean(id),
+    queryFn: ({ signal }) => discoveryAPI.getPreview(source, id!, signal),
+    retry: false,
+    staleTime: 60_000,
+  });
+}
 
-  const open = useCallback(async (id: string) => {
-    const requestID = requestIDRef.current + 1;
-    requestIDRef.current = requestID;
-    setSelectedID(id);
-    setDetail(undefined);
-    setError("");
-    setLoading(true);
-    try {
-      const nextDetail = await discoveryAPI.getBangumi(id);
-      if (requestID !== requestIDRef.current) return;
-      setDetail(nextDetail);
-    } catch (loadError) {
-      if (requestID !== requestIDRef.current) return;
-      setError(extractErrorMessage(loadError));
-    } finally {
-      if (requestID === requestIDRef.current) {
-        setLoading(false);
-      }
-    }
-  }, []);
-
-  const close = useCallback(() => {
-    requestIDRef.current += 1;
-    setSelectedID(undefined);
-    setDetail(undefined);
-    setError("");
-    setLoading(false);
-  }, []);
-
-  return {
-    selectedID,
-    detail,
-    loading,
-    error,
-    open,
-    close,
-    retry: () => selectedID && open(selectedID),
-  };
+export function useGroupResources(
+  source: DiscoverySource,
+  id: string,
+  groupID: string
+) {
+  return useInfiniteQuery({
+    queryKey: ["discovery", source, "resources", id, groupID],
+    queryFn: ({ signal, pageParam }) =>
+      discoveryAPI.getGroupResources(source, id, groupID, pageParam, signal),
+    initialPageParam: 0,
+    getNextPageParam: (page) => page.nextTake || undefined,
+    // Both providers return an increasing prefix, including the previous rows.
+    maxPages: 1,
+    retry: false,
+    staleTime: 5 * 60_000,
+  });
 }

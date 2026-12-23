@@ -5,7 +5,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/MangataL/BangumiBuddy/internal/downloader"
 	"github.com/PuerkitoBio/goquery"
 )
 
@@ -85,15 +84,6 @@ func parseReleaseGroup(title string) string {
 		return matches[1]
 	}
 	return ""
-}
-
-func suggestDownloadType(title string) downloader.DownloadType {
-	switch {
-	case strings.Contains(title, "剧场版"), strings.Contains(title, "电影"), strings.Contains(strings.ToLower(title), "movie"):
-		return downloader.DownloadTypeMovie
-	default:
-		return downloader.DownloadTypeTV
-	}
 }
 
 func closestReleaseGroupContainer(sel *goquery.Selection) *goquery.Selection {

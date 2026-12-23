@@ -17,10 +17,13 @@ import (
 	"github.com/MangataL/BangumiBuddy/internal/meta"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
 	"github.com/MangataL/BangumiBuddy/internal/web"
+	"github.com/MangataL/BangumiBuddy/pkg/errs"
 )
 
 type fakeDiscovery struct {
+	discovery.Catalog
 	rssLink  string
+	buildRSS func(bangumiID, groupID string) (string, error)
 	rssReq   discovery.CandidateRSSReq
 	batchReq discovery.BatchReleaseGroupsReq
 }
@@ -56,6 +59,13 @@ func (f *fakeDiscovery) BatchReleaseGroups(
 
 func (f *fakeDiscovery) GetBangumiDetail(context.Context, string) (discovery.BangumiDetail, error) {
 	return discovery.BangumiDetail{}, nil
+}
+
+func (f *fakeDiscovery) BuildRSSLink(bangumiID, groupID string) (string, error) {
+	if f.buildRSS != nil {
+		return f.buildRSS(bangumiID, groupID)
+	}
+	return f.rssLink + "?id=" + bangumiID + "&group=" + groupID, nil
 }
 
 func (f *fakeDiscovery) BuildCandidateRSS(req discovery.CandidateRSSReq) (string, error) {
@@ -192,4 +202,72 @@ func TestRouter_BatchDiscoveryReleaseGroups(t *testing.T) {
 	assert.Equal(t, []string{"681", "999"}, d.batchReq.BangumiIDs)
 	assert.Contains(t, w.Body.String(), `"mikanBangumiID":"681"`)
 	assert.Contains(t, w.Body.String(), `"mikanSubgroupID":"370"`)
+}
+
+func (f *fakeDiscovery) GetBangumiPreview(_ context.Context, id string) (discovery.BangumiDetail, error) {
+	return discovery.BangumiDetail{Name: f.rssLink + "-" + id}, nil
+}
+
+func (f *fakeDiscovery) GetGroupResources(_ context.Context, id, slug string, take int) (discovery.GroupResources, error) {
+	return discovery.GroupResources{NextTake: take, Resources: []discovery.ResourceCandidate{{Title: f.rssLink + "-" + id + "-" + slug}}}, nil
+}
+
+func TestCatalogRoutes(t *testing.T) {
+	sub := &fakeSubscriber{}
+	mikanFake := &fakeDiscovery{
+		rssLink: "mikan",
+		buildRSS: func(id, group string) (string, error) {
+			return "https://mikanani.me/RSS/Bangumi?bangumiId=" + id + "&subgroupid=" + group, nil
+		},
+	}
+	anibtFake := &fakeDiscovery{
+		rssLink: "anibt",
+		buildRSS: func(id, group string) (string, error) {
+			if group == "test&query=abc" {
+				return "", errs.NewBadRequest("invalid group")
+			}
+			return "https://anibt.net/rss/anime.xml?bgmId=" + id + "&groupSlug=" + group, nil
+		},
+	}
+	r := New(Dependency{
+		Discovery: mikanFake,
+		Catalogs: map[string]discovery.Catalog{
+			"mikan": mikanFake,
+			"anibt": anibtFake,
+		},
+		Subscriber: sub,
+	})
+	engine := gin.New()
+	r.RegisterCatalogs(engine.Group("/discovery"))
+	engine.GET("/discovery/mikan/bangumis/:id", r.GetDiscoveryBangumi)
+	for _, tc := range []struct{ path, want string }{
+		{"/mikan/bangumis/35/preview", "mikan-35"},
+		{"/anibt/bangumis/35/preview", "anibt-35"},
+		{"/anibt/bangumis/35/groups/test-team/resources?take=100", "anibt-35-test-team"},
+		{"/mikan/bangumis/35/groups/615/resources?take=65", `"nextTake":65`},
+	} {
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, httptest.NewRequest("GET", "/discovery"+tc.path, nil))
+		require.Equal(t, http.StatusOK, w.Code)
+		require.Contains(t, w.Body.String(), tc.want)
+	}
+	w := httptest.NewRecorder()
+	engine.ServeHTTP(w, httptest.NewRequest("GET", "/discovery/other/bangumis/35/preview", nil))
+	require.Equal(t, http.StatusNotFound, w.Code)
+	w = httptest.NewRecorder()
+	engine.ServeHTTP(w, httptest.NewRequest("POST", "/discovery/mikan/rss/parse", bytes.NewBufferString(`{"mikanBangumiID":"35","mikanSubgroupID":"12","tmdbID":18692}`)))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, "https://mikanani.me/RSS/Bangumi?bangumiId=35&subgroupid=12", sub.req.RSSLink)
+	w = httptest.NewRecorder()
+	engine.ServeHTTP(w, httptest.NewRequest("POST", "/discovery/anibt/rss/parse", bytes.NewBufferString(`{"bgmID":"35","groupSlug":"test-team","tmdbID":18692}`)))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, "https://anibt.net/rss/anime.xml?bgmId=35&groupSlug=test-team", sub.req.RSSLink)
+	require.Equal(t, 18692, sub.req.TMDBID)
+	w = httptest.NewRecorder()
+	engine.ServeHTTP(w, httptest.NewRequest("POST", "/discovery/anibt/rss/parse", bytes.NewBufferString(`{"bangumiID":"35","groupID":"test-team","tmdbID":18692}`)))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, "https://anibt.net/rss/anime.xml?bgmId=35&groupSlug=test-team", sub.req.RSSLink)
+	w = httptest.NewRecorder()
+	engine.ServeHTTP(w, httptest.NewRequest("POST", "/discovery/anibt/rss/parse", bytes.NewBufferString(`{"bgmID":"35","groupSlug":"test&query=abc"}`)))
+	require.Equal(t, http.StatusBadRequest, w.Code)
 }

@@ -1267,7 +1267,7 @@ export function SubscriptionDetailDialog({
                                             "text-muted-foreground"
                                         )}
                                       >
-                                        {item.guid}
+                                        {item.title || item.guid}
                                       </span>
                                     </div>
                                     <div className="flex shrink-0 items-center justify-between gap-2 pl-6 md:justify-end md:pl-0">

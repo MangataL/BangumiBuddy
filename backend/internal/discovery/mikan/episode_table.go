@@ -2,54 +2,103 @@ package mikan
 
 import (
 	"context"
-	"fmt"
+	"errors"
+	"io"
 	"net/url"
+	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/PuerkitoBio/goquery"
+
+	"github.com/MangataL/BangumiBuddy/internal/discovery"
+	"github.com/MangataL/BangumiBuddy/internal/network"
+	"github.com/MangataL/BangumiBuddy/pkg/errs"
 )
 
-func (s *Service) expandEpisodeTable(ctx context.Context, baseURL, bangumiID string, link *goquery.Selection) error {
-	original := link.PrevAllFiltered(".episode-table").First()
-	groupID := link.AttrOr("data-subtitlegroupid", "")
-	take, err := strconv.Atoi(link.AttrOr("data-take", ""))
-	if err != nil || take <= 0 || groupID == "" ||
-		original.Length() != 1 || pickResourceSubgroupID(original) != groupID {
-		return fmt.Errorf("蜜柑番剧 %s 的字幕组资源展开链接无效", bangumiID)
-	}
+const initialTake = 65
 
-	for {
-		table, err := s.fetchEpisodeTable(ctx, baseURL, bangumiID, groupID, take)
-		if err != nil {
-			return err
-		}
-		// Each full response prompts Mikan to request the same prefix plus 50 more rows.
-		if table.Find("tbody > tr").Length() == take {
-			take += 50
-			continue
-		}
-		original.ReplaceWithSelection(table.SetAttr("data-subgroupid", groupID))
-		return nil
+func (s *Service) GetGroupResources(ctx context.Context, id, groupID string, take int) (discovery.GroupResources, error) {
+	if !numericID.MatchString(id) || !numericID.MatchString(groupID) || take < 0 {
+		return discovery.GroupResources{}, errs.NewBadRequest("蜜柑番剧、字幕组或资源条数无效")
 	}
+	base := s.currentBaseURL()
+	if take == 0 {
+		// If the full page is already available, keep its rows visible even
+		// on mirrors that don't implement ExpandEpisodeTable.
+		if page, ok := s.cachedPage(base, id); ok && !page.directoryOnly {
+			rows := rowsForGroup(page.detail, groupID)
+			if len(rows) > 0 {
+				return discovery.GroupResources{Resources: rows, NextTake: page.expand[groupID]}, nil
+			}
+		}
+		take = initialTake
+	}
+	return s.episodeTable(ctx, base, id, groupID, take)
 }
 
-func (s *Service) fetchEpisodeTable(ctx context.Context, baseURL, bangumiID, groupID string, take int) (*goquery.Selection, error) {
-	body, err := s.get(ctx, baseURL, "/Home/ExpandEpisodeTable", url.Values{
-		"bangumiId":       {bangumiID},
+var groupPunctuation = regexp.MustCompile(`[\s【】（）·・&＆+\[\]()]+`)
+
+// Older mirrors may omit table group IDs. Use the title credit only for
+// such rows, never to override an explicit ID (including co-releases).
+func rowsForGroup(detail discovery.BangumiDetail, id string) []discovery.ResourceCandidate {
+	normalize := func(name string) string {
+		return strings.ToLower(groupPunctuation.ReplaceAllString(name, ""))
+	}
+	var name string
+	for _, group := range detail.ReleaseGroups {
+		if group.MikanSubgroupID == id {
+			name = normalize(group.Name)
+			break
+		}
+	}
+	rows := []discovery.ResourceCandidate{}
+	for _, row := range detail.Resources {
+		if row.MikanSubgroupID == "" && name != "" {
+			credit := normalize(row.ReleaseGroup)
+			if credit != "" && (strings.Contains(credit, name) || strings.Contains(name, credit)) {
+				row.MikanSubgroupID = id
+			}
+		}
+		if row.MikanSubgroupID == id {
+			rows = append(rows, row)
+		}
+	}
+	return rows
+}
+
+func (s *Service) episodeTable(ctx context.Context, base, id, groupID string, take int) (discovery.GroupResources, error) {
+	if take <= 0 || take > 5000 {
+		return discovery.GroupResources{}, errs.NewBadRequest("请求的资源条数超出范围")
+	}
+	query := url.Values{
+		"bangumiId":       {id},
 		"subtitleGroupId": {groupID},
 		"take":            {strconv.Itoa(take)},
+	}
+	return s.tables.Load(ctx, base+"?"+query.Encode(), false, func(ctx context.Context) (discovery.GroupResources, error) {
+		select {
+		case s.tableSlots <- struct{}{}:
+			defer func() { <-s.tableSlots }()
+		case <-ctx.Done():
+			return discovery.GroupResources{}, ctx.Err()
+		}
+		return network.ReadPage(ctx, s.network, site, base, "/Home/ExpandEpisodeTable", query, func(body io.Reader) (discovery.GroupResources, error) {
+			doc, err := goquery.NewDocumentFromReader(body)
+			if err != nil {
+				return discovery.GroupResources{}, err
+			}
+			table := doc.Find(".episode-table")
+			if table.Length() != 1 || table.Find("tbody").Length() != 1 {
+				return discovery.GroupResources{}, errors.New("missing Mikan episode table")
+			}
+			table.SetAttr("data-subgroupid", groupID)
+			page := discovery.GroupResources{Resources: parseResourceCandidates(doc)}
+			// Mikan returns an increasing prefix, never a disjoint next page.
+			if table.Find("tbody > tr").Length() == take && take < 5000 {
+				page.NextTake = min(take+50, 5000)
+			}
+			return page, nil
+		})
 	})
-	if err != nil {
-		return nil, err
-	}
-	defer body.Close()
-	doc, err := goquery.NewDocumentFromReader(body)
-	if err != nil {
-		return nil, err
-	}
-	table := doc.Find(".episode-table")
-	if table.Length() != 1 || table.Find("tbody").Length() != 1 {
-		return nil, fmt.Errorf("蜜柑番剧 %s 字幕组 %s 缺少资源表", bangumiID, groupID)
-	}
-	return table, nil
 }

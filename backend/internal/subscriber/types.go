@@ -1,6 +1,7 @@
 package subscriber
 
 import (
+	"cmp"
 	"time"
 
 	"github.com/MangataL/BangumiBuddy/internal/meta"
@@ -63,9 +64,15 @@ type RSS struct {
 
 // RSSItem RSS节点信息
 type RSSItem struct {
+	Title       string // 标题与 GUID 不同的源用于展示和过滤
+	InfoHash    string // 种子文件名不是哈希时由源提供
 	GUID        string
 	TorrentLink string
 	PublishedAt time.Time
+}
+
+func (item RSSItem) displayTitle() string {
+	return cmp.Or(item.Title, item.GUID)
 }
 
 // SubscribeReq 订阅请求
@@ -91,6 +98,7 @@ type ListBangumiReq struct {
 	Season          int      `json:"season" form:"season,omitempty"`                    // 季数
 	SubscriptionIDs []string `json:"subscriptionIDs" form:"subscription_ids,omitempty"` // 订阅ID
 	SummaryOnly     bool     `json:"-" form:"-"`                                        // 只返回订阅 ID、番名、季、启用状态、字幕组和优先级
+	DiscoveryOnly   bool     `json:"-" form:"-"`                                        // 只读取发现页匹配订阅所需的字段
 }
 
 // UpdateSubscribeReq 更新订阅请求
@@ -115,6 +123,7 @@ type PreviewRSSMatchReq struct {
 
 // RSSMatch RSS匹配
 type RSSMatch struct {
+	Title       string    `json:"title,omitempty"`
 	GUID        string    `json:"guid"`
 	Match       bool      `json:"match"`
 	Processed   bool      `json:"processed"`

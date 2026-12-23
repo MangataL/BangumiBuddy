@@ -1,59 +1,50 @@
 import { Clapperboard } from "lucide-react";
 
-import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-
 import { weekdayOptions } from "../discovery-options";
-import { getOrderedWeekdays } from "../weekday-schedule";
 
 interface BroadcastDayStripProps {
   activeWeekday: number;
-  currentWeekday: number;
   counts: Record<number, number>;
   onChange: (weekday: number) => void;
-  onBrowseMovies: () => void;
 }
 
-export function BroadcastDayStrip(props: BroadcastDayStripProps) {
-  const orderedWeekdays = getOrderedWeekdays(
-    weekdayOptions,
-    props.currentWeekday
-  );
-
+export function BroadcastDayStrip({
+  activeWeekday,
+  counts,
+  onChange,
+}: BroadcastDayStripProps) {
   return (
-    <div className="flex items-stretch gap-1.5 sm:gap-2">
+    <>
       <div
         role="group"
         aria-label="按放送日筛选"
-        className="scrollbar-hide flex min-w-0 flex-1 snap-x snap-mandatory gap-1.5 overflow-x-auto sm:gap-2"
+        className="col-span-2 grid min-w-0 grid-cols-7 gap-0.5 rounded-2xl border border-border/70 bg-card/85 p-1 shadow-[0_1px_2px_rgba(15,23,42,0.04)] backdrop-blur-sm sm:gap-1 lg:col-span-1 lg:flex-1"
       >
-        {orderedWeekdays.map((weekday) => {
-          const selected = weekday.value === props.activeWeekday;
-          const count = props.counts[weekday.value] ?? 0;
-          const weekdayShort = weekday.label.replace("星期", "周");
+        {weekdayOptions.map(({ value, label }) => {
+          const selected = value === activeWeekday;
+          const count = counts[value] ?? 0;
           return (
             <button
-              key={weekday.value}
+              key={value}
               type="button"
               aria-pressed={selected}
-              aria-label={`${weekday.label}，${count} 部`}
+              aria-label={`${label}，${count} 部`}
+              onClick={() => onChange(value)}
               className={cn(
-                "group inline-flex shrink-0 snap-start items-center gap-1.5 rounded-full px-2.5 py-1.5 text-left transition-[background-color,border-color,transform] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary active:scale-[0.98] motion-reduce:transition-none sm:rounded-xl sm:px-3 sm:py-2",
+                "relative flex min-h-11 min-w-0 flex-col items-center justify-center gap-0.5 rounded-xl text-xs font-semibold transition-[color,background-color,box-shadow,transform] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary active:scale-[0.97] motion-reduce:transform-none motion-reduce:transition-none sm:text-[13px] lg:min-h-9 lg:flex-row lg:gap-1.5",
                 selected
-                  ? "border-0 bg-gradient-to-r from-primary to-blue-500 text-white"
-                  : "border border-border/80 bg-background hover:border-primary/40"
+                  ? "bg-gradient-to-r from-primary to-blue-500 text-white shadow-sm shadow-primary/20"
+                  : "text-muted-foreground hover:bg-muted/80 hover:text-foreground"
               )}
-              onClick={() => props.onChange(weekday.value)}
             >
-              <span className="whitespace-nowrap text-xs font-semibold sm:text-sm">
-                {weekdayShort}
+              <span className="whitespace-nowrap">
+                {label.replace("星期", "周")}
               </span>
               <span
                 className={cn(
-                  "rounded-full px-1.5 py-0.5 text-[11px] tabular-nums",
-                  selected
-                    ? "bg-white/15 text-white"
-                    : "bg-muted text-muted-foreground"
+                  "text-[11px] font-medium leading-4 tabular-nums",
+                  selected ? "text-white/90" : "opacity-65"
                 )}
               >
                 {count}
@@ -62,37 +53,48 @@ export function BroadcastDayStrip(props: BroadcastDayStripProps) {
           );
         })}
       </div>
-      <Button
-        type="button"
-        variant="outline"
-        className={cn(
-          "h-auto shrink-0 gap-1.5 rounded-full px-2.5 py-1.5 focus-visible:ring-inset focus-visible:ring-offset-0 sm:rounded-xl sm:px-3 sm:py-2",
-          props.activeWeekday === 7
-            ? "border-0 bg-gradient-to-r from-primary to-blue-500 text-white hover:bg-gradient-to-r hover:from-primary hover:to-blue-500 hover:opacity-90 hover:text-white"
-            : "bg-background"
-        )}
-        aria-pressed={props.activeWeekday === 7}
-        aria-label={`剧场版，${props.counts[7] ?? 0} 部`}
-        onClick={props.onBrowseMovies}
-      >
-        <Clapperboard
-          className={cn(
-            "h-3.5 w-3.5 sm:h-4 sm:w-4",
-            props.activeWeekday === 7 ? "text-white" : "text-primary"
-          )}
-        />
-        <span className="text-xs font-semibold sm:text-sm">剧场版</span>
-        <span
-          className={cn(
-            "rounded-full px-1.5 py-0.5 text-[11px] font-normal tabular-nums",
-            props.activeWeekday === 7
-              ? "bg-white/15 text-white"
-              : "bg-muted text-muted-foreground"
-          )}
-        >
-          {props.counts[7] ?? 0}
-        </span>
-      </Button>
-    </div>
+
+      <div className="col-start-2 row-start-2 flex items-center gap-1.5 lg:col-auto lg:row-auto">
+        {[8, 7].map((value) => {
+          const count = counts[value] ?? 0;
+          const selected = activeWeekday === value;
+          if (value === 8 && !count && !selected) return null;
+          const label = value === 7 ? "剧场版" : "其他";
+          return (
+            <button
+              key={value}
+              type="button"
+              aria-label={`${label}，${count} 部`}
+              aria-pressed={selected}
+              className={cn(
+                "flex h-9 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border px-2.5 text-xs font-semibold transition-[color,background-color,border-color,transform] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary active:scale-[0.97] motion-reduce:transform-none motion-reduce:transition-none sm:px-3 lg:h-11 lg:rounded-2xl lg:text-[13px]",
+                selected
+                  ? "border-transparent bg-gradient-to-r from-primary to-blue-500 text-white shadow-sm shadow-primary/20"
+                  : "border-border/70 bg-card/85 text-muted-foreground shadow-[0_1px_2px_rgba(15,23,42,0.04)] backdrop-blur-sm hover:bg-muted/80 hover:text-foreground"
+              )}
+              onClick={() => onChange(value)}
+            >
+              {value === 7 && (
+                <Clapperboard
+                  className={cn(
+                    "hidden size-3.5 sm:block",
+                    selected ? "text-white" : "text-primary"
+                  )}
+                />
+              )}
+              <span>{label}</span>
+              <span
+                className={cn(
+                  "hidden text-[11px] font-medium tabular-nums min-[375px]:inline",
+                  selected ? "text-white/90" : "opacity-65"
+                )}
+              >
+                {count}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </>
   );
 }
