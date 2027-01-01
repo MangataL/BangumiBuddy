@@ -50,17 +50,17 @@ func (mr *MockInterfaceMockRecorder) AutoStopSubscription(ctx, id interface{}) *
 }
 
 // DeleteSubscription mocks base method.
-func (m *MockInterface) DeleteSubscription(ctx context.Context, id string) error {
+func (m *MockInterface) DeleteSubscription(ctx context.Context, id string, cleanup func() error) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "DeleteSubscription", ctx, id)
+	ret := m.ctrl.Call(m, "DeleteSubscription", ctx, id, cleanup)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // DeleteSubscription indicates an expected call of DeleteSubscription.
-func (mr *MockInterfaceMockRecorder) DeleteSubscription(ctx, id interface{}) *gomock.Call {
+func (mr *MockInterfaceMockRecorder) DeleteSubscription(ctx, id, cleanup interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteSubscription", reflect.TypeOf((*MockInterface)(nil).DeleteSubscription), ctx, id)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteSubscription", reflect.TypeOf((*MockInterface)(nil).DeleteSubscription), ctx, id, cleanup)
 }
 
 // Get mocks base method.

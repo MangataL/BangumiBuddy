@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -176,7 +177,9 @@ func TestSubscriber_FilterOnTitleAndDeduplicateOnID(t *testing.T) {
 	rec := NewMockRSSRecordRepository(ctrl)
 	dl := downloader.NewMockInterface(ctrl)
 	parser := NewMockRSSParser(ctrl)
-	s := &Subscriber{rssRecord: rec, downloader: dl, rssParser: parser, events: &events.Bus{}}
+	repo := NewMockRepository(ctrl)
+	repo.EXPECT().Get(gomock.Any(), "s").Return(Bangumi{SubscriptionID: "s"}, nil)
+	s := &Subscriber{repo: repo, rssRecord: rec, downloader: dl, rssParser: parser, events: &events.Bus{}}
 	b := &Bangumi{SubscriptionID: "s", IncludeRegs: []string{"1080p"}}
 	item := RSSItem{GUID: "rel_a", Title: "01 1080p", InfoHash: "abcdef0123456789abcdef0123456789abcdef01", TorrentLink: "https://anibt.net/api/torrent/rel_a.torrent"}
 	parser.EXPECT().Parse(gomock.Any(), "rss").Return(RSS{Items: []RSSItem{item}}, nil)
@@ -193,9 +196,11 @@ func TestSubscriber_FilterOnTitleAndDeduplicateOnID(t *testing.T) {
 		return nil
 	})
 	rec.EXPECT().MarkProcessed(gomock.Any(), "s", "rel_a").Return(nil)
-	require.NoError(t, s.processRSSItem(t.Context(), b, item))
-	item.Title = "01 720p"
-	require.NoError(t, s.processRSSItem(t.Context(), b, item))
+	for _, title := range []string{"01 1080p", "01 720p"} {
+		item.Title = title
+		parser.EXPECT().Parse(gomock.Any(), b.RSSLink).Return(RSS{Items: []RSSItem{item}}, nil)
+		require.NoError(t, s.handleBangumiSubscription(t.Context(), b))
+	}
 }
 
 func TestSubscriber_HandleBangumiSubscriptionPassesRSSPublishedAt(t *testing.T) {
@@ -222,6 +227,7 @@ func TestSubscriber_HandleBangumiSubscriptionPassesRSSPublishedAt(t *testing.T) 
 		},
 	}, nil)
 
+	rssRecord.EXPECT().FindProcessedGUIDs(gomock.Any(), "sub-1", []string{"ep01", "ep02"}).Return(nil, nil)
 	rssRecord.EXPECT().IsProcessed(gomock.Any(), "sub-1", "ep01").Return(false, nil)
 	rssRecord.EXPECT().IsProcessed(gomock.Any(), "sub-1", "ep02").Return(false, nil)
 
@@ -243,7 +249,9 @@ func TestSubscriber_HandleBangumiSubscriptionPassesRSSPublishedAt(t *testing.T) 
 		submitted = append(submitted, e)
 		return nil
 	})
-	s := &Subscriber{rssParser: rssParser, rssRecord: rssRecord, downloader: dl, events: bus}
+	repo := NewMockRepository(ctrl)
+	repo.EXPECT().Get(gomock.Any(), "sub-1").Return(Bangumi{SubscriptionID: "sub-1"}, nil)
+	s := &Subscriber{repo: repo, rssParser: rssParser, rssRecord: rssRecord, downloader: dl, events: bus}
 
 	require.NoError(t, s.handleBangumiSubscription(t.Context(), bangumi))
 	require.Len(t, captured, 2)
@@ -262,4 +270,137 @@ func TestSubscriber_HandleBangumiSubscriptionPassesRSSPublishedAt(t *testing.T) 
 	require.Len(t, submitted, 3)
 	assert.ErrorIs(t, submitted[2].Err, failure)
 	assert.Equal(t, "sub-1", submitted[2].SubscriptionID)
+}
+
+func TestRSSRulesCombineLocalAndGlobalWithoutReusingStaleRules(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	parser := NewMockRSSParser(ctrl)
+	parser.EXPECT().Parse(gomock.Any(), "feed").Return(RSS{Items: []RSSItem{
+		{GUID: "1", Title: "A Show 1080p"}, {GUID: "2", Title: "B Show 1080p"},
+		{GUID: "3", Title: "A Other 1080p"}, {GUID: "4", Title: "A Show 720p"},
+		{GUID: "5", Title: "A Show 1080p SP"}, {GUID: "A Show 1080p CUT"},
+	}}, nil).Times(2)
+	sub := &Subscriber{rssParser: parser, config: Config{IncludeRegs: []string{"Show", "1080[Pp]"}, ExcludeRegs: []string{"SP"}}}
+	req := PreviewRSSMatchReq{RSSLink: "feed", IncludeRegs: []string{"^A"}, ExcludeRegs: []string{"CUT", "["}}
+	got, err := sub.PreviewRSSMatch(t.Context(), req)
+	require.NoError(t, err)
+	require.Len(t, got, 6)
+	for i, m := range got {
+		assert.Equal(t, i == 0, m.Match, m.GUID)
+	}
+	req.IncludeRegs = []string{"["}
+	got, err = sub.PreviewRSSMatch(t.Context(), req)
+	require.NoError(t, err)
+	for _, m := range got {
+		assert.False(t, m.Match, m.GUID)
+	}
+}
+
+func TestRSSBatchSkipsHistoryAndRechecksNewItems(t *testing.T) {
+	ctx := t.Context()
+	ctrl := gomock.NewController(t)
+	rec := NewMockRSSRecordRepository(ctrl)
+	dl := downloader.NewMockInterface(ctrl)
+	parser := NewMockRSSParser(ctrl)
+	repo := NewMockRepository(ctrl)
+	repo.EXPECT().Get(gomock.Any(), "sub").Return(Bangumi{SubscriptionID: "sub"}, nil)
+	sub := &Subscriber{repo: repo, rssRecord: rec, downloader: dl, rssParser: parser, events: &events.Bus{}}
+	b := &Bangumi{SubscriptionID: "sub", RSSLink: "feed", ExcludeRegs: []string{"720p"}}
+	parser.EXPECT().Parse(ctx, "feed").Return(RSS{Items: []RSSItem{
+		{GUID: "past"}, {GUID: "skip", Title: "720p"}, {GUID: "newly-marked"},
+		{GUID: "fresh"}, {GUID: "fresh"},
+	}}, nil)
+	rec.EXPECT().FindProcessedGUIDs(ctx, "sub", []string{"past", "newly-marked", "fresh", "fresh"}).
+		Return(map[string]bool{"past": true}, nil)
+	gomock.InOrder(
+		rec.EXPECT().IsProcessed(ctx, "sub", "newly-marked").Return(true, nil),
+		rec.EXPECT().IsProcessed(ctx, "sub", "fresh").Return(false, nil),
+		dl.EXPECT().Download(ctx, gomock.Any()).Return(nil),
+		rec.EXPECT().MarkProcessed(ctx, "sub", "fresh").Return(nil),
+		rec.EXPECT().IsProcessed(ctx, "sub", "fresh").Return(true, nil),
+	)
+	require.NoError(t, sub.handleBangumiSubscription(ctx, b))
+}
+
+func TestRSSBatchErrorFallsBackWithoutLosingIndependentItems(t *testing.T) {
+	ctx := t.Context()
+	ctrl := gomock.NewController(t)
+	rec := NewMockRSSRecordRepository(ctrl)
+	dl := downloader.NewMockInterface(ctrl)
+	parser := NewMockRSSParser(ctrl)
+	repo := NewMockRepository(ctrl)
+	repo.EXPECT().Get(gomock.Any(), "sub").Return(Bangumi{SubscriptionID: "sub"}, nil)
+	sub := &Subscriber{repo: repo, rssRecord: rec, downloader: dl, rssParser: parser, events: &events.Bus{}}
+	parser.EXPECT().Parse(ctx, "feed").Return(RSS{Items: []RSSItem{{GUID: "bad"}, {GUID: "good"}}}, nil)
+	failure := errors.New("database error")
+	rec.EXPECT().FindProcessedGUIDs(ctx, "sub", gomock.Any()).Return(nil, failure)
+	rec.EXPECT().IsProcessed(ctx, "sub", "bad").Return(false, failure)
+	rec.EXPECT().IsProcessed(ctx, "sub", "good").Return(false, nil)
+	dl.EXPECT().Download(ctx, gomock.Any()).Return(nil)
+	rec.EXPECT().MarkProcessed(ctx, "sub", "good").Return(nil)
+	err := sub.handleBangumiSubscription(ctx, &Bangumi{SubscriptionID: "sub", RSSLink: "feed"})
+	require.ErrorIs(t, err, failure)
+}
+
+func TestDeleteWaitsForOwnRSSWriteOnly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		repo := NewMockRepository(ctrl)
+		records := NewMockRSSRecordRepository(ctrl)
+		s := &Subscriber{repo: repo, rssRecord: records}
+		ctx := t.Context()
+		release := make(chan struct{})
+		defer func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		}()
+		marked, deleted := make(chan error, 1), make(chan error, 1)
+		repo.EXPECT().Get(ctx, "a").Return(Bangumi{SubscriptionID: "a"}, nil)
+		records.EXPECT().MarkProcessed(ctx, "a", "item").DoAndReturn(func(context.Context, string, ...string) error {
+			<-release
+			return nil
+		})
+		go func() {
+			marked <- s.MarkRSSRecord(ctx, MarkRSSRecordReq{SubscriptionID: "a", Processed: true, GUIDs: []string{"item"}})
+		}()
+		synctest.Wait()
+		called := false
+		cleanup := func() error { called = true; return nil }
+		repo.EXPECT().Delete(ctx, "a").Return(nil)
+		go func() { deleted <- s.DeleteSubscription(ctx, "a", cleanup) }()
+		synctest.Wait()
+		require.False(t, called)
+		otherErr := errors.New("cleanup failed")
+		require.ErrorIs(t, s.DeleteSubscription(ctx, "b", func() error { return otherErr }), otherErr)
+		repo.EXPECT().Delete(ctx, "b").Return(nil)
+		require.NoError(t, s.DeleteSubscription(ctx, "b", func() error { return nil }))
+		waiting, cancel := context.WithCancel(ctx)
+		cancelled := make(chan error, 1)
+		go func() { cancelled <- s.DeleteSubscription(waiting, "a", cleanup) }()
+		synctest.Wait()
+		cancel()
+		require.ErrorIs(t, <-cancelled, context.Canceled)
+		require.False(t, called)
+		close(release)
+		require.NoError(t, <-marked)
+		require.NoError(t, <-deleted)
+		require.True(t, called)
+		repo.EXPECT().Get(ctx, "a").Return(Bangumi{}, ErrSubscriberNotFound)
+		require.ErrorIs(t, s.MarkRSSRecord(ctx, MarkRSSRecordReq{SubscriptionID: "a", Processed: true, GUIDs: []string{"late"}}), ErrSubscriberNotFound)
+	})
+}
+
+func TestSubscriptionDeletedWhileReadingFeedSkipsSubmission(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	repo := NewMockRepository(ctrl)
+	parser := NewMockRSSParser(ctrl)
+	sub := &Subscriber{rssParser: parser, repo: repo, downloader: downloader.NewMockInterface(ctrl), rssRecord: NewMockRSSRecordRepository(ctrl)}
+	ctx := t.Context()
+	repo.EXPECT().Get(ctx, "live").Return(Bangumi{SubscriptionID: "live", RSSLink: "feed"}, nil)
+	parser.EXPECT().Parse(ctx, "feed").Return(RSS{Items: []RSSItem{{GUID: "not-yet-submitted"}}}, nil)
+	repo.EXPECT().Get(ctx, "live").Return(Bangumi{}, ErrSubscriberNotFound)
+	require.ErrorIs(t, sub.HandleBangumiSubscription(ctx, "live"), ErrSubscriberNotFound)
 }

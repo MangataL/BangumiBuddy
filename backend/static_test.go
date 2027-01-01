@@ -26,9 +26,21 @@ func TestPrecompressedWebAssets(t *testing.T) {
 		return rec
 	}
 	require.Empty(t, get("/", "gzip").Header().Get("Cache-Control"))
+	for _, icon := range []string{"/favicon.ico", "/placeholder.svg"} {
+		if _, err := fs.Stat(html, "web"+icon); err == nil {
+			asset := get(icon+"?v=1", "gzip")
+			require.Equal(t, "public, max-age=3600", asset.Header().Get("Cache-Control"))
+			require.Empty(t, asset.Header().Get("Content-Encoding"))
+		}
+	}
 
 	assets, err := fs.Glob(html, "web/assets/*.gz")
 	require.NoError(t, err)
+	scripts, err := fs.Glob(html, "web/assets/*.js")
+	require.NoError(t, err)
+	if len(scripts) > 0 {
+		require.NotEmpty(t, assets, "前端生产构建缺少预压缩文件")
+	}
 	for _, file := range assets {
 		name := strings.TrimSuffix(strings.TrimPrefix(file, "web"), ".gz")
 		t.Run(name, func(t *testing.T) {

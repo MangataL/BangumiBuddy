@@ -104,7 +104,7 @@ func (f *fakeSubscriber) UpdateSubscription(context.Context, subscriber.UpdateSu
 	return nil
 }
 
-func (f *fakeSubscriber) DeleteSubscription(context.Context, string) error {
+func (f *fakeSubscriber) DeleteSubscription(context.Context, string, func() error) error {
 	return nil
 }
 

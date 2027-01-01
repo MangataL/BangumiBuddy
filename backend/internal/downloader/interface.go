@@ -49,6 +49,15 @@ type TorrentOperator interface {
 	// filter 可以指定过滤条件，如状态、番剧名等
 	List(ctx context.Context, filter TorrentFilter) ([]Torrent, int, error)
 
+	// ListStates 只查询本地状态和清单是否就绪，避免读取并解析所有文件名。
+	ListStates(ctx context.Context, filter TorrentFilter) ([]TorrentState, error)
+
+	// UniqueTorrentHashes 仅当忽略大小写后全库唯一时，返回小写哈希对应的原始键。
+	UniqueTorrentHashes(ctx context.Context, hashes []string) (map[string]string, error)
+
+	// VisitTransferredFiles 逐条读取已转移种子的订阅 ID、下载路径与文件清单。回调期间不再访问数据库。
+	VisitTransferredFiles(ctx context.Context, subscriptionIDs []string, visit func(Torrent)) error
+
 	// SummarizeTransferAttemptedSubscriptions 只返回普通种子都经过转移处理的订阅及其种子数量，包括零种子订阅。
 	SummarizeTransferAttemptedSubscriptions(ctx context.Context, subscriptionIDs []string, includeNames bool) (map[string]SubscriptionTorrentSummary, error)
 

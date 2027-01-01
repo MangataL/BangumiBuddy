@@ -47,7 +47,7 @@ func (e *Empty) GetTorrentName(ctx context.Context, hash string) (string, error)
 }
 
 // ListTorrentsStatus implements Downloader.
-func (e *Empty) ListTorrentsStatus(ctx context.Context) ([]DownloadStatus, error) {
+func (e *Empty) ListTorrentsStatus(ctx context.Context, hashes []string) ([]DownloadStatus, error) {
 	return nil, nil
 }
 

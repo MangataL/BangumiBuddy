@@ -72,7 +72,7 @@ type GetFileTransferredReq struct {
 }
 
 type ListFileTransferredReq struct {
-	OriginsOnly    bool // 仅查询源文件、目标文件和所属番剧季度
+	OriginFiles    []string // nil 不限制，显式空列表不匹配任何记录
 	NewFile        string
 	SubscriptionID string
 	BangumiName    string

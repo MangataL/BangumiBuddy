@@ -3,8 +3,10 @@ package downloader
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -60,7 +62,7 @@ func (s *stubDownloader) GetTorrentName(_ context.Context, hash string) (string,
 	}
 	return "name-" + hash, nil
 }
-func (s *stubDownloader) ListTorrentsStatus(context.Context) ([]DownloadStatus, error) {
+func (s *stubDownloader) ListTorrentsStatus(context.Context, []string) ([]DownloadStatus, error) {
 	return nil, nil
 }
 func (s *stubDownloader) SetTorrentFilePriorities(context.Context, string, []TorrentFileSelection) error {
@@ -257,12 +259,18 @@ func TestManagerDownloadNewAndExisting(t *testing.T) {
 type monitoredDownload struct {
 	stubDownloader
 	report          DownloadStatus
+	listCalls       [][]string
+	beforeList      func()
 	beforeFileNames func()
 	completedFiles  []string
 	completedErr    error
 }
 
-func (m *monitoredDownload) ListTorrentsStatus(context.Context) ([]DownloadStatus, error) {
+func (m *monitoredDownload) ListTorrentsStatus(_ context.Context, hashes []string) ([]DownloadStatus, error) {
+	m.listCalls = append(m.listCalls, hashes)
+	if m.beforeList != nil {
+		m.beforeList()
+	}
 	return []DownloadStatus{m.report}, nil
 }
 
@@ -407,4 +415,157 @@ func TestMonitorPreservesReadyMagnetInventory(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, state.Status, row.Status)
 	require.Equal(t, state.FileNames, row.FileNames)
+}
+
+func TestMonitorSkipsHistoryAndRechecksChangedRows(t *testing.T) {
+	ctx := t.Context()
+	db, err := gorm.Open(sqlitedriver.Open(filepath.Join(t.TempDir(), "monitor.db")), &gorm.Config{})
+	require.NoError(t, err)
+	raw, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = raw.Close() })
+	op := NewTorrentOperator(db)
+	for i := range 50 {
+		require.NoError(t, op.Save(ctx, Torrent{Hash: fmt.Sprintf("history-%d", i), Status: TorrentStatusTransferred}))
+	}
+	require.NoError(t, op.Save(ctx, Torrent{Hash: "error", Status: TorrentStatusTransferredError}))
+	require.NoError(t, op.Save(ctx, Torrent{Hash: "ready", TaskID: "magnet", Status: TorrentStatusDownloaded, FileNames: []string{"ready.mkv"}}))
+	dl := &monitoredDownload{report: DownloadStatus{Hash: "history-1", Status: TorrentStatusDownloading}}
+	m := NewManager(Dependency{Downloader: dl, TorrentOperator: op, Events: &events.Bus{}})
+	var reads atomic.Int32
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:reads", func(*gorm.DB) { reads.Add(1) }))
+	m.checkDownloadStatus()
+	assert.Empty(t, dl.listCalls, "没有候选种子时不应访问下载器")
+	assert.Equal(t, int32(1), reads.Swap(0))
+
+	require.NoError(t, op.Save(ctx, Torrent{Hash: "live", Status: TorrentStatusDownloading}))
+	dl.report = DownloadStatus{Hash: "live", Status: TorrentStatusDownloading}
+	m.checkDownloadStatus()
+	assert.Equal(t, int32(1), reads.Swap(0), "状态未变时不应逐个查库")
+	assert.Equal(t, [][]string{{"live"}}, dl.listCalls)
+	dl.report.Status = TorrentStatusDownloadPaused
+	dl.beforeList = func() { require.NoError(t, op.SetTorrentStatus(ctx, "live", TorrentStatusTransferred, "moved", nil)) }
+	m.checkDownloadStatus()
+	current, err := op.Get(ctx, "live")
+	require.NoError(t, err)
+	assert.Equal(t, TorrentStatusTransferred, current.Status)
+	assert.Equal(t, "moved", current.StatusDetail)
+}
+
+func TestMonitorMatchesNormalizedHashAndUpdatesOriginalRecord(t *testing.T) {
+	ctx := t.Context()
+	db, err := gorm.Open(sqlitedriver.Open(filepath.Join(t.TempDir(), "case.db")), &gorm.Config{})
+	require.NoError(t, err)
+	raw, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = raw.Close() })
+	op := NewTorrentOperator(db)
+	require.NoError(t, op.Save(ctx, Torrent{Hash: "ABc", Status: TorrentStatusDownloading}))
+	client := &monitoredDownload{report: DownloadStatus{Hash: "abc", Status: TorrentStatusDownloadPaused}}
+	NewManager(Dependency{Downloader: client, TorrentOperator: op, Events: &events.Bus{}}).checkDownloadStatus()
+	assert.Equal(t, [][]string{{"abc"}}, client.listCalls)
+	row, err := op.Get(ctx, "ABc")
+	require.NoError(t, err)
+	assert.Equal(t, TorrentStatusDownloadPaused, row.Status)
+}
+
+func TestMonitorResolvesCaseVariantsBeforeUpdating(t *testing.T) {
+	for _, tc := range []struct {
+		name, other, report, changed string
+		otherStatus                  TorrentStatus
+	}{
+		{"exact already transferred", "abc", "abc", "", TorrentStatusTransferred},
+		{"exact also active", "abc", "abc", "abc", TorrentStatusDownloading},
+		{"ambiguous fallback", "aBC", "abc", "", TorrentStatusDownloading},
+		{"exact response is mixed case", "abc", "ABc", "ABc", TorrentStatusDownloading},
+		{"second matching key is terminal", "aBC", "abc", "", TorrentStatusTransferred},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := gorm.Open(sqlitedriver.Open(":memory:"), &gorm.Config{})
+			require.NoError(t, err)
+			raw, err := db.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = raw.Close() })
+			op := NewTorrentOperator(db)
+			original := []Torrent{
+				{Hash: tc.other, SubscriptionID: "other", RSSGUID: "from-other", Status: tc.otherStatus},
+				{Hash: "ABc", SubscriptionID: "alias", RSSGUID: "from-alias", Status: TorrentStatusDownloading},
+			}
+			for _, row := range original {
+				require.NoError(t, op.Save(ctx, row))
+			}
+			client := &monitoredDownload{report: DownloadStatus{Hash: tc.report, Status: TorrentStatusDownloaded}, completedFiles: []string{"selected.mkv"}}
+			bus := &events.Bus{}
+			var changed []events.TorrentDownloadStatusChanged
+			bus.TorrentDownloadStatusChanged.Subscribe(func(_ context.Context, e events.TorrentDownloadStatusChanged) error {
+				changed = append(changed, e)
+				return nil
+			})
+			NewManager(Dependency{Downloader: client, TorrentOperator: op, Events: bus}).checkDownloadStatus()
+			if len(client.listCalls) > 0 {
+				assert.Equal(t, [][]string{{"abc"}}, client.listCalls)
+			}
+			for _, row := range original {
+				saved, err := op.Get(ctx, row.Hash)
+				require.NoError(t, err)
+				if row.Hash == tc.changed {
+					require.Len(t, changed, 1)
+					assert.Equal(t, row.Hash, changed[0].Hash)
+					assert.Equal(t, row.RSSGUID, changed[0].RSSGUID)
+					assert.Equal(t, TorrentStatusDownloaded, saved.Status)
+					assert.Equal(t, client.completedFiles, saved.FileNames)
+				} else {
+					assert.Equal(t, row.Status, saved.Status)
+					assert.Empty(t, saved.FileNames)
+				}
+			}
+			if tc.changed == "" {
+				assert.Empty(t, changed)
+			}
+		})
+	}
+}
+
+type caseMonitorDownloads struct{ stubDownloader }
+
+func (c caseMonitorDownloads) ListTorrentsStatus(_ context.Context, hashes []string) ([]DownloadStatus, error) {
+	rows := make([]DownloadStatus, 0, len(hashes))
+	for _, hash := range hashes {
+		rows = append(rows, DownloadStatus{Hash: hash, Status: TorrentStatusDownloadPaused})
+	}
+	return rows, nil
+}
+
+func TestMonitorBatchesLegacyAliasChecks(t *testing.T) {
+	ctx := t.Context()
+	db, err := gorm.Open(sqlitedriver.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	raw, err := db.DB()
+	require.NoError(t, err)
+	raw.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = raw.Close() })
+	op := NewTorrentOperator(db)
+	var rows []torrentSchema
+	for i := range 501 {
+		rows = append(rows, torrentSchema{Hash: fmt.Sprintf("A%039x", i), Status: string(TorrentStatusDownloading)})
+		if i < 500 {
+			rows = append(rows, torrentSchema{Hash: fmt.Sprintf("a%039x", i), Status: string(TorrentStatusTransferred)})
+		}
+	}
+	require.NoError(t, db.CreateInBatches(&rows, 100).Error)
+	var reads, changes atomic.Int32
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:legacy-reads", func(*gorm.DB) { reads.Add(1) }))
+	bus := &events.Bus{}
+	bus.TorrentDownloadStatusChanged.Subscribe(func(_ context.Context, _ events.TorrentDownloadStatusChanged) error {
+		changes.Add(1)
+		return nil
+	})
+	NewManager(Dependency{Downloader: &caseMonitorDownloads{}, TorrentOperator: op, Events: bus}).checkDownloadStatus()
+	t.Logf("legacy=501 conflicts=500 reads=%d events=%d", reads.Load(), changes.Load())
+	assert.LessOrEqual(t, reads.Load(), int32(4), "一次候选查询、至多两批确认归属、一次锁内复查")
+	assert.Equal(t, int32(1), changes.Load())
+	changed, err := op.Get(ctx, fmt.Sprintf("A%039x", 500))
+	require.NoError(t, err)
+	assert.Equal(t, TorrentStatusDownloadPaused, changed.Status)
 }

@@ -266,6 +266,21 @@ func (mr *MockTorrentOperatorMockRecorder) List(ctx, filter interface{}) *gomock
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "List", reflect.TypeOf((*MockTorrentOperator)(nil).List), ctx, filter)
 }
 
+// ListStates mocks base method.
+func (m *MockTorrentOperator) ListStates(ctx context.Context, filter TorrentFilter) ([]TorrentState, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListStates", ctx, filter)
+	ret0, _ := ret[0].([]TorrentState)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListStates indicates an expected call of ListStates.
+func (mr *MockTorrentOperatorMockRecorder) ListStates(ctx, filter interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListStates", reflect.TypeOf((*MockTorrentOperator)(nil).ListStates), ctx, filter)
+}
+
 // Save mocks base method.
 func (m *MockTorrentOperator) Save(ctx context.Context, torrent Torrent) error {
 	m.ctrl.T.Helper()
@@ -307,4 +322,33 @@ func (m *MockTorrentOperator) SummarizeTransferAttemptedSubscriptions(ctx contex
 func (mr *MockTorrentOperatorMockRecorder) SummarizeTransferAttemptedSubscriptions(ctx, subscriptionIDs, includeNames interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SummarizeTransferAttemptedSubscriptions", reflect.TypeOf((*MockTorrentOperator)(nil).SummarizeTransferAttemptedSubscriptions), ctx, subscriptionIDs, includeNames)
+}
+
+// UniqueTorrentHashes mocks base method.
+func (m *MockTorrentOperator) UniqueTorrentHashes(ctx context.Context, hashes []string) (map[string]string, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UniqueTorrentHashes", ctx, hashes)
+	ret0, _ := ret[0].(map[string]string)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UniqueTorrentHashes indicates an expected call of UniqueTorrentHashes.
+func (mr *MockTorrentOperatorMockRecorder) UniqueTorrentHashes(ctx, hashes interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UniqueTorrentHashes", reflect.TypeOf((*MockTorrentOperator)(nil).UniqueTorrentHashes), ctx, hashes)
+}
+
+// VisitTransferredFiles mocks base method.
+func (m *MockTorrentOperator) VisitTransferredFiles(ctx context.Context, subscriptionIDs []string, visit func(Torrent)) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "VisitTransferredFiles", ctx, subscriptionIDs, visit)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// VisitTransferredFiles indicates an expected call of VisitTransferredFiles.
+func (mr *MockTorrentOperatorMockRecorder) VisitTransferredFiles(ctx, subscriptionIDs, visit interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "VisitTransferredFiles", reflect.TypeOf((*MockTorrentOperator)(nil).VisitTransferredFiles), ctx, subscriptionIDs, visit)
 }

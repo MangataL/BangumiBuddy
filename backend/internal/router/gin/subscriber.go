@@ -2,11 +2,13 @@ package gin
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber/washer"
+	"github.com/MangataL/BangumiBuddy/internal/web"
 )
 
 const (
@@ -62,21 +64,42 @@ func (r *Router) GetBangumi(c *gin.Context) {
 	c.JSON(http.StatusOK, bangumi)
 }
 
+type bangumiCard struct {
+	BangumiName   string                        `json:"bangumiName"`
+	Season        int                           `json:"season"`
+	PosterURL     string                        `json:"posterURL"`
+	AirWeekday    time.Weekday                  `json:"airWeekday"`
+	ReleaseGroups []web.ReleaseGroupSubsription `json:"releaseGroups"`
+}
+
 // ListBangumisBase 列出所有订阅
-// GET /apis/v1/bangumis/base?fuzz_name=xxx&active=true
+// GET /apis/v1/bangumis/base?fuzz_name=xxx&active=true&summary=true
 func (r *Router) ListBangumisBase(c *gin.Context) {
-	var req subscriber.ListBangumiReq
+	var req struct {
+		subscriber.ListBangumiReq
+		Summary bool `form:"summary"`
+	}
 	if err := c.ShouldBindQuery(&req); err != nil {
 		writeError(c, err)
 		return
 	}
-	bangumiList, err := r.web.ListBangumis(c.Request.Context(), req)
+	req.CardsOnly = req.Summary
+	bangumiList, err := r.web.ListBangumis(c.Request.Context(), req.ListBangumiReq)
 	if err != nil {
 		writeError(c, err)
 		return
 	}
 
-	c.JSON(http.StatusOK, bangumiList)
+	if !req.CardsOnly {
+		c.JSON(http.StatusOK, bangumiList)
+		return
+	}
+	cards := make([]bangumiCard, len(bangumiList))
+	for i, b := range bangumiList {
+		cards[i] = bangumiCard{BangumiName: b.BangumiName, Season: b.Season, PosterURL: b.PosterURL,
+			AirWeekday: b.AirWeekday, ReleaseGroups: b.ReleaseGroups}
+	}
+	c.JSON(http.StatusOK, cards)
 }
 
 // ListCleanableSubscriptions GET /apis/v1/bangumis/cleanable?active=true

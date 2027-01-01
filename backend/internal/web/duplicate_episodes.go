@@ -29,20 +29,18 @@ func sortReleaseGroups(groups []ReleaseGroupSubsription) {
 	})
 }
 
-func indexActiveTransferOrigins(
-	transferredFiles []transfer.FileTransferred,
-) (map[string]struct{}, map[episode.SeasonKey]bool) {
-	activeOrigins := make(map[string]struct{}, len(transferredFiles))
-	hasActiveByProject := make(map[episode.SeasonKey]bool)
-	for _, tf := range transferredFiles {
+func (w *Web) activeTransferSources(ctx context.Context) (map[string]struct{}, map[episode.SeasonKey]bool, error) {
+	origins := make(map[string]struct{})
+	seasons := make(map[episode.SeasonKey]bool)
+	err := w.transfer.VisitActiveSources(ctx, func(tf transfer.FileTransferred) {
 		if tf.OriginFile != "" {
-			activeOrigins[filepath.Clean(tf.OriginFile)] = struct{}{}
+			origins[filepath.Clean(tf.OriginFile)] = struct{}{}
 		}
-		if tf.BangumiName != "" && tf.Season > 0 && (tf.OriginFile != "" || tf.NewFile != "") {
-			hasActiveByProject[episode.SeasonKey{Name: tf.BangumiName, Season: tf.Season}] = true
+		if tf.BangumiName != "" && tf.Season > 0 {
+			seasons[episode.SeasonKey{Name: tf.BangumiName, Season: tf.Season}] = true
 		}
-	}
-	return activeOrigins, hasActiveByProject
+	})
+	return origins, seasons, err
 }
 
 func hasOnlyInactiveMedia(t downloader.Torrent, activeOrigins map[string]struct{}) bool {
@@ -52,7 +50,7 @@ func hasOnlyInactiveMedia(t downloader.Torrent, activeOrigins map[string]struct{
 			continue
 		}
 		hasMedia = true
-		if _, active := activeOrigins[filepath.Clean(filepath.Join(t.Path, f))]; active {
+		if _, active := activeOrigins[filepath.Join(t.Path, f)]; active {
 			return false
 		}
 	}
@@ -84,11 +82,10 @@ func (w *Web) detectDuplicateProjects(ctx context.Context, bangumis []subscriber
 		return make(map[episode.SeasonKey]bool), nil
 	}
 
-	transferredFiles, err := w.transfer.ListTransferFiles(ctx, transfer.ListFileTransferredReq{OriginsOnly: true})
+	activeOrigins, hasActiveByProject, err := w.activeTransferSources(ctx)
 	if err != nil {
 		return nil, err
 	}
-	activeOrigins, hasActiveByProject := indexActiveTransferOrigins(transferredFiles)
 	projects := make(map[string]episode.SeasonKey, len(bangumis))
 	subIDs := make([]string, 0, len(bangumis))
 	for _, b := range bangumis {
@@ -98,57 +95,31 @@ func (w *Web) detectDuplicateProjects(ctx context.Context, bangumis []subscriber
 			subIDs = append(subIDs, b.SubscriptionID)
 		}
 	}
-	if len(subIDs) == 0 {
-		return make(map[episode.SeasonKey]bool), nil
-	}
-
-	torrents, _, err := w.torrentOperator.List(ctx, downloader.TorrentFilter{
-		SubscriptionIDs: subIDs,
-		Statuses:        []downloader.TorrentStatus{downloader.TorrentStatusTransferred},
-		FilesOnly:       true,
-	})
-	if err != nil {
-		return nil, err
-	}
-
 	result := make(map[episode.SeasonKey]bool)
-	for _, t := range torrents {
+	if len(subIDs) == 0 {
+		return result, nil
+	}
+	err = w.torrentOperator.VisitTransferredFiles(ctx, subIDs, func(t downloader.Torrent) {
 		key, ok := projects[t.SubscriptionID]
 		if ok && !result[key] && hasOnlyInactiveMedia(t, activeOrigins) {
 			result[key] = true
 		}
-	}
-	return result, nil
+	})
+	return result, err
 }
 
-func (w *Web) findDuplicateEpisodes(ctx context.Context, subByID map[string]subscriber.Bangumi, torrents []downloader.Torrent) map[int]bool {
-	duplicates := make(map[int]bool)
-	firstGroupByEp := make(map[int]string)
-
-	for _, t := range torrents {
-		sub, ok := subByID[t.SubscriptionID]
-		if !ok {
+func (s torrentSeason) recordEpisodes(firstGroup map[int]string, group string, files []episode.ParsedTorrentFile) {
+	for _, file := range files {
+		ep := file.Episode
+		if ep <= 0 || s.duplicates[ep] {
 			continue
 		}
-		groupKey := episode.ReleaseGroupKey(sub)
-		parsedFiles, _ := episode.ParseTorrentMediaFiles(ctx, w.bfParser, sub, t)
-		for _, pf := range parsedFiles {
-			ep := pf.Episode
-			if ep <= 0 || duplicates[ep] {
-				continue
-			}
-			firstGroup, seen := firstGroupByEp[ep]
-			if !seen {
-				firstGroupByEp[ep] = groupKey
-				continue
-			}
-			if firstGroup != groupKey {
-				duplicates[ep] = true
-			}
+		if first, seen := firstGroup[ep]; !seen {
+			firstGroup[ep] = group
+		} else if first != group {
+			s.duplicates[ep] = true
 		}
 	}
-
-	return duplicates
 }
 
 func lookupActiveTransferForEpisode(
@@ -315,32 +286,29 @@ func summarizeParsedFileStatuses(
 	return activeCount, supersededCount, activeGroupsSet
 }
 
-func (w *Web) enrichTorrentStatus(
-	ctx context.Context,
+func (s torrentSeason) enrichTorrentStatus(
 	bangumi subscriber.Bangumi,
 	torrent downloader.Torrent,
-	subByID map[string]subscriber.Bangumi,
-	duplicateEpisodes map[int]bool,
+	parsedFiles []episode.ParsedTorrentFile,
 	activeByOrigin map[string]transfer.FileTransferred,
 	activeByNewFileID map[string]transfer.FileTransferred,
 	out *Torrent,
 ) {
-	parsedFiles, _ := episode.ParseTorrentMediaFiles(ctx, w.bfParser, bangumi, torrent)
 	if len(parsedFiles) == 0 {
-		out.Duplicated = out.SeasonEpisode != nil && out.Episode > 0 && duplicateEpisodes[out.Episode]
+		out.Duplicated = out.SeasonEpisode != nil && out.Episode > 0 && s.duplicates[out.Episode]
 		if out.Status == downloader.TorrentStatusTransferred {
 			out.EffectiveStatus = TorrentEffectiveStatusNone
 		}
 		return
 	}
 
-	out.Duplicated = hasDuplicateParsedEpisode(parsedFiles, duplicateEpisodes)
+	out.Duplicated = hasDuplicateParsedEpisode(parsedFiles, s.duplicates)
 	if out.Status != downloader.TorrentStatusTransferred {
 		return
 	}
 
 	activeCount, supersededCount, activeGroupsSet := summarizeParsedFileStatuses(
-		bangumi, torrent, parsedFiles, subByID, activeByOrigin, activeByNewFileID,
+		bangumi, torrent, parsedFiles, s.subs, activeByOrigin, activeByNewFileID,
 	)
 	applyEffectiveTorrentStatus(out, len(parsedFiles), activeCount, supersededCount, activeGroupsSet)
 }
@@ -499,13 +467,17 @@ func (w *Web) GetBangumiEpisodes(ctx context.Context, subscriptionID string) (Ba
 		return BangumiEpisodesResp{}, err
 	}
 
+	media, err := w.previewMedia(ctx, torrents)
+	if err != nil {
+		return BangumiEpisodesResp{}, err
+	}
 	buckets := make(map[int]*episodeBucket)
-	for _, t := range torrents {
+	for i, t := range torrents {
 		sub, ok := subByID[t.SubscriptionID]
 		if !ok {
 			continue
 		}
-		names := w.mediaFileNames(ctx, t)
+		names := media[i]
 		groupKey := episode.ReleaseGroupKey(sub)
 		for _, name := range names {
 			path := filepath.Join(t.Path, name)

@@ -23,6 +23,7 @@ import (
 	"github.com/MangataL/BangumiBuddy/internal/magnet"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
 	"github.com/MangataL/BangumiBuddy/pkg/bangumifile"
+	"github.com/MangataL/BangumiBuddy/pkg/errs"
 	"github.com/MangataL/BangumiBuddy/pkg/log"
 	"github.com/MangataL/BangumiBuddy/pkg/subtitle"
 	"github.com/MangataL/BangumiBuddy/pkg/utils"
@@ -90,6 +91,7 @@ type TransferFilesRepo interface {
 	Set(ctx context.Context, fileTransferred FileTransferred) error
 	Get(ctx context.Context, req GetFileTransferredReq) (FileTransferred, error)
 	List(ctx context.Context, req ListFileTransferredReq) ([]FileTransferred, error)
+	VisitActiveSources(ctx context.Context, visit func(FileTransferred)) error
 	Del(ctx context.Context, req DeleteFileTransferredReq) error
 }
 
@@ -1442,6 +1444,10 @@ func (t *Transfer) transferWhole(ctx context.Context, hash string, automatic boo
 	if automatic && torrent.Status != downloader.TorrentStatusDownloaded && torrent.Status != downloader.TorrentStatusTransferredError {
 		return nil
 	}
+	// 下载器可能已显示完成，但本地已选文件还未同步。空转移不能写入终态或发完成事件。
+	if torrent.SubscriptionID != "" && len(torrent.FileNames) == 0 {
+		return errs.NewBadRequest("种子文件清单尚未就绪，请等待同步后重试")
+	}
 	return t.transferTorrent(ctx, torrent, automatic)
 }
 
@@ -1495,18 +1501,12 @@ func (t *Transfer) deleteOwnedUnderTargetLock(ctx context.Context, cleanOrigin, 
 	return true, nil
 }
 
-func (t *Transfer) GetTransferFile(ctx context.Context, filePath string) (string, error) {
-	tf, err := t.transferFiles.Get(ctx, GetFileTransferredReq{
-		OriginFile: filePath,
-	})
-	if err != nil {
-		return "", errors.WithMessage(err, "获取转移文件失败")
-	}
-	return tf.NewFile, nil
-}
-
 func (t *Transfer) ListTransferFiles(ctx context.Context, req ListFileTransferredReq) ([]FileTransferred, error) {
 	return t.transferFiles.List(ctx, req)
+}
+
+func (t *Transfer) VisitActiveSources(ctx context.Context, visit func(FileTransferred)) error {
+	return t.transferFiles.VisitActiveSources(ctx, visit)
 }
 
 func (t *Transfer) DeleteTransferCache(ctx context.Context, req DeleteFileTransferredReq) error {

@@ -7,7 +7,9 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -64,7 +66,7 @@ type Repository interface {
 	Delete(ctx context.Context, id string) error
 	UpdateLastAirEpisode(ctx context.Context, subscriptionID string, episode int) error
 	UpdateEpisodeTotalNum(ctx context.Context, subscriptionID string, episodeTotalNum int) error
-	ApplyLastAirEpisodeOffset(ctx context.Context, subscriptionID string, episodeOffset int) error
+	UpdateSettings(ctx context.Context, bangumi Bangumi) error
 	StopSubscription(ctx context.Context, id string) error
 }
 
@@ -74,8 +76,8 @@ type RSSRecordRepository interface {
 	IsProcessed(ctx context.Context, subscriptionID string, guid string) (bool, error)
 	// MarkProcessed 标记RSS条目为已处理
 	MarkProcessed(ctx context.Context, subscriptionID string, guid ...string) error
-	// ListProcessedGUIDs 获取订阅下所有已处理的GUID
-	ListProcessedGUIDs(ctx context.Context, subscriptionID string) ([]string, error)
+	// FindProcessedGUIDs 从指定 GUID 中查找已处理的条目。
+	FindProcessedGUIDs(ctx context.Context, subscriptionID string, guids []string) (map[string]bool, error)
 	// DeleteProcessed 删除RSS条目处理记录
 	DeleteProcessed(ctx context.Context, subscriptionID string, guid ...string) error
 }
@@ -98,6 +100,7 @@ type Subscriber struct {
 	events     *events.Bus
 
 	rssTicker *time.Ticker
+	writes    sync.Map // 仅存放正在提交或删除的订阅 ID 与完成信号。
 }
 
 func (s *Subscriber) ParseRSS(ctx context.Context, req ParserRSSReq) (ParseRSSRsp, error) {
@@ -195,7 +198,7 @@ func (s *Subscriber) List(ctx context.Context, req ListBangumiReq) ([]Bangumi, e
 	return s.repo.List(ctx, req)
 }
 
-// StopSubscribe implements Subscriber.
+// UpdateSubscription 更新已有订阅，不允许元数据查询期间被删除的订阅重新入库。
 func (s *Subscriber) UpdateSubscription(ctx context.Context, req UpdateSubscribeReq) error {
 	if err := validateUpdateSubscribeReq(req); err != nil {
 		return err
@@ -215,36 +218,21 @@ func (s *Subscriber) UpdateSubscription(ctx context.Context, req UpdateSubscribe
 		overview = bm.Overview
 		genres = bm.Genres
 	}
-	bangumi := Bangumi{
-		SubscriptionID:  oldBangumi.SubscriptionID,
-		RSSLink:         oldBangumi.RSSLink,
+	settings := Bangumi{
+		SubscriptionID:  req.SubscriptionID,
 		Active:          req.Active,
 		IncludeRegs:     req.IncludeRegs,
 		ExcludeRegs:     req.ExcludeRegs,
 		EpisodeOffset:   req.EpisodeOffset,
 		Priority:        req.Priority,
-		Season:          oldBangumi.Season,
-		TMDBID:          oldBangumi.TMDBID,
-		ReleaseGroup:    oldBangumi.ReleaseGroup,
 		EpisodeLocation: req.EpisodeLocation,
 		EpisodeTotalNum: req.EpisodeTotalNum,
 		AirWeekday:      req.AirWeekday,
-		LastAirEpisode:  oldBangumi.LastAirEpisode,
-		PosterURL:       oldBangumi.PosterURL,
-		BackdropURL:     oldBangumi.BackdropURL,
 		Overview:        overview,
 		Genres:          genres,
-		Name:            oldBangumi.Name,
-		Year:            oldBangumi.Year,
-		CreatedAt:       oldBangumi.CreatedAt,
 	}
-	if err := s.repo.Save(ctx, bangumi); err != nil {
+	if err := s.repo.UpdateSettings(ctx, settings); err != nil {
 		return errors.WithMessage(err, "更新订阅失败")
-	}
-	if oldBangumi.EpisodeOffset != req.EpisodeOffset {
-		if err := s.repo.ApplyLastAirEpisodeOffset(ctx, oldBangumi.SubscriptionID, req.EpisodeOffset-oldBangumi.EpisodeOffset); err != nil {
-			return errors.WithMessage(err, "更新最新集数失败，请重试")
-		}
 	}
 	return nil
 }
@@ -256,11 +244,38 @@ func validateUpdateSubscribeReq(req UpdateSubscribeReq) error {
 	return nil
 }
 
-func (s *Subscriber) DeleteSubscription(ctx context.Context, id string) error {
+// 同组的下载提交、标记与删除必须串行。等待可取消，其他组和读取操作不受影响。
+func (s *Subscriber) withSubscriptionWrite(ctx context.Context, id string, write func() error) error {
+	done := make(chan struct{})
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		active, busy := s.writes.LoadOrStore(id, done)
+		if !busy {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-active.(chan struct{}):
+		}
+	}
+	defer close(done)
+	defer s.writes.Delete(id)
+	return write()
+}
+
+func (s *Subscriber) DeleteSubscription(ctx context.Context, id string, cleanup func() error) error {
 	if id == "" {
 		return errs.NewBadRequest("订阅ID不能为空")
 	}
-	return s.repo.Delete(ctx, id)
+	return s.withSubscriptionWrite(ctx, id, func() error {
+		if err := cleanup(); err != nil {
+			return err
+		}
+		return s.repo.Delete(ctx, id)
+	})
 }
 
 func (s *Subscriber) Start(ctx context.Context) {
@@ -343,25 +358,14 @@ func (s *Subscriber) submitRSSDownload(ctx context.Context, bangumi *Bangumi, it
 	return nil
 }
 
-func (s *Subscriber) shouldSkipRSSItem(ctx context.Context, bangumi *Bangumi, item RSSItem) (bool, error) {
-	if !s.matchesFilters(ctx, item.displayTitle(), bangumi.IncludeRegs, bangumi.ExcludeRegs) {
-		return true, nil
-	}
-	downloaded, err := s.isAlreadyDownloaded(ctx, bangumi.SubscriptionID, item.GUID)
+func (s *Subscriber) processRSSItem(ctx context.Context, bangumi *Bangumi, item RSSItem) error {
+	downloaded, err := s.rssRecord.IsProcessed(ctx, bangumi.SubscriptionID, item.GUID)
 	if err != nil {
-		return false, fmt.Errorf("检查下载状态失败 [%s]: %w", item.GUID, err)
+		return fmt.Errorf("检查下载状态失败 [%s]: %w", item.GUID, err)
 	}
 	if downloaded {
 		log.Infof(ctx, "种子已经处理，跳过 [%s]", item.GUID)
-		return true, nil
-	}
-	return false, nil
-}
-
-func (s *Subscriber) processRSSItem(ctx context.Context, bangumi *Bangumi, item RSSItem) error {
-	skip, err := s.shouldSkipRSSItem(ctx, bangumi, item)
-	if err != nil || skip {
-		return err
+		return nil
 	}
 
 	hash := item.InfoHash
@@ -379,54 +383,99 @@ func (s *Subscriber) processRSSItem(ctx context.Context, bangumi *Bangumi, item 
 	return nil
 }
 
+func (s *Subscriber) processedRSSItems(ctx context.Context, subscriptionID string, items []RSSItem) (map[string]bool, error) {
+	guids := make([]string, len(items))
+	for i, item := range items {
+		guids[i] = item.GUID
+	}
+	return s.rssRecord.FindProcessedGUIDs(ctx, subscriptionID, guids)
+}
+
 func (s *Subscriber) handleBangumiSubscription(ctx context.Context, bangumi *Bangumi) error {
 	rss, err := s.rssParser.Parse(ctx, bangumi.RSSLink)
 	if err != nil {
 		return fmt.Errorf("解析RSS失败 [%s]: %w", bangumi.Name, err)
 	}
 
-	var errs *multierror.Error
+	filters := s.compileRSSFilters(bangumi.IncludeRegs, bangumi.ExcludeRegs)
+	candidates := make([]RSSItem, 0, len(rss.Items))
 	for _, item := range rss.Items {
-		if err := s.processRSSItem(ctx, bangumi, item); err != nil {
-			errs = multierror.Append(errs, err)
+		if filters.matches(ctx, item.displayTitle()) {
+			candidates = append(candidates, item)
 		}
 	}
-	return errs.ErrorOrNil()
-}
-
-// matchesFilters 检查是否符合过滤规则
-func (s *Subscriber) matchesFilters(ctx context.Context, guid string, includeRegs, excludeRegs []string) bool {
-	includeRegs = append(includeRegs, s.config.IncludeRegs...)
-	excludeRegs = append(excludeRegs, s.config.ExcludeRegs...)
-	// 优先检查排除规则
-	for _, reg := range excludeRegs {
-		matched, err := regexp.MatchString(reg, guid)
-		if err == nil && matched {
-			log.Debugf(ctx, "%s 符合排除规则: %s", guid, reg)
-			return false // 符合排除规则，直接返回false
+	// 一次排除历史记录。真正提交前仍逐条复核，覆盖同一批次的重复 GUID 和并发标记。
+	var processed map[string]bool
+	if len(candidates) > 1 {
+		processed, err = s.processedRSSItems(ctx, bangumi.SubscriptionID, candidates)
+		if err != nil {
+			log.Warnf(ctx, "批量检查 RSS 记录失败，逐条检查: %v", err)
+			processed = nil
 		}
 	}
-
-	// 如果没有包含规则，默认包含所有
-	if len(includeRegs) == 0 {
+	pending := slices.DeleteFunc(candidates, func(item RSSItem) bool {
+		if !processed[item.GUID] {
+			return false
+		}
+		log.Infof(ctx, "种子已经处理，跳过 [%s]", item.GUID)
 		return true
+	})
+	if len(pending) == 0 {
+		return nil
 	}
-
-	// 有包含规则，必须全部匹配
-	for _, reg := range includeRegs {
-		matched, err := regexp.MatchString(reg, guid)
-		if err != nil || !matched {
-			log.Debugf(ctx, "%s 不符合包含规则: %s", guid, reg)
-			return false // 不符合包含规则，返回false
+	return s.withSubscriptionWrite(ctx, bangumi.SubscriptionID, func() error {
+		// 读取 RSS 时订阅可能已删除。仅有待提交项时复查一次，不在下载期间持有数据库事务。
+		if _, err := s.Get(ctx, bangumi.SubscriptionID); err != nil {
+			return err
 		}
-	}
-
-	return true
+		var failures *multierror.Error
+		for _, item := range pending {
+			if err := s.processRSSItem(ctx, bangumi, item); err != nil {
+				failures = multierror.Append(failures, err)
+			}
+		}
+		return failures.ErrorOrNil()
+	})
 }
 
-// isAlreadyDownloaded 检查种子是否已经下载过
-func (s *Subscriber) isAlreadyDownloaded(ctx context.Context, subscriptionID string, guid string) (bool, error) {
-	return s.rssRecord.IsProcessed(ctx, subscriptionID, guid)
+type rssFilters struct {
+	include, exclude []*regexp.Regexp
+	invalidInclude   bool
+}
+
+// 一次 RSS 读取共用一组规则。无效的排除规则被忽略，无效的包含规则不匹配任何条目。
+func (s *Subscriber) compileRSSFilters(include, exclude []string) rssFilters {
+	var filters rssFilters
+	for _, pattern := range slices.Concat(exclude, s.config.ExcludeRegs) {
+		if rule, err := regexp.Compile(pattern); err == nil {
+			filters.exclude = append(filters.exclude, rule)
+		}
+	}
+	for _, pattern := range slices.Concat(include, s.config.IncludeRegs) {
+		rule, err := regexp.Compile(pattern)
+		if err != nil {
+			filters.invalidInclude = true
+			break
+		}
+		filters.include = append(filters.include, rule)
+	}
+	return filters
+}
+
+func (filters rssFilters) matches(ctx context.Context, title string) bool {
+	for _, rule := range filters.exclude {
+		if rule.MatchString(title) {
+			log.Debugf(ctx, "%s 符合排除规则: %s", title, rule)
+			return false
+		}
+	}
+	for _, rule := range filters.include {
+		if !rule.MatchString(title) {
+			log.Debugf(ctx, "%s 不符合包含规则: %s", title, rule)
+			return false
+		}
+	}
+	return !filters.invalidInclude
 }
 
 // UpdateLastAirEpisode 更新番剧的最新集数
@@ -493,29 +542,13 @@ func (s *Subscriber) GetRSSMatch(ctx context.Context, subscriptionID string) ([]
 		return nil, fmt.Errorf("解析RSS失败: %w", err)
 	}
 
-	// 获取所有已处理的GUID
-	processedGUIDs, err := s.rssRecord.ListProcessedGUIDs(ctx, subscriptionID)
+	processedMap, err := s.processedRSSItems(ctx, subscriptionID, rss.Items)
 	if err != nil {
 		return nil, fmt.Errorf("获取已处理GUID失败: %w", err)
 	}
 
-	// 转换为map便于查找
-	processedMap := make(map[string]bool)
-	for _, guid := range processedGUIDs {
-		processedMap[guid] = true
-	}
-
-	matches := make([]RSSMatch, 0, len(rss.Items))
-	for _, item := range rss.Items {
-		matches = append(matches, RSSMatch{
-			Title:       item.Title,
-			GUID:        item.GUID,
-			Match:       s.matchesFilters(ctx, item.displayTitle(), bangumi.IncludeRegs, bangumi.ExcludeRegs),
-			Processed:   processedMap[item.GUID],
-			PublishedAt: item.PublishedAt,
-		})
-	}
-	return matches, nil
+	filters := s.compileRSSFilters(bangumi.IncludeRegs, bangumi.ExcludeRegs)
+	return filters.matchItems(ctx, rss.Items, processedMap), nil
 }
 
 func (s *Subscriber) PreviewRSSMatch(ctx context.Context, req PreviewRSSMatchReq) ([]RSSMatch, error) {
@@ -523,17 +556,22 @@ func (s *Subscriber) PreviewRSSMatch(ctx context.Context, req PreviewRSSMatchReq
 	if err != nil {
 		return nil, fmt.Errorf("解析RSS失败: %w", err)
 	}
-	matches := make([]RSSMatch, 0, len(rss.Items))
-	for _, item := range rss.Items {
+	filters := s.compileRSSFilters(req.IncludeRegs, req.ExcludeRegs)
+	return filters.matchItems(ctx, rss.Items, nil), nil
+}
+
+func (filters rssFilters) matchItems(ctx context.Context, items []RSSItem, processedMap map[string]bool) []RSSMatch {
+	matches := make([]RSSMatch, 0, len(items))
+	for _, item := range items {
 		matches = append(matches, RSSMatch{
 			Title:       item.Title,
 			GUID:        item.GUID,
-			Match:       s.matchesFilters(ctx, item.displayTitle(), req.IncludeRegs, req.ExcludeRegs),
-			Processed:   false,
+			Match:       filters.matches(ctx, item.displayTitle()),
+			Processed:   processedMap[item.GUID],
 			PublishedAt: item.PublishedAt,
 		})
 	}
-	return matches, nil
+	return matches
 }
 
 // HandleBangumiSubscription 运行订阅下载任务
@@ -547,10 +585,15 @@ func (s *Subscriber) HandleBangumiSubscription(ctx context.Context, subscription
 
 // MarkRSSRecord 标记RSS记录
 func (s *Subscriber) MarkRSSRecord(ctx context.Context, req MarkRSSRecordReq) error {
-	if req.Processed {
-		return s.rssRecord.MarkProcessed(ctx, req.SubscriptionID, req.GUIDs...)
-	}
-	return s.rssRecord.DeleteProcessed(ctx, req.SubscriptionID, req.GUIDs...)
+	return s.withSubscriptionWrite(ctx, req.SubscriptionID, func() error {
+		if _, err := s.Get(ctx, req.SubscriptionID); err != nil {
+			return err
+		}
+		if req.Processed {
+			return s.rssRecord.MarkProcessed(ctx, req.SubscriptionID, req.GUIDs...)
+		}
+		return s.rssRecord.DeleteProcessed(ctx, req.SubscriptionID, req.GUIDs...)
+	})
 }
 
 // GetSubscriptionCalendar 获取订阅日历

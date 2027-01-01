@@ -2,12 +2,16 @@ package qbittorrent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/autobrr/go-qbittorrent"
 	"github.com/glebarez/sqlite"
@@ -140,7 +144,7 @@ func TestInitLogsInOnlyOnce(t *testing.T) {
 
 func TestConvertTorrentsToDownloadStatusesPopulatesSavePath(t *testing.T) {
 	client := NewQBittorrent(Config{Host: "http://localhost"})
-	statuses := client.convertTorrentsToDownloadStatuses(context.Background(), []qbittorrent.Torrent{
+	statuses, err := client.convertTorrentsToDownloadStatuses(context.Background(), []qbittorrent.Torrent{
 		{
 			Hash:       "abc123",
 			Name:       "Show - 01.mkv",
@@ -164,6 +168,7 @@ func TestConvertTorrentsToDownloadStatusesPopulatesSavePath(t *testing.T) {
 			CompletionOn: 25,
 		},
 	})
+	require.NoError(t, err)
 	require.Len(t, statuses, 3)
 	require.Equal(t, "/downloads/moved/Show", statuses[0].SavePath)
 	require.Equal(t, downloader.TorrentStatusDownloading, statuses[0].Status)
@@ -260,4 +265,126 @@ func TestSupplementTorrent(t *testing.T) {
 			require.Equal(t, tc.change && !tc.ready, resumed.Load() == 1)
 		})
 	}
+}
+
+func TestDownloadStatusesBoundsQueryLengthAndKeepsAllResults(t *testing.T) {
+	var hashes []string
+	for i := 0; i < 350; i++ {
+		hashes = append(hashes, fmt.Sprintf("%040x", i))
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/torrents/tags":
+			fmt.Fprint(w, `["BangumiBuddy"]`)
+		case "/api/v2/torrents/info":
+			if len(r.RequestURI) > 8192 {
+				http.Error(w, "query too long", http.StatusRequestURITooLong)
+				return
+			}
+			var rows []map[string]string
+			for _, hash := range strings.Split(r.URL.Query().Get("hashes"), "|") {
+				rows = append(rows, map[string]string{"hash": hash})
+			}
+			_ = json.NewEncoder(w).Encode(rows)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client := NewQBittorrent(Config{Host: server.URL})
+	statuses, err := client.GetDownloadStatuses(t.Context(), hashes)
+	require.NoError(t, err)
+	var got []string
+	for _, s := range statuses {
+		got = append(got, s.Hash)
+	}
+	require.ElementsMatch(t, hashes, got)
+}
+
+func TestDownloadErrorsReadDetailsInOrder(t *testing.T) {
+	var torrents []qbittorrent.Torrent
+	for i := range 12 {
+		torrents = append(torrents, qbittorrent.Torrent{Hash: fmt.Sprint(i), State: qbittorrent.TorrentStateError})
+	}
+	torrents[1].State = qbittorrent.TorrentStateMissingFiles
+	torrents[4].State = qbittorrent.TorrentStateStoppedDl
+	var active, peak, calls atomic.Int32
+	overlap := make(chan struct{})
+	var once sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/torrents/tags":
+			fmt.Fprint(w, `["BangumiBuddy"]`)
+			return
+		case "/api/v2/torrents/info":
+			_ = json.NewEncoder(w).Encode(torrents)
+			return
+		case "/api/v2/torrents/properties":
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		calls.Add(1)
+		n := active.Add(1)
+		defer active.Add(-1)
+		for old := peak.Load(); n > old && !peak.CompareAndSwap(old, n); old = peak.Load() {
+		}
+		if n >= 2 {
+			once.Do(func() { close(overlap) })
+		}
+		select {
+		case <-overlap:
+		case <-time.After(2 * time.Second):
+			once.Do(func() { close(overlap) })
+		}
+		hash := r.URL.Query().Get("hash")
+		if hash == "3" { // 单条属性缺失仍然返回下载状态。
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"comment": "error " + hash})
+	}))
+	t.Cleanup(server.Close)
+	client := NewQBittorrent(Config{Host: server.URL})
+	got, err := client.GetDownloadStatuses(t.Context(), nil)
+	require.NoError(t, err)
+	require.Len(t, got, len(torrents))
+	require.EqualValues(t, 11, calls.Load())
+	require.Greater(t, peak.Load(), int32(1))
+	require.LessOrEqual(t, peak.Load(), int32(4))
+	for i, status := range got {
+		require.Equal(t, torrents[i].Hash, status.Hash)
+		if i == 4 {
+			require.Equal(t, downloader.TorrentStatusDownloadPaused, status.Status)
+			continue
+		}
+		require.Equal(t, downloader.TorrentStatusDownloadError, status.Status)
+		if i == 3 {
+			require.Empty(t, status.Error)
+			continue
+		}
+		require.Equal(t, "error "+status.Hash, status.Error)
+	}
+}
+
+func TestFileManifestForMixedCaseLocalHash(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/torrents/tags":
+			fmt.Fprint(w, `["BangumiBuddy"]`)
+		case "/api/v2/torrents/files":
+			if r.URL.Query().Get("hash") != "abc" {
+				http.NotFound(w, r)
+				return
+			}
+			fmt.Fprint(w, `[{"name":"episode.mkv","priority":1,"progress":1}]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client := NewQBittorrent(Config{Host: server.URL})
+	files, err := client.GetCompletedTorrentFileNames(t.Context(), "ABc")
+	require.NoError(t, err)
+	require.Equal(t, []string{"episode.mkv"}, files)
 }

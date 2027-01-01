@@ -7,9 +7,11 @@ import (
 	"mime/multipart"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/MangataL/BangumiBuddy/internal/downloader"
 	"github.com/MangataL/BangumiBuddy/internal/magnet"
 	"github.com/MangataL/BangumiBuddy/internal/transfer"
 	"github.com/MangataL/BangumiBuddy/internal/web"
@@ -76,8 +78,27 @@ func (r *Router) UpdateMagnetTask(c *gin.Context) {
 	c.Status(http.StatusOK)
 }
 
+type torrentSummary struct {
+	Hash string `json:"hash"`
+	Name string `json:"name"`
+	Size int64  `json:"size"`
+}
+
+type magnetTaskSummary struct {
+	TaskID               string                   `json:"taskID"`
+	Torrent              torrentSummary           `json:"torrent"`
+	CreatedAt            time.Time                `json:"createdAt"`
+	DownloadType         downloader.DownloadType  `json:"downloadType"`
+	Meta                 magnet.Meta              `json:"meta"`
+	Status               magnet.TaskStatus        `json:"status"`
+	DownloadStatus       downloader.TorrentStatus `json:"downloadStatus"`
+	DownloadStatusDetail string                   `json:"downloadStatusDetail"`
+	DownloadSpeed        int64                    `json:"downloadSpeed"`
+	Progress             float64                  `json:"progress"`
+}
+
 // ListMagnetTasks 列出磁力任务
-// GET /apis/v1/magnets?page=1&page_size=10
+// GET /apis/v1/magnets?page=1&page_size=10&summary=true
 func (r *Router) ListMagnetTasks(c *gin.Context) {
 	var req web.ListMagnetTasksReq
 	if err := c.ShouldBindQuery(&req); err != nil {
@@ -91,7 +112,20 @@ func (r *Router) ListMagnetTasks(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, resp)
+	if !req.Summary {
+		c.JSON(http.StatusOK, resp)
+		return
+	}
+	tasks := make([]magnetTaskSummary, len(resp.Tasks))
+	for i, t := range resp.Tasks {
+		tasks[i] = magnetTaskSummary{
+			TaskID: t.TaskID, CreatedAt: t.CreatedAt, DownloadType: t.DownloadType, Meta: t.Meta, Status: t.Status,
+			Torrent:        torrentSummary{Hash: t.Torrent.Hash, Name: t.Torrent.Name, Size: t.Torrent.Size},
+			DownloadStatus: t.DownloadStatus, DownloadStatusDetail: t.DownloadStatusDetail,
+			DownloadSpeed: t.DownloadSpeed, Progress: t.Progress,
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{"total": resp.Total, "tasks": tasks})
 }
 
 // GetMagnetTask 获取磁力任务

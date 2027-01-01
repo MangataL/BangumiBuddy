@@ -105,6 +105,9 @@ func (r *Repository) ListTasks(ctx context.Context, req magnet.ListTasksReq) ([]
 		return nil, 0, fmt.Errorf("统计磁力任务数量失败: %w", err)
 	}
 
+	if req.SummaryOnly {
+		db = db.Omit("torrent_files", "magnet_link")
+	}
 	db = req.Page.Apply(db)
 	db = req.Order.Apply(db)
 

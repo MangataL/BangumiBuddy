@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -55,7 +57,7 @@ type Downloader interface {
 	AddTorrent(ctx context.Context, torrentLink, savePath, stopCondition string) error
 	SetLocation(ctx context.Context, hash, savePath string) error
 	GetTorrentName(ctx context.Context, hash string) (string, error)
-	ListTorrentsStatus(ctx context.Context) ([]DownloadStatus, error)
+	ListTorrentsStatus(ctx context.Context, hashes []string) ([]DownloadStatus, error)
 	SetTorrentFilePriorities(ctx context.Context, hash string, files []TorrentFileSelection) error
 
 	// SupplementTorrent 只追加下载指定文件，返回本批就绪状态及补选后的总大小。
@@ -233,91 +235,137 @@ func (m *Manager) runMonitor(ctx context.Context) {
 	}
 }
 
-var downloadStatusTranslate = map[TorrentStatus]struct{}{
-	TorrentStatusDownloading:    {},
-	TorrentStatusDownloadError:  {},
-	TorrentStatusDownloaded:     {},
-	TorrentStatusDownloadPaused: {},
+var monitoredStatuses = []TorrentStatus{
+	TorrentStatusDownloading, TorrentStatusDownloadError, TorrentStatusDownloaded, TorrentStatusDownloadPaused,
 }
 
-// checkDownloadStatus 检查下载状态并更新数据库
+func needsMonitoring(t TorrentState) bool {
+	// 磁力任务的完成清单已就绪，qB 中其他文件的暂停状态不能撤销本次入库。
+	ready := t.TaskID != "" && t.Status == TorrentStatusDownloaded && t.HasFiles
+	return !ready && t.Hash != "" && slices.Contains(monitoredStatuses, t.Status)
+}
+
+func statusChanged(t TorrentState, status DownloadStatus) bool {
+	return t.Status != status.Status || (status.Status == TorrentStatusDownloadError && t.StatusDetail != status.Error)
+}
+
+func monitorTargets(torrents []TorrentState) (map[string]TorrentState, []string) {
+	// 下载器按小写键批量查询，本地记录、锁和事件仍按原始键区分。
+	candidates := make(map[string]TorrentState, len(torrents))
+	hashes := make([]string, 0, len(torrents))
+	seen := make(map[string]bool, len(torrents))
+	for _, t := range torrents {
+		if !needsMonitoring(t) {
+			continue
+		}
+		candidates[t.Hash] = t
+		hash := strings.ToLower(t.Hash)
+		if !seen[hash] {
+			hashes = append(hashes, hash)
+			seen[hash] = true
+		}
+	}
+	return candidates, hashes
+}
+
+// 只有下载器返回键没有精确命中时才查历史别名。不能根据待监控子集判断唯一性。
+func (m *Manager) resolveMonitorAliases(ctx context.Context, candidates map[string]TorrentState, statuses []DownloadStatus) {
+	var missing []string
+	for _, status := range statuses {
+		if _, ok := candidates[status.Hash]; !ok {
+			missing = append(missing, status.Hash)
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+	originals, err := m.torrentOp.UniqueTorrentHashes(ctx, missing)
+	if err != nil {
+		log.Warnf(ctx, "核对历史种子哈希失败，跳过非精确匹配: %v", err)
+		return
+	}
+	skipped := 0
+	for _, hash := range missing {
+		raw := originals[strings.ToLower(hash)]
+		if t, ok := candidates[raw]; ok {
+			candidates[hash] = t
+		} else {
+			skipped++
+		}
+	}
+	if skipped > 0 {
+		log.Warnf(ctx, "跳过 %d 个无法唯一对应待监控记录的下载器哈希", skipped)
+	}
+}
+
 func (m *Manager) checkDownloadStatus() {
 	ctx := log.NewContext()
 	started := time.Now()
-	statuses, err := m.downloader.ListTorrentsStatus(ctx)
+	torrents, err := m.torrentOp.ListStates(ctx, TorrentFilter{Statuses: monitoredStatuses})
+	if err != nil {
+		log.Errorf(ctx, "获取待监控种子失败: %v", err)
+		return
+	}
+	candidates, hashes := monitorTargets(torrents)
+	if len(hashes) == 0 {
+		return
+	}
+	statuses, err := m.downloader.ListTorrentsStatus(ctx, hashes)
 	if err != nil {
 		log.Errorf(ctx, "获取种子列表失败: %v", err)
 		return
 	}
-	if len(statuses) == 0 {
+	m.resolveMonitorAliases(ctx, candidates, statuses)
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, 4)
+	for _, status := range statuses {
+		t, ok := candidates[status.Hash]
+		if !ok || !statusChanged(t, status) {
+			continue
+		}
+		status.Hash = t.Hash // 使用本地原始键加锁、复查和写回。
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			m.applyDownloadStatus(ctx, started, status)
+		})
+	}
+	wg.Wait()
+}
+
+func (m *Manager) applyDownloadStatus(ctx context.Context, started time.Time, status DownloadStatus) {
+	if m.torrentLocks != nil {
+		m.torrentLocks.LockKey(status.Hash)
+		defer m.torrentLocks.UnlockKey(status.Hash)
+	}
+	// 批量快照仅用于筛选。下载器返回期间可能发生了补下载、转移或删除。
+	torrent, err := m.torrentOp.Get(ctx, status.Hash)
+	if err != nil {
+		log.Errorf(ctx, "获取种子信息失败 [%s]: %v", status.Hash, err)
 		return
 	}
-	// 使用WaitGroup等待所有goroutine完成
-	var wg sync.WaitGroup
-
-	// 更新每个种子的状态
-	for _, status := range statuses {
-		wg.Add(1)
-
-		// 为每个种子创建一个goroutine处理状态更新
-		go func(status DownloadStatus) {
-			defer wg.Done()
-
-			if m.torrentLocks != nil {
-				m.torrentLocks.LockKey(status.Hash)
-				defer m.torrentLocks.UnlockKey(status.Hash)
-			}
-			// 获取种子信息
-			torrent, err := m.torrentOp.Get(ctx, status.Hash)
-			if err != nil {
-				log.Errorf(ctx, "获取种子信息失败 [%s]: %v", status.Hash, err)
-				return
-			}
-
-			// 跳过查询下载器期间已被补下载或转移修改的记录。
-			if torrent.UpdatedAt.After(started) {
-				return
-			}
-			if _, ok := downloadStatusTranslate[torrent.Status]; !ok {
-				return
-			}
-
-			// 磁力任务的已下载清单已就绪，等待转移。qB 中其他文件的暂停状态不能撤销本次入库。
-			if torrent.TaskID != "" && torrent.Status == TorrentStatusDownloaded && len(torrent.FileNames) > 0 {
-				return
-			}
-			// 确定当前状态
-			currentStatus := status.Status
-			statusDetail := status.Error
-
-			if torrent.Status != currentStatus ||
-				(currentStatus == TorrentStatusDownloadError && torrent.StatusDetail != statusDetail) {
-				var fileNames []string
-				if currentStatus == TorrentStatusDownloaded {
-					fileNames, err = m.completedTorrentFileNames(ctx, torrent.Hash)
-					if err != nil {
-						log.Errorf(ctx, "确认种子下载完成失败 [%s]: %v", status.Hash, err)
-						return
-					}
-				}
-				if err := m.torrentOp.SetTorrentStatus(ctx, torrent.Hash, currentStatus, statusDetail, &SetTorrentStatusOptions{
-					FileNames: fileNames,
-				}); err != nil {
-					log.Errorf(ctx, "更新种子状态失败 [%s]: %v", status.Hash, err)
-					return
-				}
-				m.events.TorrentDownloadStatusChanged.Publish(ctx, events.TorrentDownloadStatusChanged{
-					Hash: torrent.Hash, TorrentName: torrent.Name, RSSGUID: torrent.RSSGUID,
-					PreviousStatus: torrent.Status, Status: currentStatus,
-					PreviousDetail: torrent.StatusDetail, Detail: statusDetail,
-					Cost: status.Cost, Size: status.Size,
-				})
-			}
-		}(status)
+	state := torrent.State()
+	if torrent.UpdatedAt.After(started) || !needsMonitoring(state) || !statusChanged(state, status) {
+		return
 	}
-
-	// 等待所有goroutine完成
-	wg.Wait()
+	var files []string
+	if status.Status == TorrentStatusDownloaded {
+		files, err = m.completedTorrentFileNames(ctx, torrent.Hash)
+		if err != nil {
+			log.Errorf(ctx, "确认种子下载完成失败 [%s]: %v", status.Hash, err)
+			return
+		}
+	}
+	if err := m.torrentOp.SetTorrentStatus(ctx, torrent.Hash, status.Status, status.Error, &SetTorrentStatusOptions{FileNames: files}); err != nil {
+		log.Errorf(ctx, "更新种子状态失败 [%s]: %v", status.Hash, err)
+		return
+	}
+	m.events.TorrentDownloadStatusChanged.Publish(ctx, events.TorrentDownloadStatusChanged{
+		Hash: torrent.Hash, TorrentName: torrent.Name, RSSGUID: torrent.RSSGUID,
+		PreviousStatus: torrent.Status, Status: status.Status,
+		PreviousDetail: torrent.StatusDetail, Detail: status.Error,
+		Cost: status.Cost, Size: status.Size,
+	})
 }
 
 func (m *Manager) DeleteTorrentOrCleanup(ctx context.Context, torrent Torrent) error {
