@@ -26,9 +26,10 @@ export const LogService = {
    * 获取系统日志
    * @param params 查询参数，包括日志级别、关键字和分页参数
    */
-  getLogs: async (params: GetLogsParams = {}): Promise<LogEntry[]> => {
+  getLogs: async (params: GetLogsParams = {}, signal?: AbortSignal): Promise<LogEntry[]> => {
     const response: BackendLogEntry[] = await http.get("/logs", {
       params,
+      signal,
     });
     // 把后端返回的 msg 字段转换成前端使用的 message 字段
     return response.map((entry) => ({

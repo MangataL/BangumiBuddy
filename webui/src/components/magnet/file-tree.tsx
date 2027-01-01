@@ -58,7 +58,17 @@ interface TreeNode {
   file?: TorrentFile;
 }
 
-interface FileTreeProps {
+interface FileEditProps {
+  downloadType: DownloadType;
+  taskID: string;
+  onFileChange: (fileName: string, updates: Partial<TorrentFile>) => void;
+  onFilesChange: (
+    updates: { fileName: string; updates: Partial<TorrentFile> }[]
+  ) => void;
+  onSubtitleTransferSuccess?: () => void;
+}
+
+interface FileTreeProps extends FileEditProps {
   transferDisabled: boolean;
   isDownloading?: boolean;
   transferHint: string;
@@ -67,13 +77,6 @@ interface FileTreeProps {
   savedDownloadedFiles?: string[];
   mediaCandidates: string[];
   transferableFiles: string[];
-  downloadType: DownloadType;
-  taskID: string;
-  onFileChange: (fileName: string, updates: Partial<TorrentFile>) => void;
-  onFilesChange: (
-    updates: { fileName: string; updates: Partial<TorrentFile> }[]
-  ) => void;
-  onSubtitleTransferSuccess?: () => void;
   defaultExpandLevel?: number; // 默认展开层级，0 表示不展开
 }
 
@@ -86,15 +89,17 @@ function buildTree(files: TorrentFile[]): TreeNode {
     children: [],
   };
 
+  // 用完整相对路径定位节点，children 数组保留种子中的原顺序。
+  const nodes = new Map<string, TreeNode>();
   files.forEach((file) => {
     const parts = file.fileName.split("/");
     let currentNode = root;
+    let path = "";
 
     parts.forEach((part, index) => {
       const isLastPart = index === parts.length - 1;
-      const path = parts.slice(0, index + 1).join("/");
-
-      let childNode = currentNode.children.find((child) => child.name === part);
+      path = index === 0 ? part : path + "/" + part;
+      let childNode = nodes.get(path);
 
       if (!childNode) {
         childNode = {
@@ -104,6 +109,7 @@ function buildTree(files: TorrentFile[]): TreeNode {
           children: [],
           file: isLastPart ? file : undefined,
         };
+        nodes.set(path, childNode);
         currentNode.children.push(childNode);
       }
 
@@ -112,6 +118,12 @@ function buildTree(files: TorrentFile[]): TreeNode {
   });
 
   return root;
+}
+
+function collectFiles(node: TreeNode, result: TorrentFile[] = []): TorrentFile[] {
+  if (node.file) result.push(node.file);
+  for (const child of node.children) collectFiles(child, result);
+  return result;
 }
 
 // 树节点组件
@@ -130,28 +142,23 @@ function TreeNodeComponent({
   level = 0,
   defaultExpandLevel = 0,
   isMobile = false,
-}: {
+}: FileEditProps & {
   node: TreeNode;
   allFiles: TorrentFile[];
   mediaCandidates: ReadonlySet<string>;
   transferableNames: ReadonlySet<string>;
   transferDisabled: boolean;
   onSelectTransfer: (selection: TransferSelection) => void;
-  downloadType: DownloadType;
-  taskID: string;
-  onFileChange: (fileName: string, updates: Partial<TorrentFile>) => void;
-  onFilesChange: (
-    updates: { fileName: string; updates: Partial<TorrentFile> }[]
-  ) => void;
-  onSubtitleTransferSuccess?: () => void;
   level?: number;
   defaultExpandLevel?: number;
   isMobile?: boolean;
 }) {
   const [expanded, setExpanded] = useState(level < defaultExpandLevel);
-  const [isHovered, setIsHovered] = useState(false);
-  const [showEpisodeDialog, setShowEpisodeDialog] = useState(false);
-  const [showBatchDialog, setShowBatchDialog] = useState(false);
+  // 首次打开才挂载编辑框，关闭后保留退出动画和该行的表单状态。
+  const [showEpisodeDialog, setShowEpisodeDialog] = useState<boolean>();
+  const [showBatchDialog, setShowBatchDialog] = useState<boolean>();
+  const [showTransferDialog, setShowTransferDialog] = useState<boolean>();
+  const [showMetaEditDialog, setShowMetaEditDialog] = useState<boolean>();
 
   // 智能截断文件夹名称 - 仅在移动端对文件夹生效
   const truncateFolderName = (name: string): string => {
@@ -179,18 +186,6 @@ function TreeNodeComponent({
     return name.substring(0, 25) + "...";
   };
 
-  // 获取该节点下所有的文件
-  const getAllFiles = (currentNode: TreeNode): TorrentFile[] => {
-    let results: TorrentFile[] = [];
-    if (currentNode.file) {
-      results.push(currentNode.file);
-    }
-    currentNode.children.forEach((child) => {
-      results = results.concat(getAllFiles(child));
-    });
-    return results;
-  };
-
   // 目录节点
   if (node.isDirectory) {
     const folderColors = [
@@ -201,7 +196,7 @@ function TreeNodeComponent({
     ];
     const colorIndex = level % folderColors.length;
 
-    const childrenFiles = getAllFiles(node);
+    const childrenFiles = collectFiles(node);
     const fileNames = childrenFiles
       .map((file) => file.fileName)
       .filter((name) => transferableNames.has(name));
@@ -224,7 +219,7 @@ function TreeNodeComponent({
         <div
           className={cn(
             "flex items-center gap-2 py-2 px-3 rounded-lg cursor-pointer transition-all duration-200",
-            "hover:scale-[1.02] anime-card",
+            "group/folder hover:scale-[1.02] anime-card",
             expanded
               ? `bg-gradient-to-r ${folderColors[colorIndex]} border`
               : "hover:bg-accent border border-transparent"
@@ -233,8 +228,6 @@ function TreeNodeComponent({
             marginLeft: `${isMobile ? Math.min(level, 3) * 8 : level * 16}px`,
           }}
           onClick={() => setExpanded(!expanded)}
-          onMouseEnter={() => setIsHovered(true)}
-          onMouseLeave={() => setIsHovered(false)}
         >
           <div className="flex items-center gap-1.5 flex-shrink-0">
             <div
@@ -260,12 +253,7 @@ function TreeNodeComponent({
             {expanded ? (
               <FolderOpen className="w-4 h-4 text-primary" />
             ) : (
-              <Folder
-                className={cn(
-                  "w-4 h-4 transition-colors",
-                  isHovered ? "text-primary" : "text-muted-foreground"
-                )}
-              />
+              <Folder className="w-4 h-4 transition-colors text-muted-foreground group-hover/folder:text-primary" />
             )}
           </div>
           <button
@@ -375,9 +363,6 @@ function TreeNodeComponent({
     return { IconComponent, className };
   };
 
-  const [showTransferDialog, setShowTransferDialog] = useState(false);
-  const [showMetaEditDialog, setShowMetaEditDialog] = useState(false);
-
   // 处理元数据编辑点击
   const handleMetaEditClick = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -429,17 +414,6 @@ function TreeNodeComponent({
 
   return (
     <>
-      <style>
-        {`
-          @keyframes cloud-float {
-            0%, 100% { transform: translateY(0); }
-            50% { transform: translateY(2px); }
-          }
-          .animate-cloud-float {
-            animation: cloud-float 2s ease-in-out infinite;
-          }
-        `}
-      </style>
       <Card
         className={cn(
           "transition-all duration-300 anime-card my-1 group",
@@ -578,6 +552,7 @@ function TreeNodeComponent({
                             variant="ghost"
                             size="sm"
                             className="h-6 px-1.5 text-xs text-blue-600 hover:text-blue-700 hover:bg-blue-500/10"
+                            aria-label="批量设置相似文件"
                             onClick={handleBatchEditClick}
                           >
                             <Layers className="w-3 h-3" />
@@ -601,6 +576,7 @@ function TreeNodeComponent({
                                 ? "text-violet-600 hover:text-violet-700 hover:bg-violet-500/10"
                                 : "text-muted-foreground hover:text-violet-600 hover:bg-violet-500/10"
                             )}
+                            aria-label={hasCustomMeta ? "编辑自定义元数据" : "自定义文件元数据"}
                             onClick={handleMetaEditClick}
                           >
                             <Settings2 className="w-3 h-3" />
@@ -665,7 +641,7 @@ function TreeNodeComponent({
       </Card>
 
       {/* 季集编辑弹窗 */}
-      {node.file && (
+      {node.file && showEpisodeDialog !== undefined && (
         <EpisodeEditDialog
           open={showEpisodeDialog}
           onOpenChange={setShowEpisodeDialog}
@@ -675,7 +651,7 @@ function TreeNodeComponent({
       )}
 
       {/* 批量季集编辑弹窗 */}
-      {node.file && (
+      {node.file && showBatchDialog !== undefined && (
         <BatchEpisodeEditDialog
           open={showBatchDialog}
           onOpenChange={setShowBatchDialog}
@@ -687,7 +663,7 @@ function TreeNodeComponent({
       )}
 
       {/* 文件元数据编辑弹窗 */}
-      {node.file && (
+      {node.file && showMetaEditDialog !== undefined && (
         <FileMetaEditDialog
           open={showMetaEditDialog}
           onOpenChange={setShowMetaEditDialog}
@@ -698,7 +674,7 @@ function TreeNodeComponent({
       )}
 
       {/* 文件转移详情弹窗 */}
-      {node.file && isLibraryFile && (
+      {node.file && isLibraryFile && showTransferDialog !== undefined && (
         <Dialog open={showTransferDialog} onOpenChange={setShowTransferDialog}>
           <DialogContent className="max-w-2xl">
             <DialogHeader>
@@ -801,6 +777,27 @@ function TreeNodeComponent({
   );
 }
 
+function summarizeFiles(files: TorrentFile[], downloadType: DownloadType) {
+  let libraryFilesCount = 0;
+  let pendingFilesCount = 0;
+  let customMetaCount = 0;
+  const typeStats: Record<string, number> = {};
+  const seasons: Record<number, number> = {};
+  for (const file of files) {
+    if (file.linkFile) libraryFilesCount++;
+    if (!file.media || !file.download) continue;
+    if (!file.linkFile) pendingFilesCount++;
+    if (file.meta) customMetaCount++;
+    const type = file.meta?.mediaType || downloadType;
+    typeStats[type] = (typeStats[type] || 0) + 1;
+    if (type === "tv") seasons[file.season] = (seasons[file.season] || 0) + 1;
+  }
+  const seasonStats = Object.entries(seasons)
+    .map(([season, count]) => ({ season: Number(season), count }))
+    .sort((a, b) => a.season - b.season);
+  return { libraryFilesCount, pendingFilesCount, typeStats, customMetaCount, seasonStats };
+}
+
 export function FileTree({
   transferDisabled,
   isDownloading = false,
@@ -818,7 +815,7 @@ export function FileTree({
   defaultExpandLevel = 1,
 }: FileTreeProps) {
   const isMobile = useMobile();
-  const tree = buildTree(files);
+  const tree = useMemo(() => buildTree(files), [files]);
   const [showSubtitleDialog, setShowSubtitleDialog] = useState(false);
 
   const candidates = useMemo(
@@ -836,50 +833,9 @@ export function FileTree({
   const [selection, setSelection] = useState<TransferSelection | null>(null);
   const totalFilesCount = files.length;
 
-  // 已入库：有 linkFile
-  const libraryFilesCount = files.filter((f) => f.linkFile).length;
-
-  // 待入库：media=true 但没有 linkFile
-  const pendingFilesCount = files.filter(
-    (f) => f.media && f.download && !f.linkFile
-  ).length;
-
-  // 获取文件的实际媒体类型
-  const getFileMediaType = (f: TorrentFile): DownloadType =>
-    f.meta?.mediaType || downloadType;
-
-  // 检测是否存在混合类型（有文件自定义了不同的类型）
-  const typeStats = useMemo(() => {
-    const stats: Record<string, number> = {};
-    files.forEach((f) => {
-      if (f.media && f.download) {
-        const type = getFileMediaType(f);
-        stats[type] = (stats[type] || 0) + 1;
-      }
-    });
-    return stats;
-  }, [files, downloadType]);
-
+  const { libraryFilesCount, pendingFilesCount, typeStats, customMetaCount, seasonStats } =
+    useMemo(() => summarizeFiles(files, downloadType), [files, downloadType]);
   const hasMixedTypes = Object.keys(typeStats).length > 1;
-
-  // 统计自定义元数据的文件数
-  const customMetaCount = useMemo(() => {
-    return files.filter((f) => f.meta && f.media && f.download).length;
-  }, [files]);
-
-  // 按季度统计媒体文件总数（仅统计 TV 类型的文件）
-  const seasonStats = useMemo(() => {
-    const stats: Record<number, number> = {};
-    files.forEach((f) => {
-      if (f.media && f.download && getFileMediaType(f) === "tv") {
-        stats[f.season] = (stats[f.season] || 0) + 1;
-      }
-    });
-
-    return Object.entries(stats)
-      .map(([season, count]) => ({ season: parseInt(season), count }))
-      .sort((a, b) => a.season - b.season);
-  }, [files, downloadType]);
 
   if (!files || files.length === 0) {
     return (

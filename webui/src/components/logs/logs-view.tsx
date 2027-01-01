@@ -36,7 +36,7 @@ const formatTimestamp = (ts: number): string => {
     // 检查是否为秒级时间戳
     const date = new Date(ts * 1000);
     return format(date, "yyyy-MM-dd HH:mm:ss");
-  } catch (e) {
+  } catch {
     return "未知时间";
   }
 };
@@ -48,12 +48,15 @@ export default function LogsView() {
   const [loading, setLoading] = useState(false);
   const [offset, setOffset] = useState(0);
   const [hasMore, setHasMore] = useState(true);
-  const requestIdRef = useRef(0);
+  const activeRequest = useRef<AbortController | null>(null);
+  const previousQuery = useRef("");
 
   const fetchLogs = useCallback(
     async (nextOffset: number, reset = false) => {
-      const requestId = requestIdRef.current + 1;
-      requestIdRef.current = requestId;
+      if (!reset && activeRequest.current) return;
+      activeRequest.current?.abort();
+      const request = new AbortController();
+      activeRequest.current = request;
       setLoading(true);
       try {
         const logData = await LogService.getLogs({
@@ -61,18 +64,19 @@ export default function LogsView() {
           keyword: searchQuery || undefined,
           limit: LOG_FETCH_LIMIT,
           offset: nextOffset,
-        });
-        if (requestId === requestIdRef.current) {
+        }, request.signal);
+        if (!request.signal.aborted) {
           setLogs((prev) => (reset ? logData : [...prev, ...logData]));
           setOffset(nextOffset + logData.length);
           setHasMore(logData.length === LOG_FETCH_LIMIT);
         }
       } catch (error) {
-        if (requestId === requestIdRef.current) {
+        if (!request.signal.aborted) {
           console.error("加载日志失败:", error);
         }
       } finally {
-        if (requestId === requestIdRef.current) {
+        if (!request.signal.aborted) {
+          activeRequest.current = null;
           setLoading(false);
         }
       }
@@ -80,21 +84,29 @@ export default function LogsView() {
     [logLevel, searchQuery]
   );
 
-  // 首次加载和日志级别或搜索查询变化时获取日志
-  useEffect(() => {
+  const handleRefresh = useCallback(() => {
     setLogs([]);
     setOffset(0);
     setHasMore(true);
     fetchLogs(0, true);
-  }, [logLevel, searchQuery, fetchLogs]);
+  }, [fetchLogs]);
 
-  // 处理刷新按钮点击
-  const handleRefresh = () => {
-    setLogs([]);
-    setOffset(0);
-    setHasMore(true);
-    fetchLogs(0, true);
-  };
+  useEffect(() => {
+    const typing = searchQuery !== "" && previousQuery.current !== searchQuery;
+    previousQuery.current = searchQuery;
+    let timer: number | undefined;
+    if (typing) {
+      setLoading(true);
+      timer = window.setTimeout(handleRefresh, 250);
+    } else {
+      handleRefresh();
+    }
+    return () => {
+      window.clearTimeout(timer);
+      activeRequest.current?.abort();
+      activeRequest.current = null;
+    };
+  }, [handleRefresh, searchQuery]);
 
   const handleScroll = (event: React.UIEvent<HTMLDivElement>) => {
     if (loading || !hasMore) {

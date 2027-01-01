@@ -23,7 +23,7 @@ import {
   type WashConfig,
   type WashRunResponse,
 } from "@/api/config";
-import { TouchProvider } from "@/components/common/tooltip";
+import { TouchProvider } from "@/components/common/touch-provider";
 import { UpgradeDialog } from "@/components/layouts/version-updates";
 import SettingsCenter from "./settings-center";
 import { WashSettingsSection } from "./wash-settings-section";

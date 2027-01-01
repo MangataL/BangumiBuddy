@@ -14,6 +14,8 @@ import { Badge } from "@/components/ui/badge";
 import { FileVideo, Calendar, Hash, ArrowRight, Loader2 } from "lucide-react";
 import { TorrentFile } from "@/api/magnet";
 import magnetAPI from "@/api/magnet";
+import { toast } from "@/hooks/useToast";
+import { extractErrorMessage } from "@/utils/error";
 import { ScrollArea } from "@/components/ui/scroll-area";
 
 interface BatchEpisodeEditDialogProps {
@@ -42,24 +44,38 @@ export function BatchEpisodeEditDialog({
 
   // 获取相似文件
   useEffect(() => {
-    if (open && triggerFile && taskID) {
-      setLoading(true);
-      setSeason(triggerFile.season || 1);
-      setOffset(0);
-      magnetAPI
-        .findSimilarFiles(taskID, triggerFile.fileName)
-        .then((files) => {
-          setSimilarFileNames(files);
-        })
-        .finally(() => {
-          setLoading(false);
-        });
-    }
+    if (!open || !triggerFile || !taskID) return;
+    const request = new AbortController();
+    const { signal } = request;
+    setLoading(true);
+    setSeason(triggerFile.season || 1);
+    setOffset(0);
+    setSimilarFileNames([]);
+    magnetAPI
+      .findSimilarFiles(taskID, triggerFile.fileName, signal)
+      .then((files) => {
+        if (!signal.aborted) setSimilarFileNames(files);
+      })
+      .catch((error) => {
+        if (!signal.aborted) {
+          toast({
+            title: "查找相似文件失败",
+            description: extractErrorMessage(error),
+            variant: "destructive",
+          });
+        }
+      })
+      .finally(() => {
+        if (!signal.aborted) setLoading(false);
+      });
+    return () => request.abort();
   }, [open, triggerFile, taskID]);
 
   // 匹配出的文件对象
   const matchedFiles = useMemo(() => {
-    return allFiles.filter((f) => similarFileNames.includes(f.fileName));
+    if (similarFileNames.length === 0) return [];
+    const similar = new Set(similarFileNames);
+    return allFiles.filter((file) => similar.has(file.fileName));
   }, [allFiles, similarFileNames]);
 
   // 格式化季集号码为两位数

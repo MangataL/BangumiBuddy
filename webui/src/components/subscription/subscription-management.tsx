@@ -1,5 +1,3 @@
-import type React from "react";
-
 import { cn } from "@/lib/utils";
 
 import { lazy, useState, useEffect, useCallback, useRef } from "react";
@@ -13,15 +11,11 @@ import {
   Filter,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
-import { Badge } from "@/components/ui/badge";
+import { SubscriptionCard } from "./subscription-card";
 import { useToast } from "@/hooks/useToast";
 
 import { LazyBoundary } from "@/components/common/lazy-boundary";
-import subscriptionAPI, {
-  BangumiBase,
-  ReleaseGroupSubscription,
-} from "@/api/subscription";
+import subscriptionAPI, { BangumiBase } from "@/api/subscription";
 import { extractErrorMessage } from "@/utils/error";
 
 const AddSubscriptionDialog = lazy(() =>
@@ -45,7 +39,6 @@ export default function SubscriptionManagement() {
   const [calendarDialogOpen, setCalendarDialogOpen] = useState<boolean>();
   const [recentUpdatesDialogOpen, setRecentUpdatesDialogOpen] = useState<boolean>();
   const [expandedPoster, setExpandedPoster] = useState<BangumiBase | null>(null);
-  const posterPointerType = useRef("");
   const [selectedBangumi, setSelectedBangumi] = useState<BangumiBase | null>(
     null
   );
@@ -132,43 +125,24 @@ export default function SubscriptionManagement() {
     setSearchParams({}, { replace: true });
   }, [bangumis, searchParams, setSearchParams]);
 
-  const handleBangumiClick = (bangumi: BangumiBase) => {
-    if (bangumi.releaseGroups.length > 0) {
-      setExpandedPoster(null);
-      if (!selectedSubscriptionID) {
-        setSelectedSubscriptionID(bangumi.releaseGroups[0].subscriptionID);
-      }
-      setSelectedBangumi(bangumi);
-    } else {
-      // 正常不会走到这里，都会有订阅信息
+  const handleBangumiClick = useCallback((bangumi: BangumiBase, subscriptionID?: string) => {
+    if (!bangumi.releaseGroups.length) {
       toast({
         title: "该番剧没有订阅",
         description: "请添加订阅",
         variant: "destructive",
       });
+      return;
     }
-  };
-
-  const handleReleaseGroupClick = (
-    bangumi: BangumiBase,
-    releaseGroup: ReleaseGroupSubscription,
-    e: React.MouseEvent
-  ) => {
-    e.stopPropagation();
     setExpandedPoster(null);
     setSelectedBangumi(bangumi);
-    setSelectedSubscriptionID(releaseGroup.subscriptionID);
-  };
+    setSelectedSubscriptionID(subscriptionID ?? bangumi.releaseGroups[0].subscriptionID);
+  }, [toast]);
 
   const handleDetailClose = () => {
     setSelectedBangumi(null);
     setSelectedSubscriptionID("");
     fetchBangumis();
-  };
-
-  const addBreakOpportunities = (str: string) => {
-    // 使用零宽空格字符，允许在 & 符号处换行
-    return str.replace(/&/g, "\u200B&");
   };
 
   return (
@@ -261,141 +235,21 @@ export default function SubscriptionManagement() {
       >
         <div className="grid grid-cols-2 gap-4 p-4 pb-10 sm:grid-cols-[repeat(auto-fill,minmax(160px,1fr))]">
           {bangumis.map((bangumi, index) => (
-            <div
-              key={bangumi.bangumiName + bangumi.season}
-              className="relative"
-            >
-              <Card
-                className={cn(
-                  "anime-card overflow-hidden border-primary/10 cursor-pointer transition-all duration-300 [@media(hover:hover)]:hover:scale-105 motion-reduce:!transform-none motion-reduce:!transition-none w-full",
-                  expandedPoster === bangumi && "scale-105",
-                  selectedBangumi?.bangumiName === bangumi.bangumiName &&
-                    selectedBangumi?.season === bangumi.season &&
-                    "scale-105 border-primary/30 shadow-lg"
-                )}
-                onClick={() => handleBangumiClick(bangumi)}
-              >
-                <div className="flex flex-col h-full">
-                  <div
-                    className="relative w-full h-[195px] xs:h-[240px] overflow-hidden group"
-                    onPointerDown={(event) => {
-                      posterPointerType.current = event.pointerType;
-                    }}
-                    onPointerEnter={(event) => {
-                      if (event.pointerType === "mouse") setExpandedPoster(bangumi);
-                    }}
-                    onPointerLeave={(event) => {
-                      if (event.pointerType === "mouse") setExpandedPoster(null);
-                    }}
-                    onClick={(event) => {
-                      if (!bangumi.releaseGroups.length || expandedPoster === bangumi) return;
-                      if (event.detail > 0 && posterPointerType.current === "mouse") return;
-                      event.stopPropagation();
-                      setExpandedPoster(bangumi);
-                    }}
-                  >
-                    <img
-                      loading={index < 2 ? "eager" : "lazy"}
-                      decoding="async"
-                      src={
-                        bangumi.posterURL ||
-                        "/placeholder.svg?height=300&width=200"
-                      }
-                      alt={bangumi.bangumiName}
-                      style={{ width: "100%", height: "100%" }}
-                      className={cn(
-                        "object-cover absolute top-0 left-0 transition-transform duration-500 motion-reduce:transition-none",
-                        expandedPoster === bangumi && "motion-safe:scale-110",
-                        !bangumi.releaseGroups.some((group) => group.active) &&
-                          "filter grayscale"
-                      )}
-                    />
-                    <button
-                      type="button"
-                      className="absolute inset-0 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
-                      aria-label={`${bangumi.bangumiName} 第 ${bangumi.season} 季字幕组`}
-                      aria-expanded={expandedPoster === bangumi}
-                    />
-                    <div
-                      inert={expandedPoster !== bangumi}
-                      className={cn(
-                        "absolute inset-0 bg-black/70 transition-opacity duration-300 motion-reduce:transition-none flex flex-col justify-center p-4 overflow-y-auto",
-                        expandedPoster === bangumi ? "opacity-100 transform-gpu" : "opacity-0"
-                      )}
-                    >
-                      <div className="space-y-2">
-                        {bangumi.releaseGroups.map((group, index) => (
-                          <button
-                            key={index}
-                            onClick={(e) =>
-                              handleReleaseGroupClick(bangumi, group, e)
-                            }
-                            className={cn(
-                              "rounded-lg px-2 py-0.5 text-xs transition-all duration-200 w-full break-words whitespace-normal",
-                              selectedBangumi?.bangumiName ===
-                                bangumi.bangumiName &&
-                                selectedBangumi?.season === bangumi.season &&
-                                selectedSubscriptionID === group.subscriptionID
-                                ? group.active
-                                  ? "bg-primary/20 text-primary border-2 border-primary font-medium shadow-sm"
-                                  : "bg-white text-gray-700 border-2 border-blue-300 font-medium shadow-sm"
-                                : group.active
-                                ? "bg-primary/10 text-primary border border-primary/20"
-                                : "bg-white text-muted-foreground border border-muted"
-                            )}
-                          >
-                            {addBreakOpportunities(group.releaseGroup)} (
-                            {group.lastAirEpisode}/{group.episodeTotalNum})
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                    <div
-                      className={cn(
-                        "pointer-events-none absolute inset-0 z-20",
-                        expandedPoster === bangumi && "transform-gpu"
-                      )}
-                    >
-                      {cleanableIDs && bangumi.releaseGroups.some((group) =>
-                        cleanableIDs.has(group.subscriptionID)
-                      ) && (
-                        <div className="absolute top-2 left-2">
-                          <Badge className="rounded-full bg-amber-500/90 text-white border-none px-2 py-0.5 text-xs font-medium shadow-sm">
-                            可清理
-                          </Badge>
-                        </div>
-                      )}
-
-                      <div className="absolute top-2 right-2">
-                        <Badge className="rounded-full bg-primary/80 px-2 py-1 text-xs font-bold">
-                          S{bangumi.season}
-                        </Badge>
-                      </div>
-
-                      {!bangumi.releaseGroups.some((group) => group.active) && (
-                        <div className="absolute bottom-2 left-2">
-                          <Badge
-                            variant="outline"
-                            className="rounded-full bg-background/70 px-2 text-xs"
-                          >
-                            已禁用
-                          </Badge>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  <CardContent className="p-2">
-                    <h3 className="font-semibold text-sm line-clamp-1">
-                      {bangumi.bangumiName}
-                    </h3>
-                    <p className="text-xs text-muted-foreground mt-0.5">
-                      第 {bangumi.season} 季
-                    </p>
-                  </CardContent>
-                </div>
-              </Card>
-            </div>
+            <SubscriptionCard
+              key={`${bangumi.bangumiName}:${bangumi.season}`}
+              bangumi={bangumi}
+              eager={index < 2}
+              expanded={expandedPoster === bangumi}
+              cleanable={!!cleanableIDs && bangumi.releaseGroups.some((group) =>
+                cleanableIDs.has(group.subscriptionID)
+              )}
+              selectedSubscriptionID={
+                selectedBangumi?.bangumiName === bangumi.bangumiName &&
+                selectedBangumi.season === bangumi.season ? selectedSubscriptionID : undefined
+              }
+              onExpand={setExpandedPoster}
+              onOpen={handleBangumiClick}
+            />
           ))}
         </div>
       </div>

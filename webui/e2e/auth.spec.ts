@@ -59,6 +59,7 @@ test.describe("认证与路由守卫", () => {
     await page.goto("/download");
     await expect(page).toHaveURL(/\/login\?redirect=%2Fdownload/);
 
+    await expect(page.getByRole("img", { name: "Logo" })).toHaveJSProperty("naturalWidth", 256);
     await page.getByLabel("用户名").fill("admin");
     await page.getByLabel("密码").fill("wrong-pass");
     await page.getByRole("button", { name: "登录" }).click();

@@ -39,7 +39,9 @@ export default function LoginPage() {
     if (isAuthenticated) {
       const searchParams = new URLSearchParams(location.search);
       const path = searchParams.get("redirect") || "/";
-      const redirectUrl = path.startsWith("/") && !/^\/[\/\\]/.test(path) && !/[\u0000-\u001f]/.test(path) ? path : "/";
+      const localPath = path.startsWith("/") && !path.startsWith("//") &&
+        !path.startsWith("/\\") && !Array.from(path).some(char => char.charCodeAt(0) < 32);
+      const redirectUrl = localPath ? path : "/";
       setFadeOut(true);
       const timer = setTimeout(() => {
         navigate(redirectUrl, { replace: true });
@@ -65,7 +67,7 @@ export default function LoginPage() {
         title: "登录成功",
         description: "欢迎回来，开启你的番剧之旅吧！",
       });
-    } catch (err) {
+    } catch {
       // 错误已经在 useAuth 中处理
     }
   };
@@ -77,7 +79,7 @@ export default function LoginPage() {
           <div className="text-center mb-8">
             <div className="inline-flex items-center justify-center mb-4">
               <div className="rounded-xl bg-primary p-2 animate-pulse-glow">
-                <img src="/logo.png" alt="Logo" className="h-16 w-16" />
+                <img src="/favicon.ico?v=1" alt="Logo" className="h-16 w-16" />
               </div>
             </div>
             <h1 className="text-3xl font-bold anime-gradient-text">

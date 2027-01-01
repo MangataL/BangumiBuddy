@@ -326,4 +326,48 @@ test.describe("磁力任务字幕上传与转移", () => {
     await subtitleDialog.getByRole("button", { name: /服务器目录/ }).click();
     await expect(subtitleDialog.getByText("subs")).toBeVisible();
   });
+
+  test("快速切换服务器目录时只显示最终路径的字幕文件", async ({ page }) => {
+    await page.route("**/apis/v1/magnets?*", route =>
+      route.fulfill({ json: { tasks: [singleDirTask], total: 1 } }));
+    await page.route("**/apis/v1/magnets/task-single-dir", route =>
+      route.fulfill({ json: singleDirTask }));
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let completed!: () => void;
+    const finished = new Promise<void>(resolve => { completed = resolve; });
+    await page.route("**/apis/v1/utils/dirs**", async route => {
+      const path = new URL(route.request().url()).searchParams.get("path");
+      if (path === "/downloads/tv") return route.fallback();
+      if (path === "/downloads") await held;
+      const name = path === "/" ? "根目录字幕.ass" : "过期字幕.ass";
+      try {
+        await route.fulfill({ json: {
+          ...dirsResponse, dirs: [], files: [{ name, path: "/" + name, size: 512 }],
+        } });
+      } finally {
+        if (path === "/downloads") completed();
+      }
+    });
+    await page.goto("/download");
+    await page.getByText("测试番剧", { exact: true }).click();
+    await page.getByRole("button", { name: "转移字幕" }).click();
+    const dialog = page.getByRole("dialog", { name: /字幕转移助手/ });
+    await dialog.getByRole("button", { name: /服务器目录/ }).click();
+    await expect(dialog.getByText("subs")).toBeVisible();
+    const delayed = page.waitForRequest(request =>
+      new URL(request.url()).searchParams.get("path") === "/downloads");
+    await dialog.getByRole("button", { name: "downloads", exact: true }).click();
+    await delayed;
+    try {
+      await dialog.getByRole("button", { name: "/", exact: true }).click();
+      await expect(dialog.getByText("根目录字幕.ass")).toBeVisible();
+    } finally {
+      release();
+    }
+    await finished;
+    await page.waitForLoadState("networkidle");
+    await expect(dialog.getByText("根目录字幕.ass")).toBeVisible({ timeout: 1500 });
+    await expect(dialog.getByText("过期字幕.ass")).toHaveCount(0);
+  });
 });

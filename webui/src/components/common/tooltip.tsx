@@ -1,8 +1,4 @@
-import {
-  PropsWithChildren,
-  createContext,
-  useContext,
-} from "react";
+import { useContext } from "react";
 import {
   Tooltip,
   TooltipTrigger,
@@ -23,18 +19,10 @@ import {
   PopoverProps,
   PopoverTriggerProps,
 } from "@radix-ui/react-popover";
-import { useMobile } from "@/hooks/useMobile";
-const TouchContext = createContext<boolean | undefined>(undefined);
-const useTouch = () => useContext(TouchContext);
-
-export const TouchProvider = (props: PropsWithChildren) => {
-  const isTouch = useMobile();
-
-  return <TouchContext.Provider value={isTouch} {...props} />;
-};
+import { TouchContext } from "@/contexts/touch";
 
 export const HybridTooltip = (props: TooltipProps & PopoverProps) => {
-  const isTouch = useTouch();
+  const isTouch = useContext(TouchContext);
 
   return isTouch ? <Popover {...props} /> : <Tooltip {...props} />;
 };
@@ -42,7 +30,7 @@ export const HybridTooltip = (props: TooltipProps & PopoverProps) => {
 export const HybridTooltipTrigger = (
   props: TooltipTriggerProps & PopoverTriggerProps
 ) => {
-  const isTouch = useTouch();
+  const isTouch = useContext(TouchContext);
 
   return isTouch ? (
     <PopoverTrigger {...props} />
@@ -54,7 +42,7 @@ export const HybridTooltipTrigger = (
 export const HybridTooltipContent = (
   props: TooltipContentProps & PopoverContentProps
 ) => {
-  const isTouch = useTouch();
+  const isTouch = useContext(TouchContext);
 
   return isTouch ? (
     <PopoverContent {...props} />

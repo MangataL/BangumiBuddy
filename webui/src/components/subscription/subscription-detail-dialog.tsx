@@ -1,5 +1,5 @@
 import type React from "react";
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import {
   X,
   SettingsIcon,
@@ -19,7 +19,6 @@ import {
   CircleAlert,
   CircleX,
   CircleArrowRight,
-  Sparkles,
   LayoutGrid,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -82,6 +81,7 @@ import {
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { EpisodePreviewBadge, TorrentFileDetailsDialog } from "./torrent-file-preview";
 import { formatDate } from "@/utils/time";
+import { useVisibleInterval } from "@/hooks/useVisibleInterval";
 import { useMobile } from "@/hooks/useMobile";
 import { torrentCanTransfer } from "@/utils/util";
 
@@ -102,6 +102,28 @@ interface SubscriptionDetailDialogProps {
   onClose: () => void;
 }
 
+interface DetailView {
+  subscriptionID: string;
+  signal: AbortSignal;
+  tab: string | null;
+  refreshFiles: () => Promise<void>;
+  preview?: AbortController;
+}
+
+// 首次打开文件页前，剧集管理可能已经显示过尚未转移的文件。
+function pendingInOverview(data: BangumiEpisodesResp) {
+  const pending = new Map<string, Set<string>>();
+  for (const episode of data.episodes ?? []) {
+    for (const file of episode.files ?? []) {
+      if (!file.torrentHash || file.torrentStatus === TorrentStatusSet.Transferred) continue;
+      const hashes = pending.get(file.subscriptionID) ?? new Set<string>();
+      hashes.add(file.torrentHash);
+      pending.set(file.subscriptionID, hashes);
+    }
+  }
+  return pending;
+}
+
 export function SubscriptionDetailDialog({
   bangumi,
   selectedSubscriptionID,
@@ -114,14 +136,24 @@ export function SubscriptionDetailDialog({
       (group) => group.subscriptionID === selectedSubscriptionID
     )?.releaseGroup ?? null
   );
-  const [loading, setLoading] = useState(false);
+  const [tabBusy, setTabBusy] = useState(false);
+  const [detailLoading, setDetailLoading] = useState(true);
+  const [detailAttempt, setDetailAttempt] = useState(0);
+  const [deleting, setDeleting] = useState(false);
+  const [writes, setWrites] = useState<{ id: string }[]>([]);
+  // 切换视图会取消读取，但已提交的写入仍可能落库。同组的多个操作分别计入。
+  const trackWrite = (id: string, operation: Promise<unknown>) => {
+    const write = { id };
+    setWrites(current => [...current, write]);
+    return operation.finally(() => setWrites(current => current.filter(item => item !== write)));
+  };
   const [isUpdating, setIsUpdating] = useState(false);
   const [bangumiDetails, setBangumiDetails] = useState<Bangumi | null>(null);
   const [loadedBackdrop, setLoadedBackdrop] = useState("");
   const [rssMatches, setRssMatches] = useState<RSSMatch[]>([]);
   const [subscriptionID, setSubscriptionID] = useState(selectedSubscriptionID);
   const [selectedItems, setSelectedItems] = useState<string[]>([]);
-  const [configLoaded, setConfigLoaded] = useState(false);
+  const loading = tabBusy || (activeTab === "config" && detailLoading);
   const [viewMode, setViewMode] = useState<"group" | "overview">("group");
   const [episodesData, setEpisodesData] =
     useState<BangumiEpisodesResp | null>(null);
@@ -131,18 +163,26 @@ export function SubscriptionDetailDialog({
     releaseGroup: string;
   } | null>(null);
   const [deleteFilesChecked, setDeleteFilesChecked] = useState(false);
+  const waitingForWrite = writes.some(write => write.id === deleteTarget?.subscriptionID);
   const [collectionDeleteTarget, setCollectionDeleteTarget] = useState<{
     name: string;
     hash: string;
     deleteSourceFile: boolean;
+    subscriptionID: string;
   } | null>(null);
   const [curReleaseGroups, setCurReleaseGroups] =
     useState(bangumi.releaseGroups);
-  const [torrents, setTorrents] = useState<Torrent[]>([]);
+  const [fileList, setFileList] = useState<{ subscriptionID: string; rows: Torrent[] } | null>(null);
+  const torrents = fileList?.subscriptionID === subscriptionID ? fileList.rows : [];
   const [detailHash, setDetailHash] = useState<string | null>(null);
   const [torrentLoadError, setTorrentLoadError] = useState<string | null>(null);
   const isMobile = useMobile();
 
+  const overviewRequest = useRef<AbortController | null>(null);
+  const overviewFailed = useRef(false);
+  const overviewPending = useRef(new Map<string, Set<string>>());
+  const pendingHashes = useRef(new Map<string, Set<string>>());
+  const currentView = useRef<DetailView | null>(null);
   const torrentRequestRef = useRef<AbortController | null>(null);
   const torrentLoadErrorRef = useRef<string | null>(null);
 
@@ -189,7 +229,53 @@ export function SubscriptionDetailDialog({
     </TooltipProvider>
   );
 
-  const updateTorrents = async () => {
+  const fetchEpisodesOverview = useCallback(async (targetSubID: string) => {
+    if (!targetSubID) return;
+    overviewRequest.current?.abort();
+    const request = new AbortController();
+    overviewRequest.current = request;
+    const { signal } = request;
+    try {
+      setEpisodesLoading(true);
+      // 首页可能过滤了停用组。先用同季的完整组列表确认是否需要计算单集总览。
+      if (bangumi.releaseGroups.length < 2) {
+        const cards = await subscriptionAPI.listBangumisBase(
+          { name: bangumi.bangumiName, season: bangumi.season }, signal
+        ).catch(() => []); // 摘要不可用时通过剧集接口取完整分组。
+        if (signal.aborted) return;
+        const groups = cards.find((card) => card.season === bangumi.season)?.releaseGroups;
+        if (groups?.length === 1) {
+          overviewFailed.current = false;
+          overviewPending.current.clear();
+          setCurReleaseGroups(groups);
+          setEpisodesData(null);
+          setViewMode("group");
+          return;
+        }
+      }
+      const data = await subscriptionAPI.getBangumiEpisodes(targetSubID, signal);
+      if (signal.aborted) return;
+      overviewFailed.current = false;
+      overviewPending.current = pendingInOverview(data);
+      setEpisodesData(data);
+      if (data.releaseGroups.length > 0) setCurReleaseGroups(data.releaseGroups);
+      if (data.releaseGroups.length < 2) setViewMode("group");
+    } catch (error) {
+      if (!signal.aborted) {
+        overviewFailed.current = true;
+        console.error("获取剧集总览失败", error);
+      }
+    } finally {
+      if (!signal.aborted) setEpisodesLoading(false);
+    }
+  }, [bangumi.bangumiName, bangumi.season, bangumi.releaseGroups.length]);
+
+  useEffect(() => {
+    fetchEpisodesOverview(selectedSubscriptionID);
+    return () => overviewRequest.current?.abort();
+  }, [selectedSubscriptionID, fetchEpisodesOverview]);
+
+  const updateTorrents = useCallback(async () => {
     if (!subscriptionID || torrentRequestRef.current) return;
     const request = new AbortController();
     torrentRequestRef.current = request;
@@ -202,32 +288,16 @@ export function SubscriptionDetailDialog({
       if (request.signal.aborted) return;
       setTorrentLoadError(null);
       torrentLoadErrorRef.current = null;
-      setTorrents((prevTorrents) => {
-        // 如果是首次加载数据，直接返回新数据
-        if (prevTorrents.length === 0) {
-          return torrentList;
-        }
-
-        // 检查是否有任何种子从非Transferred状态变为Transferred状态
-        const hasNewTransferred = torrentList.some((newTorrent) => {
-          const existingTorrent = prevTorrents.find(
-            (t) => t.hash === newTorrent.hash
-          );
-          return (
-            existingTorrent &&
-            existingTorrent.status !== TorrentStatusSet.Transferred &&
-            newTorrent.status === TorrentStatusSet.Transferred
-          );
-        });
-
-        // 如果有新的已转移种子，更新番剧信息和字幕组信息
-        if (hasNewTransferred) {
-          updateReleaseGroups(subscriptionID);
-          fetchEpisodesOverview(subscriptionID);
-        }
-
-        return torrentList;
-      });
+      // 首次成功读取后以文件快照为准，迟到的总览不能重新加入已消费的变化。
+      const pending = pendingHashes.current.get(subscriptionID) ?? overviewPending.current.get(subscriptionID);
+      const transferred = torrentList.some((torrent) =>
+        torrent.status === TorrentStatusSet.Transferred && pending?.has(torrent.hash)
+      );
+      pendingHashes.current.set(subscriptionID, new Set(
+        torrentList.filter((t) => t.status !== TorrentStatusSet.Transferred).map((t) => t.hash)
+      ));
+      setFileList({ subscriptionID, rows: torrentList });
+      if (transferred) fetchEpisodesOverview(subscriptionID);
     } catch (error) {
       if (request.signal.aborted) return;
       const description = extractErrorMessage(
@@ -249,54 +319,96 @@ export function SubscriptionDetailDialog({
         setIsUpdating(false);
       }
     }
+  }, [subscriptionID, fetchEpisodesOverview, toast]);
+
+  const filesOpen = viewMode === "group" && activeTab === "files" && !!subscriptionID;
+  const refreshInterval = torrents.some((t) => t.status === TorrentStatusSet.Downloading)
+    ? 1000 : 10000;
+  useVisibleInterval(updateTorrents, filesOpen && !detailHash ? refreshInterval : null);
+
+  // 头部和配置共用详情，同一订阅内切换选项卡不重启请求或丢失草稿。
+  useEffect(() => {
+    if (!subscriptionID) return;
+    const request = new AbortController();
+    const { signal } = request;
+    setDetailLoading(true);
+    subscriptionAPI.getBangumi(subscriptionID, signal).then((detail) => {
+      if (!signal.aborted) setBangumiDetails(detail);
+    }).catch((error) => {
+      if (signal.aborted) return;
+      toast({ title: "获取番剧详情失败", description: extractErrorMessage(error), variant: "destructive" });
+    }).finally(() => {
+      if (!signal.aborted) setDetailLoading(false);
+    });
+    return () => request.abort();
+  }, [detailAttempt, subscriptionID, toast]);
+
+  const changeTab = (tab: string) => {
+    if (tab === "config" && !bangumiDetails && !detailLoading) {
+      setDetailAttempt((attempt) => attempt + 1);
+    }
+    setActiveTab(tab);
   };
 
-  const fetchEpisodesOverview = async (
-    targetSubID: string = subscriptionID
-  ) => {
-    if (!targetSubID) return;
+  const loadPreview = useCallback(async () => {
+    const view = currentView.current;
+    if (view?.tab !== "preview" || view.subscriptionID !== subscriptionID) return;
+    view.preview?.abort();
+    const request = new AbortController();
+    view.preview = request;
+    const { signal } = request;
+    setTabBusy(true);
     try {
-      setEpisodesLoading(true);
-      const data = await subscriptionAPI.getBangumiEpisodes(targetSubID);
-      setEpisodesData(data);
-      if (data.releaseGroups && data.releaseGroups.length > 0) {
-        setCurReleaseGroups(data.releaseGroups);
-      }
-      if (data.releaseGroups && data.releaseGroups.length < 2) {
-        setViewMode("group");
-      }
+      const matches = await subscriptionAPI.getRSSMatch(subscriptionID, signal);
+      if (signal.aborted) return;
+      setRssMatches(matches);
+      setSelectedItems((items) => {
+        if (!items.length) return items;
+        const available = new Set(matches.map((item) => item.guid));
+        return items.filter((guid) => available.has(guid));
+      });
     } catch (error) {
-      console.error("Failed to fetch episodes overview:", error);
+      if (!signal.aborted) toast({ title: "加载预览数据失败", description: extractErrorMessage(error), variant: "destructive" });
     } finally {
-      setEpisodesLoading(false);
+      if (!signal.aborted) setTabBusy(false);
     }
-  };
+  }, [subscriptionID, toast]);
 
-  useEffect(() => {
-    if (selectedSubscriptionID) {
-      fetchEpisodesOverview(selectedSubscriptionID);
-    }
-  }, [selectedSubscriptionID]);
-
-  useEffect(() => {
-    setIsUpdating(false);
-    if (viewMode === "group") loadTabData();
+  // 离开视图时同步撤销读取和写后回调的归属，保留各组最后一次读到的待转移状态。
+  useLayoutEffect(() => {
+    const request = new AbortController();
+    const view: DetailView = {
+      subscriptionID, signal: request.signal, refreshFiles: updateTorrents,
+      tab: viewMode === "group" ? activeTab : null,
+    };
+    currentView.current = view;
+    setTabBusy(viewMode === "group" && !!subscriptionID && activeTab !== "config");
+    setSelectedItems((items) => items.length ? [] : items);
+    setRssMatches((rows) => rows.length ? [] : rows);
+    setFileList(null);
+    setTorrentLoadError(null);
+    torrentLoadErrorRef.current = null;
     return () => {
+      request.abort();
+      view.preview?.abort();
+      currentView.current = null;
       torrentRequestRef.current?.abort();
       torrentRequestRef.current = null;
     };
-  }, [activeTab, subscriptionID, viewMode]);
+  }, [activeTab, subscriptionID, updateTorrents, viewMode]);
 
-  const refreshInterval = torrents.some(
-    (t) => t.status === TorrentStatusSet.Downloading
-  )
-    ? 1000
-    : 10000;
   useEffect(() => {
-    if (viewMode !== "group" || activeTab !== "files" || !subscriptionID || detailHash) return;
-    const timer = setInterval(updateTorrents, refreshInterval);
-    return () => clearInterval(timer);
-  }, [activeTab, subscriptionID, refreshInterval, detailHash, viewMode]);
+    if (viewMode !== "group" || !subscriptionID || activeTab === "config") return;
+    const view = currentView.current;
+    if (!view) return;
+    if (activeTab === "preview") {
+      void loadPreview();
+      return;
+    }
+    void updateTorrents().finally(() => {
+      if (!view.signal.aborted) setTabBusy(false);
+    });
+  }, [activeTab, loadPreview, subscriptionID, updateTorrents, viewMode]);
 
   // 内部处理字幕组选择
   const handleReleaseGroupClick = (
@@ -311,103 +423,19 @@ export function SubscriptionDetailDialog({
     if (isSameGroup) {
       return;
     }
-    setRssMatches([]);
-    setLoading(true);
     setSelectedSubGroup(groupName);
     setSubscriptionID(nextSubscriptionID);
     setDetailHash(null);
-    setTorrentLoadError(null);
-    torrentLoadErrorRef.current = null;
-    setConfigLoaded(false);
-  };
-
-  const fetchBangumiDetails = async (subscriptionID: string) => {
-    try {
-      const data = await subscriptionAPI.getBangumi(subscriptionID);
-      setBangumiDetails(data);
-    } catch (error) {
-      const description = extractErrorMessage(error);
-      toast({
-        title: "获取番剧详情失败",
-        description: description,
-        variant: "destructive",
-      });
-    }
-  };
-
-  // 修改 loadTabData
-  const loadTabData = async () => {
-    if (!subscriptionID) return;
-
-    setLoading(true);
-    try {
-      if (activeTab !== "preview") {
-        setSelectedItems([]);
-      }
-      if (activeTab !== "files") {
-        setTorrents([]);
-      }
-      if (activeTab === "preview") {
-        // 获取RSS匹配数据
-        const rssMatchData = await subscriptionAPI.getRSSMatch(subscriptionID);
-        setRssMatches(rssMatchData);
-      } else if (activeTab === "files") {
-        // 首次加载时获取种子列表
-        await updateTorrents();
-      } else {
-        if (!configLoaded) {
-          fetchBangumiDetails(subscriptionID);
-          setConfigLoaded(true);
-        }
-      }
-    } catch (error) {
-      toast({
-        title: `加载${activeTab === "preview" ? "预览" : "文件"}数据失败`,
-        description: String(error),
-        variant: "destructive",
-      });
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const updateReleaseGroups = async (subscriptionID: string) => {
-    if (!bangumiDetails) return;
-    const bangumiBases = await subscriptionAPI.listBangumisBase({
-      name: bangumiDetails.name,
-      season: bangumiDetails.season,
-    });
-    if (bangumiBases.length === 0) {
-      onClose();
-      return;
-    }
-    const bangumiBase = bangumiBases[0];
-
-    const updatedGroup = curReleaseGroups.find(
-      (group) => group.subscriptionID === subscriptionID
-    );
-    if (!updatedGroup) {
-      return;
-    }
-
-    setCurReleaseGroups(bangumiBase.releaseGroups);
-
-    // 如果当前选中的字幕组就是刚修改的，也需要更新selectedSubGroup确保UI刷新
-    if (selectedSubGroup === updatedGroup.releaseGroup) {
-      // 短暂设置为null然后重新设置回来，强制刷新
-      setSelectedSubGroup(null);
-      setTimeout(() => {
-        setSelectedSubGroup(updatedGroup.releaseGroup);
-      }, 0);
-    }
+    setBangumiDetails(null);
   };
 
   const handleSaveConfig = async () => {
-    if (!bangumiDetails || !subscriptionID || !selectedSubGroup) return;
+    const view = currentView.current;
+    if (!view || !bangumiDetails || !subscriptionID || !selectedSubGroup) return;
 
-    setLoading(true);
+    setTabBusy(true);
     try {
-      await subscriptionAPI.updateSubscription(subscriptionID, {
+      await trackWrite(subscriptionID, subscriptionAPI.updateSubscription(subscriptionID, {
         active: bangumiDetails.active,
         includeRegs: bangumiDetails.includeRegs,
         excludeRegs: bangumiDetails.excludeRegs,
@@ -416,13 +444,17 @@ export function SubscriptionDetailDialog({
         episodeLocation: bangumiDetails.episodeLocation,
         episodeTotalNum: bangumiDetails.episodeTotalNum || 0,
         airWeekday: bangumiDetails.airWeekday || 0,
-      });
+      }));
 
       toast({
         title: "配置已保存",
         description: `已成功保存 ${selectedSubGroup} 的配置信息`,
       });
-      updateReleaseGroups(subscriptionID);
+      void loadPreview();
+      // 修改集数偏移或优先级也会影响多组总览。
+      if (currentView.current) {
+        await fetchEpisodesOverview(currentView.current.subscriptionID);
+      }
     } catch (error) {
       const description = extractErrorMessage(error);
       toast({
@@ -431,23 +463,32 @@ export function SubscriptionDetailDialog({
         variant: "destructive",
       });
     } finally {
-      setLoading(false);
+      if (!view.signal.aborted) setTabBusy(false);
     }
   };
 
-  const handleRetryTransfer = async (hash: string) => {
+  const refreshAfterFileChange = async (targetID: string, hash: string) => {
+    const view = currentView.current;
+    if (!view) return;
+    // 已补读整季总览，只消费本次手动操作的键，其他文件仍需识别自动转移。
+    pendingHashes.current.get(targetID)?.delete(hash);
+    overviewPending.current.get(targetID)?.delete(hash);
+    if (view.tab === "files" && view.subscriptionID === targetID) {
+      torrentRequestRef.current?.abort();
+      torrentRequestRef.current = null;
+      void view.refreshFiles();
+    }
+    await fetchEpisodesOverview(view.subscriptionID);
+  };
+
+  const handleRetryTransfer = async (hash: string, targetID = subscriptionID) => {
     try {
-      await subscriptionAPI.transferTorrent(hash);
+      await trackWrite(targetID, subscriptionAPI.transferTorrent(hash));
       toast({
         title: "文件转移重试",
         description: "已重新转移文件",
       });
-      if (viewMode === "overview") {
-        await fetchEpisodesOverview(subscriptionID);
-      } else {
-        loadTabData();
-        fetchEpisodesOverview(subscriptionID);
-      }
+      await refreshAfterFileChange(targetID, hash);
     } catch (error) {
       const description = extractErrorMessage(error);
       toast({
@@ -461,22 +502,18 @@ export function SubscriptionDetailDialog({
   const handleDeleteFile = async (
     name: string,
     hash: string,
-    deleteSourceFile: boolean
+    deleteSourceFile: boolean,
+    targetID = subscriptionID
   ) => {
     try {
-      await subscriptionAPI.deleteTorrent(hash, deleteSourceFile);
+      await trackWrite(targetID, subscriptionAPI.deleteTorrent(hash, deleteSourceFile));
       toast({
         title: "文件删除成功",
         description: `已删除 ${name} 的 ${
           deleteSourceFile ? "源文件和媒体文件" : "媒体文件"
         }`,
       });
-      if (viewMode === "overview") {
-        await fetchEpisodesOverview(subscriptionID);
-      } else {
-        loadTabData();
-        fetchEpisodesOverview(subscriptionID);
-      }
+      await refreshAfterFileChange(targetID, hash);
     } catch (error) {
       toast({
         title: "文件删除失败",
@@ -490,13 +527,14 @@ export function SubscriptionDetailDialog({
     name: string,
     hash: string,
     deleteSourceFile: boolean,
-    isCollection: boolean
+    isCollection: boolean,
+    targetID: string
   ) => {
     if (isCollection) {
-      setCollectionDeleteTarget({ name, hash, deleteSourceFile });
+      setCollectionDeleteTarget({ name, hash, deleteSourceFile, subscriptionID: targetID });
       return;
     }
-    handleDeleteFile(name, hash, deleteSourceFile);
+    handleDeleteFile(name, hash, deleteSourceFile, targetID);
   };
 
   // 添加格式化下载速度的函数
@@ -513,18 +551,12 @@ export function SubscriptionDetailDialog({
 
   // 处理立即执行按钮点击
   const handleRunTaskNow = async () => {
-    if (!subscriptionID) return;
-
-    setLoading(true);
+    const view = currentView.current;
+    if (!view || !subscriptionID) return;
+    setTabBusy(true);
     try {
-      // 触发RSS检测
-      await subscriptionAPI.handleSubscription(subscriptionID);
-
-      // 重新加载RSS预览数据
-      const rssMatchData = await subscriptionAPI.getRSSMatch(subscriptionID);
-
-      // 更新状态
-      setRssMatches(rssMatchData);
+      await trackWrite(subscriptionID, subscriptionAPI.handleSubscription(subscriptionID));
+      await loadPreview();
 
       toast({
         title: "RSS检测下载",
@@ -538,34 +570,34 @@ export function SubscriptionDetailDialog({
         variant: "destructive",
       });
     } finally {
-      setLoading(false);
+      if (!view.signal.aborted) setTabBusy(false);
     }
   };
 
   // 处理批量标记
   const handleBatchMark = async (processed: boolean) => {
-    if (!subscriptionID || selectedItems.length === 0) return;
+    const view = currentView.current;
+    if (!view || !subscriptionID) return;
+    const present = new Set(rssMatches.map((item) => item.guid));
+    const guids = selectedItems.filter((guid) => present.has(guid));
+    if (!guids.length) return;
 
-    setLoading(true);
+    setTabBusy(true);
     try {
-      await subscriptionAPI.markRSSRecord(
-        subscriptionID,
-        selectedItems,
-        processed
-      );
-
-      // 更新本地状态
-      setRssMatches((prevMatches) =>
-        prevMatches.map((item) =>
-          selectedItems.includes(item.guid) ? { ...item, processed } : item
-        )
-      );
-
-      setSelectedItems([]); // 清空选择
+      await trackWrite(subscriptionID, subscriptionAPI.markRSSRecord(subscriptionID, guids, processed));
+      if (!view.signal.aborted) {
+        const marked = new Set(guids);
+        setRssMatches((rows) =>
+          rows.map((item) => marked.has(item.guid) ? { ...item, processed } : item)
+        );
+        setSelectedItems([]);
+      } else {
+        await loadPreview();
+      }
 
       toast({
         title: "批量标记已更新",
-        description: `已将 ${selectedItems.length} 个项目标记为${
+        description: `已将 ${guids.length} 个项目标记为${
           processed ? "已处理" : "未处理"
         }`,
       });
@@ -577,7 +609,7 @@ export function SubscriptionDetailDialog({
         variant: "destructive",
       });
     } finally {
-      setLoading(false);
+      if (!view.signal.aborted) setTabBusy(false);
     }
   };
 
@@ -598,9 +630,9 @@ export function SubscriptionDetailDialog({
     targetGroupName: string,
     shouldDeleteFiles: boolean = false
   ) => {
-    if (!targetID) return;
+    if (!targetID || deleting || writes.some(write => write.id === targetID)) return;
 
-    setLoading(true);
+    setDeleting(true);
     try {
       await subscriptionAPI.deleteSubscription(targetID, shouldDeleteFiles);
 
@@ -610,16 +642,12 @@ export function SubscriptionDetailDialog({
           bangumiDetails?.name || bangumi.bangumiName
         } 的 ${targetGroupName} 订阅`,
       });
-      setDeleteTarget(null);
 
       const bangumiBases = await subscriptionAPI.listBangumisBase({
         name: bangumiDetails?.name || bangumi.bangumiName,
         season: bangumiDetails?.season ?? bangumi.season,
       });
-      if (
-        bangumiBases.length === 0 ||
-        bangumiBases[0].releaseGroups.length === 0
-      ) {
+      if (!bangumiBases[0]?.releaseGroups.length) {
         onClose();
         return;
       }
@@ -633,10 +661,12 @@ export function SubscriptionDetailDialog({
         nextSubID = nextGroup.subscriptionID;
         setSubscriptionID(nextGroup.subscriptionID);
         setSelectedSubGroup(nextGroup.releaseGroup);
-        setConfigLoaded(false);
+        setBangumiDetails(null);
       }
 
       if (remainingGroups.length < 2) {
+        overviewRequest.current?.abort();
+        setEpisodesLoading(false);
         setEpisodesData(null);
         setViewMode("group");
       } else {
@@ -649,9 +679,9 @@ export function SubscriptionDetailDialog({
         description: description,
         variant: "destructive",
       });
-      setDeleteTarget(null);
     } finally {
-      setLoading(false);
+      setDeleteTarget(null);
+      setDeleting(false);
     }
   };
 
@@ -826,7 +856,10 @@ export function SubscriptionDetailDialog({
                   {curReleaseGroups.length > 1 && (
                     <button
                       type="button"
-                      onClick={() => setViewMode("overview")}
+                      onClick={() => {
+                        setViewMode("overview");
+                        if (overviewFailed.current && !episodesLoading) void fetchEpisodesOverview(subscriptionID);
+                      }}
                       className={cn(
                         "ml-auto inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs transition-all duration-200",
                         viewMode === "overview"
@@ -864,7 +897,7 @@ export function SubscriptionDetailDialog({
               ) : (
               <Tabs
                 value={activeTab}
-                onValueChange={setActiveTab}
+                onValueChange={changeTab}
                 orientation={isMobile ? "horizontal" : "vertical"}
                 className="grid grid-cols-1 gap-4 md:grid-cols-[12rem_minmax(0,1fr)] md:gap-6"
               >
@@ -904,6 +937,11 @@ export function SubscriptionDetailDialog({
                       <div className="flex justify-center items-center h-[50dvh] md:h-[550px]">
                         加载中...
                       </div>
+                    )}
+                    {!loading && !bangumiDetails && (
+                      <Button variant="outline" onClick={() => setDetailAttempt((attempt) => attempt + 1)}>
+                        重新获取番剧详情
+                      </Button>
                     )}
                     {!loading && bangumiDetails && (
                       <div className="space-y-4">
@@ -1693,7 +1731,7 @@ export function SubscriptionDetailDialog({
       <AlertDialog
         open={deleteTarget !== null}
         onOpenChange={(open) => {
-          if (!loading && !open) {
+          if (!deleting && !open) {
             setDeleteTarget(null);
           }
         }}
@@ -1713,6 +1751,11 @@ export function SubscriptionDetailDialog({
               </strong>{" "}
               订阅吗？此操作无法撤销。
             </AlertDialogDescription>
+            {waitingForWrite && (
+              <p role="status" className="text-sm text-muted-foreground">
+                这个订阅还有操作正在进行，操作完成后可确认删除。
+              </p>
+            )}
           </AlertDialogHeader>
 
           <div
@@ -1722,6 +1765,7 @@ export function SubscriptionDetailDialog({
             <Checkbox
               id="delete-files-option"
               checked={deleteFilesChecked}
+              disabled={deleting}
               onCheckedChange={(checked) =>
                 setDeleteFilesChecked(Boolean(checked))
               }
@@ -1731,7 +1775,7 @@ export function SubscriptionDetailDialog({
               onClick={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
-                setDeleteFilesChecked((prev) => !prev);
+                if (!deleting) setDeleteFilesChecked((prev) => !prev);
               }}
             >
               同时删除已下载的文件
@@ -1739,11 +1783,12 @@ export function SubscriptionDetailDialog({
           </div>
 
           <AlertDialogFooter className="flex-col space-y-2 sm:space-y-0 sm:flex-row">
-            <AlertDialogCancel className="mt-2 sm:mt-0" disabled={loading}>
+            <AlertDialogCancel className="mt-2 sm:mt-0" disabled={deleting}>
               取消
             </AlertDialogCancel>
             <AlertDialogAction
-              onClick={() => {
+              onClick={(event) => {
+                event.preventDefault();
                 if (!deleteTarget) return;
                 handleDeleteSubscription(
                   deleteTarget.subscriptionID,
@@ -1751,10 +1796,10 @@ export function SubscriptionDetailDialog({
                   deleteFilesChecked
                 );
               }}
-              disabled={loading}
+              disabled={deleting || waitingForWrite}
               className="bg-destructive hover:bg-destructive/90"
             >
-              {loading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+              {deleting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
               确认删除
             </AlertDialogAction>
           </AlertDialogFooter>
@@ -1791,9 +1836,9 @@ export function SubscriptionDetailDialog({
               className="bg-destructive hover:bg-destructive/90"
               onClick={() => {
                 if (!collectionDeleteTarget) return;
-                const { name, hash, deleteSourceFile } = collectionDeleteTarget;
+                const { name, hash, deleteSourceFile, subscriptionID: targetID } = collectionDeleteTarget;
                 setCollectionDeleteTarget(null);
-                handleDeleteFile(name, hash, deleteSourceFile);
+                handleDeleteFile(name, hash, deleteSourceFile, targetID);
               }}
             >
               确认删除
