@@ -2,9 +2,6 @@ package web
 
 import (
 	"context"
-
-	"github.com/MangataL/BangumiBuddy/internal/downloader"
-	"github.com/MangataL/BangumiBuddy/internal/magnet"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,9 +10,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/MangataL/BangumiBuddy/internal/downloader"
+	"github.com/MangataL/BangumiBuddy/internal/magnet"
 	"github.com/MangataL/BangumiBuddy/internal/subscriber"
 	"github.com/MangataL/BangumiBuddy/internal/transfer"
-	"github.com/pkg/errors"
 )
 
 func TestListBangumisGroupsSubscriptionsByNameAndSeason(t *testing.T) {
@@ -211,10 +209,12 @@ func TestMagnetDownloadCompletionProgress(t *testing.T) {
 			client := downloader.NewMockInterface(ctrl)
 			torrents.EXPECT().Get(ctx, "hash").Return(downloader.Torrent{Hash: "hash", Status: status}, nil)
 			client.EXPECT().GetDownloadStatuses(ctx, []string{"hash"}).Return([]downloader.DownloadStatus{
-				{Status: downloader.TorrentStatusDownloaded, Progress: 1},
+				{Hash: "hash", Status: downloader.TorrentStatusDownloaded, Progress: 1},
 			}, nil)
-			w := Web{torrentOperator: torrents, downloader: client}
-			task, err := w.getMagnetTask(ctx, magnet.Task{Status: magnet.TaskStatusInitSuccess, Torrent: magnet.Torrent{Hash: "hash"}})
+			repo := magnet.NewMockRepository(ctrl)
+			repo.EXPECT().GetTask(ctx, "id").Return(magnet.Task{Status: magnet.TaskStatusInitSuccess, Torrent: magnet.Torrent{Hash: "hash"}}, nil)
+			w := Web{torrentOperator: torrents, downloader: client, magnet: magnet.New(magnet.Dependency{Repository: repo})}
+			task, err := w.GetMagnetTask(ctx, "id")
 			require.NoError(t, err)
 			assert.Equal(t, downloader.TorrentStatusDownloaded, task.DownloadStatus)
 			assert.Equal(t, 1.0, task.Progress)
@@ -233,18 +233,6 @@ func TestRecentUpdatesEmptyPageSkipsSubscriptionLookup(t *testing.T) {
 	require.Equal(t, []RecentUpdatedTorrent{}, page.Torrents)
 }
 
-type stubTransferLookup struct {
-	transfer.Interface
-	files map[string]string
-}
-
-func (s stubTransferLookup) GetTransferFile(_ context.Context, filePath string) (string, error) {
-	if dst, ok := s.files[filePath]; ok {
-		return dst, nil
-	}
-	return "", errors.WithMessage(transfer.ErrFileTransferredNotFound, "获取转移文件失败")
-}
-
 func TestFillLinkFileClearsStaleLinkWhenRecordMissing(t *testing.T) {
 	ctx := t.Context()
 	ctrl := gomock.NewController(t)
@@ -256,22 +244,23 @@ func TestFillLinkFileClearsStaleLinkWhenRecordMissing(t *testing.T) {
 
 	w := &Web{
 		torrentOperator: torrents,
-		transfer: stubTransferLookup{files: map[string]string{
-			filepath.Join("/downloads", "ep2.mkv"): "/library/S01E01.mkv",
+		transfer: &stubTransfer{files: []transfer.FileTransferred{
+			{OriginFile: filepath.Join("/downloads", "ep2.mkv"), NewFile: "/library/S01E01.mkv"},
 		}},
 	}
-	got, err := w.fillLinkFile(ctx, MagnetTask{
-		Task: magnet.Task{
-			TaskID: "task-1", Status: magnet.TaskStatusInitSuccess, DownloadType: downloader.DownloadTypeTV,
-			Torrent: magnet.Torrent{
-				Hash: "hash",
-				Files: []magnet.TorrentFile{
-					{FileName: "ep1.mkv", Media: true, Download: true, LinkFile: "/library/S01E01.mkv"},
-					{FileName: "ep2.mkv", Media: true, Download: true},
-				},
+	repo := magnet.NewMockRepository(ctrl)
+	w.magnet = magnet.New(magnet.Dependency{Repository: repo})
+	repo.EXPECT().GetTask(ctx, "task-1").Return(magnet.Task{
+		TaskID: "task-1", Status: magnet.TaskStatusInitSuccess, DownloadType: downloader.DownloadTypeTV,
+		Torrent: magnet.Torrent{
+			Hash: "hash",
+			Files: []magnet.TorrentFile{
+				{FileName: "ep1.mkv", Media: true, Download: true, LinkFile: "/library/S01E01.mkv"},
+				{FileName: "ep2.mkv", Media: true, Download: true},
 			},
 		},
-	})
+	}, nil)
+	got, err := w.GetMagnetTask(ctx, "task-1")
 	require.NoError(t, err)
 	assert.Empty(t, got.Torrent.Files[0].LinkFile)
 	assert.Equal(t, "/library/S01E01.mkv", got.Torrent.Files[1].LinkFile)
@@ -291,13 +280,25 @@ func TestMagnetProgressUsesCurrentSelectedSize(t *testing.T) {
 			op := downloader.NewMockTorrentOperator(ctrl)
 			client := downloader.NewMockInterface(ctrl)
 			op.EXPECT().Get(ctx, "hash").Return(downloader.Torrent{Hash: "hash", Status: downloader.TorrentStatusDownloading}, nil)
-			client.EXPECT().GetDownloadStatuses(ctx, []string{"hash"}).Return([]downloader.DownloadStatus{{Status: downloader.TorrentStatusDownloading, Progress: 0.5, Size: tc.live}}, nil)
+			client.EXPECT().GetDownloadStatuses(ctx, []string{"hash"}).Return([]downloader.DownloadStatus{{Hash: "hash", Status: downloader.TorrentStatusDownloading, Progress: 0.5, Size: tc.live}}, nil)
 			w := &Web{torrentOperator: op, downloader: client}
 			task := magnet.Task{Status: magnet.TaskStatusInitSuccess, Torrent: magnet.Torrent{Hash: "hash", Size: 100}}
-			got, err := w.getMagnetTask(ctx, task)
+			repo := magnet.NewMockRepository(ctrl)
+			repo.EXPECT().GetTask(ctx, "id").Return(task, nil)
+			w.magnet = magnet.New(magnet.Dependency{Repository: repo})
+			got, err := w.GetMagnetTask(ctx, "id")
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got.Torrent.Size)
 			require.Equal(t, 0.5, got.Progress)
 		})
 	}
+}
+
+func TestListDirsStopsCanceledRequest(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(root, "subs"), 0700))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := (&Web{}).ListDirs(ctx, root)
+	require.ErrorIs(t, err, context.Canceled)
 }

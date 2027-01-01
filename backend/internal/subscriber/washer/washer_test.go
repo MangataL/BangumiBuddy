@@ -2035,9 +2035,9 @@ func TestScheduledGroupRechecksBeforeDeletingSubscription(t *testing.T) {
 	assert.Equal(t, 1, result.DeletedTorrents)
 	assert.Equal(t, 1, result.SkippedCount)
 	assert.True(t, env.sub.has(old.SubscriptionID))
-	guids, err := env.sub.ListProcessedGUIDs(t.Context(), old.SubscriptionID)
+	processed, err := env.sub.IsProcessed(t.Context(), old.SubscriptionID, "rss-guid")
 	require.NoError(t, err)
-	assert.Equal(t, []string{"rss-guid"}, guids)
+	assert.True(t, processed)
 	_, err = env.torrentOp.Get(t.Context(), "new")
 	require.NoError(t, err)
 
@@ -2047,9 +2047,9 @@ func TestScheduledGroupRechecksBeforeDeletingSubscription(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, result.DeletedSubscriptions)
 	assert.False(t, env.sub.has(old.SubscriptionID))
-	guids, err = env.sub.ListProcessedGUIDs(t.Context(), old.SubscriptionID)
+	processed, err = env.sub.IsProcessed(t.Context(), old.SubscriptionID, "rss-guid")
 	require.NoError(t, err)
-	assert.Empty(t, guids)
+	assert.False(t, processed)
 }
 
 func TestScheduledGroupRechecksBeforeFirstTorrentDeletion(t *testing.T) {

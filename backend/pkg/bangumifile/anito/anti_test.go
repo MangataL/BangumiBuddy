@@ -876,14 +876,14 @@ func TestAntiParser_parseEpisodesWithLocation(t *testing.T) {
 
 func TestAntiParser_ParseJoinedEpisodesBeforeChineseCounter(t *testing.T) {
 	testCases := []struct {
-		name              string
-		fileName          string
-		opts              []bangumifile.ParserOption
-		wantSeason        int
-		wantExplicit      bool
-		wantEpisode       int
-		wantEpisodes      []int
-		wantAmbiguous     bool
+		name          string
+		fileName      string
+		opts          []bangumifile.ParserOption
+		wantSeason    int
+		wantExplicit  bool
+		wantEpisode   int
+		wantEpisodes  []int
+		wantAmbiguous bool
 	}{
 		{
 			name:          "fullwidth tilde before 集",
@@ -1225,5 +1225,38 @@ func TestAntiParser_ParseJoinedEpisodesBeforeChineseCounter(t *testing.T) {
 			assert.Equal(t, tc.wantEpisodes, got.Episodes)
 			assert.Equal(t, tc.wantAmbiguous, got.AmbiguousEpisodes)
 		})
+	}
+}
+
+func TestParsePreservesOriginalMetadataWithNormalizedCounter(t *testing.T) {
+	parser := NewParser()
+	for _, tc := range []struct {
+		name  string
+		title string
+		group string
+	}{
+		{"[Group] My Anime - 05 [1080p].mkv", "My Anime", "Group"},
+		{"[字幕组Ａ] My Anime！ - 第05话 [1080p].mkv", "My Anime！", "字幕组Ａ"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parser.Parse(t.Context(), tc.name, bangumifile.WithEpisodeOffset(-2))
+			if !assert.NoError(t, err) {
+				return
+			}
+			assert.Equal(t, 3, got.Episode)
+			assert.Equal(t, tc.title, got.AnimeTitle)
+			assert.Equal(t, tc.group, got.ReleaseGroup)
+		})
+	}
+}
+
+func BenchmarkParseSingleFile(b *testing.B) {
+	parser := NewParser()
+	b.ReportAllocs()
+	for b.Loop() {
+		file, err := parser.Parse(b.Context(), "[Group1] Sample - 05 [1080p].mkv")
+		if err != nil || file.Episode != 5 {
+			b.Fatal(err, file)
+		}
 	}
 }

@@ -167,3 +167,17 @@ func (mr *MockTransferFilesRepoMockRecorder) Set(ctx, fileTransferred interface{
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Set", reflect.TypeOf((*MockTransferFilesRepo)(nil).Set), ctx, fileTransferred)
 }
+
+// VisitActiveSources mocks base method.
+func (m *MockTransferFilesRepo) VisitActiveSources(ctx context.Context, visit func(FileTransferred)) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "VisitActiveSources", ctx, visit)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// VisitActiveSources indicates an expected call of VisitActiveSources.
+func (mr *MockTransferFilesRepoMockRecorder) VisitActiveSources(ctx, visit interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "VisitActiveSources", reflect.TypeOf((*MockTransferFilesRepo)(nil).VisitActiveSources), ctx, visit)
+}

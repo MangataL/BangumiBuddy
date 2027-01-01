@@ -18,20 +18,27 @@ import (
 
 type stubTransfer struct {
 	transfer.Interface
-	files    []transfer.FileTransferred
-	requests []transfer.ListFileTransferredReq
+	files       []transfer.FileTransferred
+	requests    []transfer.ListFileTransferredReq
+	sourceScans int
 }
 
 func (s *stubTransfer) Transfer(context.Context, string) error { return nil }
 func (s *stubTransfer) DeleteByOriginFile(context.Context, string) error {
 	return nil
 }
-func (s *stubTransfer) GetTransferFile(context.Context, string) (string, error) {
-	return "", transfer.ErrFileTransferredNotFound
-}
 func (s *stubTransfer) ListTransferFiles(_ context.Context, req transfer.ListFileTransferredReq) ([]transfer.FileTransferred, error) {
 	s.requests = append(s.requests, req)
 	return s.files, nil
+}
+func (s *stubTransfer) VisitActiveSources(_ context.Context, visit func(transfer.FileTransferred)) error {
+	s.sourceScans++
+	for _, f := range s.files {
+		if f.OriginFile != "" || f.NewFile != "" {
+			visit(f)
+		}
+	}
+	return nil
 }
 func (s *stubTransfer) DeleteTransferCache(context.Context, transfer.DeleteFileTransferredReq) error {
 	return nil
@@ -57,18 +64,20 @@ func TestCardsSkipHistoryAndCleanableIDsRespectFilterAndSeason(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, cards, 2)
 	assert.Empty(t, tr.requests)
+	assert.Zero(t, tr.sourceScans)
 
 	summary := req
 	summary.SummaryOnly = true
 	subs.EXPECT().List(gomock.Any(), summary).Return(items, nil)
-	torrents.EXPECT().List(gomock.Any(), downloader.TorrentFilter{
-		SubscriptionIDs: []string{"a", "b"},
-		Statuses:        []downloader.TorrentStatus{downloader.TorrentStatusTransferred},
-		FilesOnly:       true,
-	}).Return([]downloader.Torrent{{SubscriptionID: "b", Path: "/dl", FileNames: []string{"old.mkv"}}}, 1, nil)
+	torrents.EXPECT().VisitTransferredFiles(gomock.Any(), []string{"a", "b"}, gomock.Any()).DoAndReturn(
+		func(_ context.Context, _ []string, visit func(downloader.Torrent)) error {
+			visit(downloader.Torrent{SubscriptionID: "b", Path: "/dl", FileNames: []string{"old.mkv"}})
+			return nil
+		})
 	ids, err := w.ListCleanableSubscriptionIDs(t.Context(), req)
 	require.NoError(t, err)
-	assert.Equal(t, []transfer.ListFileTransferredReq{{OriginsOnly: true}}, tr.requests)
+	assert.Equal(t, 1, tr.sourceScans)
+	assert.Empty(t, tr.requests)
 	assert.ElementsMatch(t, []string{"a", "b"}, ids)
 }
 
@@ -92,12 +101,10 @@ func TestListCleanableSubscriptionIDsByTransferFiles(t *testing.T) {
 		{Name: "无生效番", Season: 1, ReleaseGroup: "字幕组A", SubscriptionID: "n-a", Priority: 10, Active: true},
 	}, nil)
 
-	torrentMock.EXPECT().List(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, filter downloader.TorrentFilter) ([]downloader.Torrent, int, error) {
-			assert.ElementsMatch(t, []string{"f-a", "f-b", "d-a", "d-b", "b-a"}, filter.SubscriptionIDs)
-			assert.True(t, filter.FilesOnly)
-			assert.Equal(t, []downloader.TorrentStatus{downloader.TorrentStatusTransferred}, filter.Statuses)
-			return []downloader.Torrent{
+	torrentMock.EXPECT().VisitTransferredFiles(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, ids []string, visit func(downloader.Torrent)) error {
+			assert.ElementsMatch(t, []string{"f-a", "f-b", "d-a", "d-b", "b-a"}, ids)
+			for _, t := range []downloader.Torrent{
 				{
 					Hash:           "h1",
 					SubscriptionID: "f-a",
@@ -154,7 +161,10 @@ func TestListCleanableSubscriptionIDsByTransferFiles(t *testing.T) {
 					FileNames:      []string{"[A] Empty - 01.mkv"},
 					Status:         downloader.TorrentStatusTransferred,
 				},
-			}, 7, nil
+			} {
+				visit(t)
+			}
+			return nil
 		},
 	)
 
@@ -620,7 +630,12 @@ func TestMultiEpisodeFileDuplicateDetectionAndOverview(t *testing.T) {
 		subMock := subscriber.NewMockInterface(ctrl)
 		torrentMock := downloader.NewMockTorrentOperator(ctrl)
 		subMock.EXPECT().List(gomock.Any(), subscriber.ListBangumiReq{SummaryOnly: true}).Return([]subscriber.Bangumi{subA, subB}, nil)
-		torrentMock.EXPECT().List(gomock.Any(), gomock.Any()).Return([]downloader.Torrent{torrentA, torrentB}, 2, nil)
+		torrentMock.EXPECT().VisitTransferredFiles(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, _ []string, visit func(downloader.Torrent)) error {
+				visit(torrentA)
+				visit(torrentB)
+				return nil
+			})
 
 		w := New(Dependency{
 			Subscriber:        subMock,

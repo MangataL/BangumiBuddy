@@ -69,8 +69,8 @@ func (a *Adapter) GetTorrentName(ctx context.Context, hash string) (string, erro
 	return a.currentDownloader().GetTorrentName(ctx, hash)
 }
 
-func (a *Adapter) ListTorrentsStatus(ctx context.Context) ([]downloader.DownloadStatus, error) {
-	return a.currentDownloader().ListTorrentsStatus(ctx)
+func (a *Adapter) ListTorrentsStatus(ctx context.Context, hashes []string) ([]downloader.DownloadStatus, error) {
+	return a.currentDownloader().ListTorrentsStatus(ctx, hashes)
 }
 
 func (a *Adapter) SetTorrentFilePriorities(

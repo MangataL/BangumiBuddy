@@ -19,8 +19,8 @@ func registerInstance(c *catalog, d Dependencies) {
 	registerInstanceSettings(c, d.ConfigRepo)
 
 	addTool(c, mcpoauth.InstanceAdmin, "get_logs", "读取实例日志，支持级别、关键词和分页。日志消息中的凭证及 URL 会被隐藏。", readOnly,
-		func(_ context.Context, in logInput) (logOutput, error) {
-			entries, err := log.ReadEntries(log.Query{Level: in.Level, Keyword: in.Keyword, Limit: in.Limit, Offset: in.Offset})
+		func(ctx context.Context, in logInput) (logOutput, error) {
+			entries, err := log.ReadEntries(ctx, log.Query{Level: in.Level, Keyword: in.Keyword, Limit: in.Limit, Offset: in.Offset})
 			if err != nil {
 				if errors.Is(err, log.ErrNoFileName) {
 					return logOutput{Entries: []log.Entry{}}, nil

@@ -424,3 +424,21 @@ func TestTransfer_PartialSubscriptionAndFailedFinalWrite(t *testing.T) {
 		})
 	}
 }
+
+func TestTransfer_EmptySubscriptionManifestIsNotSuccess(t *testing.T) {
+	for _, auto := range []bool{false, true} {
+		status := downloader.TorrentStatusDownloading
+		if auto {
+			status = downloader.TorrentStatusDownloaded
+		}
+		op := downloader.NewMockTorrentOperator(gomock.NewController(t))
+		op.EXPECT().Get(t.Context(), "empty").Return(downloader.Torrent{
+			SubscriptionID: "sub", Hash: "empty", Status: status,
+		}, nil)
+		seen := observeTransfers()
+		worker := NewTransfer(Dependency{TorrentOperator: op, Events: &seen.bus})
+		require.ErrorContains(t, worker.transferWhole(t.Context(), "empty", auto), "清单")
+		assert.Empty(t, seen.files)
+		assert.Empty(t, seen.torrents)
+	}
+}

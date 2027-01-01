@@ -23,8 +23,8 @@ type Interface interface {
 	List(ctx context.Context, req ListBangumiReq) ([]Bangumi, error)
 	// UpdateSubscription 更新订阅
 	UpdateSubscription(ctx context.Context, req UpdateSubscribeReq) error
-	// DeleteSubscription 删除订阅
-	DeleteSubscription(ctx context.Context, id string) error
+	// DeleteSubscription 等同组的 RSS 写入结束，先清理关联数据再删除订阅。
+	DeleteSubscription(ctx context.Context, id string, cleanup func() error) error
 	// UpdateLastAirEpisode 更新番剧的最新集数
 	UpdateLastAirEpisode(ctx context.Context, subscriptionID string, episode int) error
 	// GetRSSMatch 获取RSS匹配

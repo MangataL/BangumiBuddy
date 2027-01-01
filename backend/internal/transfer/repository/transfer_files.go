@@ -152,8 +152,15 @@ func (r *transferFilesRepo) Get(ctx context.Context, req transfer.GetFileTransfe
 func (r *transferFilesRepo) List(ctx context.Context, req transfer.ListFileTransferredReq) ([]transfer.FileTransferred, error) {
 	var models []fileTransferredSchema
 	stmt := r.db.WithContext(ctx)
-	if req.OriginsOnly {
-		stmt = stmt.Select("origin_file", "new_file", "bangumi_name", "season")
+	if req.OriginFiles != nil {
+		if len(req.OriginFiles) == 0 {
+			return []transfer.FileTransferred{}, nil
+		}
+		paths := make([]string, len(req.OriginFiles))
+		for i, origin := range req.OriginFiles {
+			paths[i] = cleanPath(origin)
+		}
+		stmt = stmt.Where("origin_file IN ?", paths)
 	}
 	if req.NewFile != "" {
 		stmt = stmt.Where("new_file = ?", cleanPath(req.NewFile))
@@ -177,6 +184,26 @@ func (r *transferFilesRepo) List(ctx context.Context, req transfer.ListFileTrans
 	}
 
 	return fileTransferreds, nil
+}
+
+func (r *transferFilesRepo) VisitActiveSources(ctx context.Context, visit func(transfer.FileTransferred)) error {
+	// 旧记录可能只有目标文件。这些记录可证明本季已入库，但没有可索引的源路径。
+	rows, err := r.db.WithContext(ctx).Model(&fileTransferredSchema{}).
+		Select("COALESCE(origin_file, ''), bangumi_name, season").
+		Where("origin_file <> '' OR new_file <> ''").Rows()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	var file transfer.FileTransferred
+	for rows.Next() {
+		if err := rows.Scan(&file.OriginFile, &file.BangumiName, &file.Season); err != nil {
+			return err
+		}
+		visit(file)
+	}
+	return rows.Err()
 }
 
 func (r *transferFilesRepo) Del(ctx context.Context, req transfer.DeleteFileTransferredReq) error {

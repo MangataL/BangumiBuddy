@@ -203,6 +203,7 @@ type Meta struct {
 
 // ListTasksReq 列出下载任务请求
 type ListTasksReq struct {
+	SummaryOnly bool        `json:"-"` // 不读取磁力链接和种子文件清单
 	TaskIDs     []string    `json:"taskIDs"`
 	TorrentName string      `json:"torrentName"`
 	Page        types.Page  `json:"page"`

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/glebarez/go-sqlite"
 	"gorm.io/gorm"
@@ -61,6 +62,9 @@ func (r *Repository) List(ctx context.Context, req subscriber.ListBangumiReq) ([
 	db := r.db.WithContext(ctx).Model(&bangumiSchema{})
 	if req.SummaryOnly {
 		db = db.Select("subscription_id", "name", "season", "active", "release_group", "priority")
+	} else if req.CardsOnly {
+		db = db.Select("subscription_id", "name", "season", "active", "release_group", "priority",
+			"episode_total_num", "last_air_episode", "episode_offset", "created_at", "poster_url", "air_weekday")
 	} else if req.DiscoveryOnly {
 		db = db.Select("subscription_id", "rss_link", "release_group", "priority")
 	}
@@ -157,9 +161,24 @@ func (r *Repository) UpdateEpisodeTotalNum(ctx context.Context, subscriptionID s
 		Update("episode_total_num", episodeTotalNum).Error
 }
 
-// ApplyLastAirEpisodeOffset 应用集数偏移
-func (r *Repository) ApplyLastAirEpisodeOffset(ctx context.Context, subscriptionID string, episodeOffset int) error {
-	return r.db.WithContext(ctx).Model(&bangumiSchema{}).Where("subscription_id = ?", subscriptionID).Update("last_air_episode", gorm.Expr("last_air_episode + ?", episodeOffset)).Error
+// UpdateSettings 只更新配置字段。偏移量按库中当前进度一次性调整，不覆盖保存期间新入库的集数。
+func (r *Repository) UpdateSettings(ctx context.Context, bangumi subscriber.Bangumi) error {
+	b := fromBangumi(bangumi)
+	result := r.db.WithContext(ctx).Model(&bangumiSchema{}).Where("subscription_id = ?", b.SubscriptionID).
+		Updates(map[string]any{
+			"active": b.Active, "priority": b.Priority, "air_weekday": b.AirWeekday,
+			"include_regs": b.IncludeRegs, "exclude_regs": b.ExcludeRegs,
+			"episode_location": b.EpisodeLocation, "episode_total_num": b.EpisodeTotalNum,
+			"overview": b.Overview, "genres": b.Genres, "episode_offset": b.EpisodeOffset,
+			"last_air_episode": gorm.Expr("last_air_episode + ? - COALESCE(episode_offset, 0)", b.EpisodeOffset),
+		})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return subscriber.ErrSubscriberNotFound
+	}
+	return nil
 }
 
 // IsProcessed 检查RSS条目是否已处理
@@ -193,21 +212,22 @@ func (r *Repository) MarkProcessed(ctx context.Context, subscriptionID string, g
 	return nil
 }
 
-// ListProcessedGUIDs 获取订阅下所有已处理的GUID
-func (r *Repository) ListProcessedGUIDs(ctx context.Context, subscriptionID string) ([]string, error) {
-	var records []rssRecordSchema
-	err := r.db.WithContext(ctx).
-		Where("subscription_id = ?", subscriptionID).
-		Find(&records).Error
-	if err != nil {
-		return nil, fmt.Errorf("查询RSS记录失败: %w", err)
+// FindProcessedGUIDs 仅查询当前 RSS 的条目，使用订阅 ID 和 GUID 的联合索引。
+func (r *Repository) FindProcessedGUIDs(ctx context.Context, subscriptionID string, guids []string) (map[string]bool, error) {
+	processed := make(map[string]bool, len(guids))
+	for batch := range slices.Chunk(guids, 500) {
+		var matches []string
+		err := r.db.WithContext(ctx).Model(&rssRecordSchema{}).
+			Where("subscription_id = ? AND guid IN ?", subscriptionID, batch).
+			Pluck("guid", &matches).Error
+		if err != nil {
+			return nil, fmt.Errorf("查询RSS记录失败: %w", err)
+		}
+		for _, guid := range matches {
+			processed[guid] = true
+		}
 	}
-
-	guids := make([]string, 0, len(records))
-	for _, record := range records {
-		guids = append(guids, record.GUID)
-	}
-	return guids, nil
+	return processed, nil
 }
 
 // DeleteProcessed 删除RSS条目处理记录

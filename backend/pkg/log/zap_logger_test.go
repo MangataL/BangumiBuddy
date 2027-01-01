@@ -149,9 +149,24 @@ func TestConfiguredLogLevel(t *testing.T) {
 	ctx := context.Background()
 	Debugf(ctx, "debug %d", 1)
 	Warnf(ctx, "warn %d", 2)
-	entries, err := ReadEntries(Query{})
+	entries, err := ReadEntries(ctx, Query{})
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
 	assert.Equal(t, "warn", entries[0].Level)
 	assert.Equal(t, "warn 2", entries[0].Message)
+}
+
+func TestReadEntriesCanceled(t *testing.T) {
+	config := Config{Filename: filepath.Join(t.TempDir(), "app.log")}
+	logger, err := config.Build()
+	require.NoError(t, err)
+	previous := defaultLogger
+	SetLogger(logger)
+	t.Cleanup(func() { SetLogger(previous) })
+	Warnf(t.Context(), "查询取消")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	entries, err := ReadEntries(ctx, Query{Keyword: "不存在"})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, entries)
 }

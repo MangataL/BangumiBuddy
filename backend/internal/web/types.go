@@ -153,8 +153,9 @@ type MagnetTask struct {
 }
 
 type ListMagnetTasksReq struct {
-	Page     int `form:"page"`
-	PageSize int `form:"page_size"`
+	Summary  bool `form:"summary"`
+	Page     int  `form:"page"`
+	PageSize int  `form:"page_size"`
 }
 
 type ListMagnetTasksResp struct {

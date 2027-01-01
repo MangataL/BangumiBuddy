@@ -171,3 +171,47 @@ func TestLegacyTransferTableMigrationCleansEmptyNewFileAndBuildsUniqueIndex(t *t
 
 	assertUniqueNewFileIndex(t, db)
 }
+
+func TestVisitActiveSources(t *testing.T) {
+	db := openTestDB(t)
+	repo := NewTransferFilesRepo(db)
+	require.NoError(t, db.Exec(`INSERT INTO file_transferred (origin_file,new_file,bangumi_name,season) VALUES
+        ('/dl/a.mkv', '/library/a.mkv','测试',2),
+        ('/dl/b.mkv', NULL,'测试',3),
+        (NULL,'/library/old.mkv','旧版',1),
+        ('', NULL,'空记录',1)`).Error)
+	var got []transfer.FileTransferred
+	visit := func(f transfer.FileTransferred) { got = append(got, f) }
+	require.NoError(t, repo.VisitActiveSources(t.Context(), visit))
+	require.ElementsMatch(t, []transfer.FileTransferred{
+		{OriginFile: "/dl/a.mkv", BangumiName: "测试", Season: 2},
+		{OriginFile: "/dl/b.mkv", BangumiName: "测试", Season: 3},
+		{BangumiName: "旧版", Season: 1},
+	}, got)
+	require.NoError(t, db.Migrator().DropTable(&fileTransferredSchema{}))
+	require.Error(t, repo.VisitActiveSources(t.Context(), visit))
+}
+
+func TestListByOriginFilesKeepsSubscriptionBoundary(t *testing.T) {
+	repo := NewTransferFilesRepo(openTestDB(t))
+	ctx := t.Context()
+	for _, id := range []string{"a", "b", "c"} {
+		require.NoError(t, repo.Set(ctx, transfer.FileTransferred{
+			OriginFile: "/dl/" + id + ".mkv", NewFile: "/library/" + id + ".mkv", SubscriptionID: id,
+		}))
+	}
+	rows, err := repo.List(ctx, transfer.ListFileTransferredReq{
+		OriginFiles: []string{"/dl/tmp/../a.mkv", "/dl/b.mkv", "/dl/missing.mkv"},
+	})
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	rows, err = repo.List(ctx, transfer.ListFileTransferredReq{
+		SubscriptionID: "b", OriginFiles: []string{"/dl/a.mkv", "/dl/b.mkv"},
+	})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "b", rows[0].SubscriptionID)
+	rows, err = repo.List(ctx, transfer.ListFileTransferredReq{OriginFiles: []string{}})
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+}

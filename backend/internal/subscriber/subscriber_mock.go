@@ -72,20 +72,6 @@ func (m *MockRepository) EXPECT() *MockRepositoryMockRecorder {
 	return m.recorder
 }
 
-// ApplyLastAirEpisodeOffset mocks base method.
-func (m *MockRepository) ApplyLastAirEpisodeOffset(ctx context.Context, subscriptionID string, episodeOffset int) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ApplyLastAirEpisodeOffset", ctx, subscriptionID, episodeOffset)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// ApplyLastAirEpisodeOffset indicates an expected call of ApplyLastAirEpisodeOffset.
-func (mr *MockRepositoryMockRecorder) ApplyLastAirEpisodeOffset(ctx, subscriptionID, episodeOffset interface{}) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ApplyLastAirEpisodeOffset", reflect.TypeOf((*MockRepository)(nil).ApplyLastAirEpisodeOffset), ctx, subscriptionID, episodeOffset)
-}
-
 // Delete mocks base method.
 func (m *MockRepository) Delete(ctx context.Context, id string) error {
 	m.ctrl.T.Helper()
@@ -186,6 +172,20 @@ func (mr *MockRepositoryMockRecorder) UpdateLastAirEpisode(ctx, subscriptionID, 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateLastAirEpisode", reflect.TypeOf((*MockRepository)(nil).UpdateLastAirEpisode), ctx, subscriptionID, episode)
 }
 
+// UpdateSettings mocks base method.
+func (m *MockRepository) UpdateSettings(ctx context.Context, bangumi Bangumi) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdateSettings", ctx, bangumi)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// UpdateSettings indicates an expected call of UpdateSettings.
+func (mr *MockRepositoryMockRecorder) UpdateSettings(ctx, bangumi interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateSettings", reflect.TypeOf((*MockRepository)(nil).UpdateSettings), ctx, bangumi)
+}
+
 // MockRSSRecordRepository is a mock of RSSRecordRepository interface.
 type MockRSSRecordRepository struct {
 	ctrl     *gomock.Controller
@@ -228,6 +228,21 @@ func (mr *MockRSSRecordRepositoryMockRecorder) DeleteProcessed(ctx, subscription
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteProcessed", reflect.TypeOf((*MockRSSRecordRepository)(nil).DeleteProcessed), varargs...)
 }
 
+// FindProcessedGUIDs mocks base method.
+func (m *MockRSSRecordRepository) FindProcessedGUIDs(ctx context.Context, subscriptionID string, guids []string) (map[string]bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "FindProcessedGUIDs", ctx, subscriptionID, guids)
+	ret0, _ := ret[0].(map[string]bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// FindProcessedGUIDs indicates an expected call of FindProcessedGUIDs.
+func (mr *MockRSSRecordRepositoryMockRecorder) FindProcessedGUIDs(ctx, subscriptionID, guids interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FindProcessedGUIDs", reflect.TypeOf((*MockRSSRecordRepository)(nil).FindProcessedGUIDs), ctx, subscriptionID, guids)
+}
+
 // IsProcessed mocks base method.
 func (m *MockRSSRecordRepository) IsProcessed(ctx context.Context, subscriptionID, guid string) (bool, error) {
 	m.ctrl.T.Helper()
@@ -241,21 +256,6 @@ func (m *MockRSSRecordRepository) IsProcessed(ctx context.Context, subscriptionI
 func (mr *MockRSSRecordRepositoryMockRecorder) IsProcessed(ctx, subscriptionID, guid interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsProcessed", reflect.TypeOf((*MockRSSRecordRepository)(nil).IsProcessed), ctx, subscriptionID, guid)
-}
-
-// ListProcessedGUIDs mocks base method.
-func (m *MockRSSRecordRepository) ListProcessedGUIDs(ctx context.Context, subscriptionID string) ([]string, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ListProcessedGUIDs", ctx, subscriptionID)
-	ret0, _ := ret[0].([]string)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// ListProcessedGUIDs indicates an expected call of ListProcessedGUIDs.
-func (mr *MockRSSRecordRepositoryMockRecorder) ListProcessedGUIDs(ctx, subscriptionID interface{}) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListProcessedGUIDs", reflect.TypeOf((*MockRSSRecordRepository)(nil).ListProcessedGUIDs), ctx, subscriptionID)
 }
 
 // MarkProcessed mocks base method.

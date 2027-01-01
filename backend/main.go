@@ -377,11 +377,11 @@ func main() {
 	})
 
 	router := ginrouter.New(ginrouter.Dependency{
-		Authenticator:    authenticator,
-		Upgrade:          upgrades,
-		ConfigRepo:       conf,
-		Subscriber:       subscriberService,
-		Discovery: discoveryService,
+		Authenticator: authenticator,
+		Upgrade:       upgrades,
+		ConfigRepo:    conf,
+		Subscriber:    subscriberService,
+		Discovery:     discoveryService,
 		Catalogs: map[string]discovery.Catalog{
 			"mikan": discoveryService,
 			"anibt": discoveryanibt.New(subscriberService, networkManager),
@@ -450,6 +450,11 @@ func serverStatic(prefix string, embedFS embed.FS) gin.HandlerFunc {
 		}
 		defer f.Close()
 		c.Abort()
+
+		// 图标和占位图由服务器内嵌，保留短缓存以复用跨页面的图片。
+		if name == "/favicon.ico" || name == "/placeholder.svg" {
+			c.Header("Cache-Control", "public, max-age=3600")
+		}
 
 		// Vite 的构建资源带内容哈希，入口 HTML 仍需每次检查更新。
 		if strings.HasPrefix(name, "/assets/") && (path.Ext(name) == ".js" || path.Ext(name) == ".css") {

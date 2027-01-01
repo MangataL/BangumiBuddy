@@ -23,7 +23,6 @@ func NewParser() bangumifile.Parser {
 	return &parser{}
 }
 
-
 func parseSeasonMeta(anitogoMeta *anitogo.Elements) (season int, hasExplicit bool, ambiguous bool) {
 	season = 1
 	if len(anitogoMeta.AnimeSeason) == 0 {
@@ -95,9 +94,7 @@ func (p *parser) Parse(ctx context.Context, fileName string, opts ...bangumifile
 		fileName = filepath.Base(fileName)
 	}
 
-	rawMeta := anitogo.Parse(normalizeChineseCounters(fileName), anitogo.DefaultOptions)
-	fractionalChineseCounter := hasFractionalChineseCounter(foldFullwidth(fileName))
-	normalized := normalizeFilenameForAnitogo(fileName)
+	raw, normalized, fractionalChineseCounter := parserNames(fileName)
 	anitogoMeta := anitogo.Parse(normalized, anitogo.DefaultOptions)
 
 	season, hasExplicitSeason, seasonAmbiguous := parseSeasonMeta(anitogoMeta)
@@ -115,6 +112,11 @@ func (p *parser) Parse(ctx context.Context, fileName string, opts ...bangumifile
 	}
 	ambiguous = ambiguous || seasonAmbiguous || fractionalChineseCounter
 
+	// 全角字符或连集展开可能改变标题、字幕组。两种输入相同时只解析一次。
+	rawMeta := anitogoMeta
+	if raw != normalized {
+		rawMeta = anitogo.Parse(raw, anitogo.DefaultOptions)
+	}
 	return bangumifile.BangumiFile{
 		Season:            season,
 		HasExplicitSeason: hasExplicitSeason,
@@ -409,9 +411,17 @@ func hasUnrecordedJoinedEpisode(normalized string, episodes []int) bool {
 	return false
 }
 
-func normalizeFilenameForAnitogo(name string) string {
-	n := normalizeChineseCounters(foldFullwidth(name))
-	return expandJoinedEpisodesBeforeHua(n)
+func parserNames(name string) (raw, normalized string, fractional bool) {
+	folded := foldFullwidth(name)
+	if !strings.ContainsAny(name, "话話集") {
+		return name, folded, false
+	}
+	raw = normalizeChineseCounters(name)
+	normalized = raw
+	if folded != name {
+		normalized = normalizeChineseCounters(folded)
+	}
+	return raw, expandJoinedEpisodesBeforeHua(normalized), hasFractionalChineseCounter(folded)
 }
 
 func isConsecutiveEpisodes(episodes []int) bool {

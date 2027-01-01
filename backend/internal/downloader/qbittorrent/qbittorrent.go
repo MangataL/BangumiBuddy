@@ -14,6 +14,7 @@ import (
 
 	"github.com/MangataL/BangumiBuddy/internal/downloader"
 	"github.com/MangataL/BangumiBuddy/pkg/log"
+	"github.com/MangataL/BangumiBuddy/pkg/utils"
 )
 
 // 确保QBittorrent实现了Downloader接口
@@ -98,7 +99,7 @@ func (q *QBittorrent) torrentFiles(ctx context.Context, hash string) (qbittorren
 	if err := q.init(); err != nil {
 		return nil, err
 	}
-	files, err := q.client.GetFilesInformationCtx(ctx, hash)
+	files, err := q.client.GetFilesInformationCtx(ctx, strings.ToLower(hash))
 	if err != nil {
 		return nil, fmt.Errorf("获取种子文件列表失败: %w", err)
 	}
@@ -139,21 +140,34 @@ func (q *QBittorrent) GetCompletedTorrentFileNames(ctx context.Context, hash str
 
 // GetDownloadStatuses 实现Downloader接口的GetDownloadStatuses方法
 func (q *QBittorrent) GetDownloadStatuses(ctx context.Context, hashes []string) ([]downloader.DownloadStatus, error) {
+	return q.downloadStatuses(ctx, qbittorrent.TorrentFilterOptions{Hashes: hashes})
+}
+
+func (q *QBittorrent) downloadStatuses(ctx context.Context, options qbittorrent.TorrentFilterOptions) ([]downloader.DownloadStatus, error) {
 	if err := q.init(); err != nil {
 		return nil, err
 	}
-	// 获取种子列表
-	options := qbittorrent.TorrentFilterOptions{}
-	if len(hashes) > 0 {
-		options.Hashes = hashes
+	// hashes 用 | 连接后放进 URL。即便是 64 位哈希也给代理的请求行留出余量。
+	const batchSize = 100
+	hashes := options.Hashes
+	statuses := make([]downloader.DownloadStatus, 0, len(hashes))
+	for {
+		n := min(batchSize, len(hashes))
+		options.Hashes = hashes[:n]
+		torrents, err := q.client.GetTorrentsCtx(ctx, options)
+		if err != nil {
+			return nil, fmt.Errorf("获取种子列表失败: %w", err)
+		}
+		batch, err := q.convertTorrentsToDownloadStatuses(ctx, torrents)
+		if err != nil {
+			return nil, err
+		}
+		statuses = append(statuses, batch...)
+		hashes = hashes[n:]
+		if len(hashes) == 0 {
+			return statuses, nil
+		}
 	}
-
-	torrents, err := q.client.GetTorrentsCtx(ctx, options)
-	if err != nil {
-		return nil, fmt.Errorf("获取种子列表失败: %w", err)
-	}
-
-	return q.convertTorrentsToDownloadStatuses(ctx, torrents), nil
 }
 
 func (q *QBittorrent) SetTorrentFilePriorities(ctx context.Context, hash string, files []downloader.TorrentFileSelection) error {
@@ -208,7 +222,7 @@ func (q *QBittorrent) SetTorrentFilePriorities(ctx context.Context, hash string,
 	return nil
 }
 
-func (q *QBittorrent) convertSingleTorrentStatus(ctx context.Context, t qbittorrent.Torrent) downloader.DownloadStatus {
+func convertSingleTorrentStatus(t qbittorrent.Torrent) downloader.DownloadStatus {
 	status := downloader.DownloadStatus{
 		Hash:          t.Hash,
 		Name:          t.Name,
@@ -220,9 +234,6 @@ func (q *QBittorrent) convertSingleTorrentStatus(ctx context.Context, t qbittorr
 	switch {
 	case t.State == qbittorrent.TorrentStateError || t.State == qbittorrent.TorrentStateMissingFiles:
 		status.Status = downloader.TorrentStatusDownloadError
-		if props, err := q.client.GetTorrentPropertiesCtx(ctx, t.Hash); err == nil {
-			status.Error = props.Comment
-		}
 	case t.State == qbittorrent.TorrentStateStoppedDl:
 		status.Status = downloader.TorrentStatusDownloadPaused
 	case t.AmountLeft == 0 && t.State != qbittorrent.TorrentStateMoving:
@@ -234,13 +245,23 @@ func (q *QBittorrent) convertSingleTorrentStatus(ctx context.Context, t qbittorr
 	return status
 }
 
-// convertTorrentsToDownloadStatuses 将qbittorrent的种子信息转换为DownloadStatus
-func (q *QBittorrent) convertTorrentsToDownloadStatuses(ctx context.Context, torrents []qbittorrent.Torrent) []downloader.DownloadStatus {
-	statuses := make([]downloader.DownloadStatus, 0, len(torrents))
-	for _, t := range torrents {
-		statuses = append(statuses, q.convertSingleTorrentStatus(ctx, t))
+func (q *QBittorrent) convertTorrentsToDownloadStatuses(ctx context.Context, torrents []qbittorrent.Torrent) ([]downloader.DownloadStatus, error) {
+	statuses := make([]downloader.DownloadStatus, len(torrents))
+	var failed []int
+	for i, t := range torrents {
+		statuses[i] = convertSingleTorrentStatus(t)
+		if statuses[i].Status == downloader.TorrentStatusDownloadError {
+			failed = append(failed, i)
+		}
 	}
-	return statuses
+	// 错误详情只能逐个请求。属性暂不可用时保留列表中的状态。
+	err := utils.ReadBatch(ctx, len(failed), func(index int) {
+		status := &statuses[failed[index]]
+		if props, err := q.client.GetTorrentPropertiesCtx(ctx, status.Hash); err == nil {
+			status.Error = props.Comment
+		}
+	})
+	return statuses, err
 }
 
 func (q *QBittorrent) AddTorrent(ctx context.Context, torrentLink, savePath, stopCondition string) error {
@@ -292,23 +313,13 @@ func (q *QBittorrent) GetTorrentName(ctx context.Context, hash string) (string, 
 	return name, nil
 }
 
-func (q *QBittorrent) ListTorrentsStatus(ctx context.Context) ([]downloader.DownloadStatus, error) {
-	if err := q.init(); err != nil {
-		return nil, err
+func (q *QBittorrent) ListTorrentsStatus(ctx context.Context, hashes []string) ([]downloader.DownloadStatus, error) {
+	if len(hashes) == 0 {
+		return nil, nil
 	}
-	// 获取所有带有BangumiBuddy标签的种子
-	options := qbittorrent.TorrentFilterOptions{
-		Filter: qbittorrent.TorrentFilterAll,
-		Tag:    tag,
-	}
-
-	// 获取所有带有BangumiBuddy标签的种子
-	torrents, err := q.client.GetTorrentsCtx(ctx, options)
-	if err != nil {
-		return nil, fmt.Errorf("获取种子列表失败: %w", err)
-	}
-
-	return q.convertTorrentsToDownloadStatuses(ctx, torrents), nil
+	return q.downloadStatuses(ctx, qbittorrent.TorrentFilterOptions{
+		Filter: qbittorrent.TorrentFilterAll, Tag: tag, Hashes: hashes,
+	})
 }
 
 // DeleteTorrent 删除种子文件

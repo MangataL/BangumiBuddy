@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 
 	"github.com/samber/lo"
 
@@ -150,18 +152,25 @@ func (w *Web) loadSeasonTransferIndexes(
 	return byOrigin, byNewFileID, nil
 }
 
-func (w *Web) loadDuplicateEpisodesForSub(
+// torrentSeason 只在本次查询内复用当前字幕组的解析结果。不同组的定位规则和集数偏移可能不同。
+type torrentSeason struct {
+	subs         map[string]subscriber.Bangumi
+	duplicates   map[int]bool
+	currentFiles map[string][]episode.ParsedTorrentFile
+}
+
+func (w *Web) loadTorrentSeason(
 	ctx context.Context,
 	bangumi subscriber.Bangumi,
 	subscriptionID string,
 	ts []downloader.Torrent,
-) (map[string]subscriber.Bangumi, map[int]bool, error) {
+) (torrentSeason, error) {
 	subs, err := w.subscriber.List(ctx, subscriber.ListBangumiReq{
 		Name:   bangumi.Name,
 		Season: bangumi.Season,
 	})
 	if err != nil {
-		return nil, nil, err
+		return torrentSeason{}, err
 	}
 
 	subByID := make(map[string]subscriber.Bangumi, len(subs)+1)
@@ -174,46 +183,123 @@ func (w *Web) loadDuplicateEpisodesForSub(
 		}
 	}
 	if len(otherSubIDs) == 0 {
-		return subByID, make(map[int]bool), nil
+		return torrentSeason{subs: subByID}, nil
 	}
 
 	otherTorrents, _, err := w.torrentOperator.List(ctx, downloader.TorrentFilter{
 		SubscriptionIDs: otherSubIDs,
 	})
 	if err != nil {
-		return nil, nil, err
+		return torrentSeason{}, err
 	}
-	allTorrents := make([]downloader.Torrent, 0, len(ts)+len(otherTorrents))
-	allTorrents = append(allTorrents, ts...)
-	allTorrents = append(allTorrents, otherTorrents...)
-	return subByID, w.findDuplicateEpisodes(ctx, subByID, allTorrents), nil
+	season := torrentSeason{
+		subs: subByID, duplicates: make(map[int]bool),
+		currentFiles: make(map[string][]episode.ParsedTorrentFile, len(ts)),
+	}
+	firstGroup := make(map[int]string)
+	for _, t := range ts {
+		files, _ := episode.ParseTorrentMediaFiles(ctx, w.bfParser, bangumi, t)
+		if t.Hash != "" {
+			season.currentFiles[t.Hash] = files
+		}
+		season.recordEpisodes(firstGroup, episode.ReleaseGroupKey(bangumi), files)
+	}
+	for _, t := range otherTorrents {
+		if sub, ok := subByID[t.SubscriptionID]; ok {
+			files, _ := episode.ParseTorrentMediaFiles(ctx, w.bfParser, sub, t)
+			season.recordEpisodes(firstGroup, episode.ReleaseGroupKey(sub), files)
+		}
+	}
+	return season, nil
 }
 
-func (w *Web) buildWebTorrent(ctx context.Context, bangumi subscriber.Bangumi, t downloader.Torrent, transferred map[string]transfer.FileTransferred) (Torrent, bool, error) {
-	torrent := Torrent{
-		Name:         t.Name,
-		Hash:         t.Hash,
-		Status:       t.Status,
-		StatusDetail: t.StatusDetail,
-		RSSGUID:      t.RSSGUID,
-		CreatedAt:    t.CreatedAt,
-	}
-	if t.Status != downloader.TorrentStatusTransferred && t.Status != downloader.TorrentStatusTransferredError {
-		ds, err := w.downloader.GetDownloadStatuses(ctx, []string{t.Hash})
-		if err != nil {
-			return Torrent{}, false, err
-		}
-		if len(ds) == 0 {
-			return Torrent{}, false, nil
-		}
-		torrent.DownloadSpeed = ds[0].DownloadSpeed
-		torrent.Progress = ds[0].Progress
-		torrent.Status = ds[0].Status
-		torrent.StatusDetail = ds[0].Error
-	}
+func needsDownloadStatus(status downloader.TorrentStatus) bool {
+	return status != downloader.TorrentStatusTransferred && status != downloader.TorrentStatusTransferredError
+}
 
-	torrent.Collection, torrent.EpisodePreview = w.torrentPreview(ctx, bangumi, t, transferred)
-	return torrent, true, nil
+// 只有规范键和本地键不同才需要查库，已转移或不在当前页的其他同名记录也参与判断。
+func (w *Web) uniqueHashes(ctx context.Context, hashes []string) map[string]string {
+	if len(hashes) == 0 {
+		return nil
+	}
+	originals, err := w.torrentOperator.UniqueTorrentHashes(ctx, hashes)
+	if err != nil {
+		log.Warnf(ctx, "核对历史种子哈希失败，跳过非精确匹配: %v", err)
+		return nil
+	}
+	return originals
+}
+
+// 只合并出站请求。响应按原键归属，无法确认归属时沿用未查到该种子的行为。
+func (w *Web) liveStatuses(ctx context.Context, hashes []string) (map[string]downloader.DownloadStatus, error) {
+	if len(hashes) == 0 {
+		return nil, nil
+	}
+	requested := make(map[string]bool, len(hashes))
+	query := lo.UniqMap(hashes, func(hash string, _ int) string {
+		requested[hash] = true
+		return strings.ToLower(hash)
+	})
+	statuses, err := w.downloader.GetDownloadStatuses(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	byHash := make(map[string]downloader.DownloadStatus, len(statuses))
+	var missing []string
+	for _, status := range statuses {
+		if requested[status.Hash] {
+			byHash[status.Hash] = status
+		} else {
+			missing = append(missing, status.Hash)
+		}
+	}
+	if len(missing) == 0 {
+		return byHash, nil
+	}
+	originals := w.uniqueHashes(ctx, missing)
+	for _, status := range statuses {
+		raw := originals[strings.ToLower(status.Hash)]
+		if _, exact := byHash[raw]; !exact && requested[raw] {
+			status.Hash = raw
+			byHash[raw] = status
+		}
+	}
+	return byHash, nil
+}
+
+func (w *Web) visibleSubscriptionTorrents(ctx context.Context, ts []downloader.Torrent) ([]downloader.Torrent, map[string]downloader.DownloadStatus, error) {
+	var hashes []string
+	for _, t := range ts {
+		if needsDownloadStatus(t.Status) && t.Hash != "" {
+			hashes = append(hashes, t.Hash)
+		}
+	}
+	live, err := w.liveStatuses(ctx, hashes)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(hashes) == 0 {
+		return ts, nil, nil
+	}
+	visible := lo.Filter(ts, func(t downloader.Torrent, _ int) bool {
+		_, found := live[t.Hash]
+		return !needsDownloadStatus(t.Status) || found
+	})
+	return visible, live, nil
+}
+
+func subscriptionTorrent(t downloader.Torrent, live map[string]downloader.DownloadStatus) Torrent {
+	torrent := Torrent{
+		Name: t.Name, Hash: t.Hash, Status: t.Status, StatusDetail: t.StatusDetail,
+		RSSGUID: t.RSSGUID, CreatedAt: t.CreatedAt,
+	}
+	if ds, ok := live[t.Hash]; ok && needsDownloadStatus(t.Status) {
+		torrent.DownloadSpeed = ds.DownloadSpeed
+		torrent.Progress = ds.Progress
+		torrent.Status = ds.Status
+		torrent.StatusDetail = ds.Error
+	}
+	return torrent
 }
 
 func (w *Web) GetBangumiTorrents(ctx context.Context, subscriptionID string) ([]Torrent, error) {
@@ -236,7 +322,7 @@ func (w *Web) GetBangumiTorrents(ctx context.Context, subscriptionID string) ([]
 		return nil, err
 	}
 
-	subByID, duplicateEpisodes, err := w.loadDuplicateEpisodesForSub(ctx, bangumi, subscriptionID, ts)
+	season, err := w.loadTorrentSeason(ctx, bangumi, subscriptionID, ts)
 	if err != nil {
 		return nil, err
 	}
@@ -245,18 +331,24 @@ func (w *Web) GetBangumiTorrents(ctx context.Context, subscriptionID string) ([]
 		return nil, err
 	}
 
-	torrents := make([]Torrent, 0, len(ts))
-	for _, t := range ts {
-		torrent, ok, err := w.buildWebTorrent(ctx, bangumi, t, transferred)
-		if err != nil {
-			return nil, err
-		}
+	visible, live, err := w.visibleSubscriptionTorrents(ctx, ts)
+	if err != nil {
+		return nil, err
+	}
+	media, err := w.previewMedia(ctx, visible)
+	if err != nil {
+		return nil, err
+	}
+	torrents := make([]Torrent, len(visible))
+	for i, t := range visible {
+		torrent := subscriptionTorrent(t, live)
+		parsed, ok := season.currentFiles[t.Hash]
 		if !ok {
-			continue
+			parsed, _ = episode.ParseTorrentMediaFiles(ctx, w.bfParser, bangumi, t)
 		}
-
-		w.enrichTorrentStatus(ctx, bangumi, t, subByID, duplicateEpisodes, activeByOrigin, activeByNewFileID, &torrent)
-		torrents = append(torrents, torrent)
+		torrent.Collection, torrent.EpisodePreview = w.torrentPreview(ctx, bangumi, t.Path, media[i], transferred, parsed)
+		season.enrichTorrentStatus(bangumi, t, parsed, activeByOrigin, activeByNewFileID, &torrent)
+		torrents[i] = torrent
 	}
 	return torrents, nil
 }
@@ -273,29 +365,89 @@ func (w *Web) subscriptionTransfers(ctx context.Context, id string) (map[string]
 	return byOrigin, nil
 }
 
-func (w *Web) torrentPreview(ctx context.Context, bangumi subscriber.Bangumi, torrent downloader.Torrent, transferred map[string]transfer.FileTransferred) (bool, EpisodePreview) {
-	mediaFiles := w.mediaFileNames(ctx, torrent)
+func (w *Web) transfersForOrigins(ctx context.Context, paths []string) (map[string]transfer.FileTransferred, error) {
+	byOrigin := make(map[string]transfer.FileTransferred, len(paths))
+	for batch := range slices.Chunk(paths, 500) {
+		records, err := w.transfer.ListTransferFiles(ctx, transfer.ListFileTransferredReq{OriginFiles: batch})
+		if err != nil {
+			return nil, err
+		}
+		for _, record := range records {
+			byOrigin[record.OriginFile] = record
+		}
+	}
+	return byOrigin, nil
+}
+
+func transferForSubscription(records map[string]transfer.FileTransferred, path, subscriptionID string) transfer.FileTransferred {
+	record := records[path]
+	if record.SubscriptionID != subscriptionID {
+		return transfer.FileTransferred{}
+	}
+	return record
+}
+
+func (w *Web) torrentPreview(ctx context.Context, bangumi subscriber.Bangumi, dir string, mediaFiles []string, transferred map[string]transfer.FileTransferred, parsed []episode.ParsedTorrentFile) (bool, EpisodePreview) {
 	if len(mediaFiles) > 1 {
 		return true, EpisodePreview{}
 	}
 	if len(mediaFiles) == 1 {
-		path := filepath.Join(torrent.Path, mediaFiles[0])
-		return false, w.episodePreview(ctx, bangumi, path, transferred[path])
+		path := filepath.Join(dir, mediaFiles[0])
+		record := transferForSubscription(transferred, path, bangumi.SubscriptionID)
+		// 仅复用同一个实际文件的正集数。种子名兜底、零或负偏移仍由预览逻辑单独处理。
+		if len(parsed) == 1 && !parsed[0].FromTorrentName && parsed[0].OriginPath == path && parsed[0].Episode > 0 {
+			return false, EpisodePreview{
+				SeasonEpisode:      &transfer.SeasonEpisode{Season: bangumi.Season, Episode: parsed[0].Episode},
+				TransferredEpisode: record.SubscriptionEpisode(),
+			}
+		}
+		return false, w.episodePreview(ctx, bangumi, path, record)
 	}
 	return false, EpisodePreview{}
 }
 
-func (w *Web) mediaFileNames(ctx context.Context, torrent downloader.Torrent) []string {
-	names := torrent.FileNames
-	if len(names) == 0 && (torrent.Status.IsDownloading() || torrent.Status == downloader.TorrentStatusDownloaded) {
-		// 下载完成前，文件清单可能只在下载器里。
-		var err error
-		names, err = w.downloader.GetTorrentFileNames(ctx, torrent.Hash)
-		if err != nil {
-			log.Debugf(ctx, "获取种子 %s 的预览文件清单失败: %v", torrent.Hash, err)
-			return nil
+func needsPreviewFiles(t downloader.Torrent) bool {
+	return len(t.FileNames) == 0 && (t.Status.IsDownloading() || t.Status == downloader.TorrentStatusDownloaded)
+}
+
+// qB 只能按单个 hash 查文件。只并发读取缺失的清单，结果按种子的原位置存放。
+func (w *Web) previewMedia(ctx context.Context, torrents []downloader.Torrent) ([][]string, error) {
+	files := make([][]string, len(torrents))
+	var missing []int
+	var aliases []string
+	for i, t := range torrents {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if needsPreviewFiles(t) && t.Hash != "" {
+			missing = append(missing, i)
+			if t.Hash != strings.ToLower(t.Hash) {
+				aliases = append(aliases, t.Hash)
+			}
+		} else {
+			files[i] = mediaFileNames(t.FileNames)
 		}
 	}
+	// 文件接口不返回哈希，必须在发请求前核对实际使用的小写键。
+	owners := w.uniqueHashes(ctx, aliases)
+	err := utils.ReadBatch(ctx, len(missing), func(index int) {
+		i := missing[index]
+		raw := torrents[i].Hash
+		hash := strings.ToLower(raw)
+		if raw != hash && owners[hash] != raw {
+			return
+		}
+		names, err := w.downloader.GetTorrentFileNames(ctx, hash)
+		if err != nil {
+			log.Debugf(ctx, "获取种子 %s 的预览文件清单失败: %v", raw, err)
+			return
+		}
+		files[i] = mediaFileNames(names)
+	})
+	return files, err
+}
+
+func mediaFileNames(names []string) []string {
 	var media []string
 	for _, name := range names {
 		if utils.IsMediaFile(name) {
@@ -347,6 +499,12 @@ func (w *Web) DeleteTorrent(ctx context.Context, req DeleteTorrentReq) error {
 }
 
 func (w *Web) DeleteSubscription(ctx context.Context, subscriptionID string, deleteFiles bool) error {
+	return w.subscriber.DeleteSubscription(ctx, subscriptionID, func() error {
+		return w.cleanupSubscription(ctx, subscriptionID, deleteFiles)
+	})
+}
+
+func (w *Web) cleanupSubscription(ctx context.Context, subscriptionID string, deleteFiles bool) error {
 	if deleteFiles {
 		files, _, err := w.torrentOperator.List(ctx, downloader.TorrentFilter{
 			SubscriptionID: subscriptionID,
@@ -367,15 +525,9 @@ func (w *Web) DeleteSubscription(ctx context.Context, subscriptionID string, del
 			return err
 		}
 	}
-	if err := w.transfer.DeleteTransferCache(ctx, transfer.DeleteFileTransferredReq{
+	return w.transfer.DeleteTransferCache(ctx, transfer.DeleteFileTransferredReq{
 		SubscriptionID: subscriptionID,
-	}); err != nil {
-		return err
-	}
-	if err := w.subscriber.DeleteSubscription(ctx, subscriptionID); err != nil {
-		return err
-	}
-	return nil
+	})
 }
 
 func (w *Web) GetBangumiTorrentFiles(ctx context.Context, hash string) ([]File, error) {
@@ -387,15 +539,22 @@ func (w *Web) GetBangumiTorrentFiles(ctx context.Context, hash string) ([]File, 
 	if err != nil {
 		return nil, err
 	}
-	transferred, err := w.subscriptionTransfers(ctx, torrent.SubscriptionID)
+	media, err := w.previewMedia(ctx, []downloader.Torrent{torrent})
 	if err != nil {
 		return nil, err
 	}
-	mediaFiles := w.mediaFileNames(ctx, torrent)
-	files := make([]File, 0, len(mediaFiles))
-	for _, name := range mediaFiles {
-		path := filepath.Join(torrent.Path, name)
-		record := transferred[path]
+	mediaFiles := media[0]
+	paths := make([]string, len(mediaFiles))
+	for i, name := range mediaFiles {
+		paths[i] = filepath.Join(torrent.Path, name)
+	}
+	transferred, err := w.transfersForOrigins(ctx, paths)
+	if err != nil {
+		return nil, err
+	}
+	files := make([]File, 0, len(paths))
+	for _, path := range paths {
+		record := transferForSubscription(transferred, path, torrent.SubscriptionID)
 		files = append(files, File{
 			FileName: path, LinkName: record.NewFile,
 			EpisodePreview: w.episodePreview(ctx, bangumi, path, record),
@@ -413,6 +572,28 @@ func (w *Web) getBangumi(ctx context.Context, subscriptionID string) (subscriber
 		return subscription, nil
 	}
 	return subscriber.Bangumi{}, subscriber.ErrSubscriberNotFound
+}
+
+func (w *Web) recentMedia(ctx context.Context, torrents []downloader.Torrent, subs map[string]subscriber.Bangumi) ([][]string, map[string]transfer.FileTransferred, error) {
+	// 维持原页下标；已删除订阅的历史条目仍显示，不再为它们查询下载器。
+	known := make([]downloader.Torrent, len(torrents))
+	for i, t := range torrents {
+		if _, ok := subs[t.SubscriptionID]; ok {
+			known[i] = t
+		}
+	}
+	media, err := w.previewMedia(ctx, known)
+	if err != nil {
+		return nil, nil, err
+	}
+	paths := make([]string, 0, len(media))
+	for i, names := range media {
+		if len(names) == 1 {
+			paths = append(paths, filepath.Join(torrents[i].Path, names[0]))
+		}
+	}
+	records, err := w.transfersForOrigins(ctx, paths)
+	return media, records, err
 }
 
 func (w *Web) ListRecentUpdatedTorrents(ctx context.Context, req ListRecentUpdatedTorrentsReq) (ListRecentUpdatedTorrentsResp, error) {
@@ -449,16 +630,12 @@ func (w *Web) ListRecentUpdatedTorrents(ctx context.Context, req ListRecentUpdat
 	for _, s := range subscriptions {
 		subscriptionMap[s.SubscriptionID] = s
 	}
-	transferredBySub := make(map[string]map[string]transfer.FileTransferred, len(subscriptionMap))
-	for subID := range subscriptionMap {
-		files, err := w.subscriptionTransfers(ctx, subID)
-		if err != nil {
-			return ListRecentUpdatedTorrentsResp{}, err
-		}
-		transferredBySub[subID] = files
+	media, transferred, err := w.recentMedia(ctx, torrents, subscriptionMap)
+	if err != nil {
+		return ListRecentUpdatedTorrentsResp{}, err
 	}
 	torrentsResp := make([]RecentUpdatedTorrent, 0, len(torrents))
-	for _, t := range torrents {
+	for i, t := range torrents {
 		bangumi, ok := subscriptionMap[t.SubscriptionID]
 		item := RecentUpdatedTorrent{
 			Hash:         t.Hash,
@@ -473,7 +650,7 @@ func (w *Web) ListRecentUpdatedTorrents(ctx context.Context, req ListRecentUpdat
 			StatusDetail: t.StatusDetail,
 		}
 		if ok {
-			collection, preview := w.torrentPreview(ctx, bangumi, t, transferredBySub[t.SubscriptionID])
+			collection, preview := w.torrentPreview(ctx, bangumi, t.Path, media[i], transferred, nil)
 			item.Collection = collection
 			if preview.SeasonEpisode != nil {
 				item.Episode = &preview.SeasonEpisode.Episode
@@ -491,6 +668,7 @@ func (w *Web) ListRecentUpdatedTorrents(ctx context.Context, req ListRecentUpdat
 // ListMagnetTasks implements Interface.
 func (w *Web) ListMagnetTasks(ctx context.Context, req ListMagnetTasksReq) (ListMagnetTasksResp, error) {
 	tasks, total, err := w.magnet.ListTasks(ctx, magnet.ListTasksReq{
+		SummaryOnly: req.Summary,
 		Page: types.Page{
 			Num:  req.Page,
 			Size: req.PageSize,
@@ -504,62 +682,82 @@ func (w *Web) ListMagnetTasks(ctx context.Context, req ListMagnetTasksReq) (List
 		return ListMagnetTasksResp{}, err
 	}
 
-	downloadTasks := make([]MagnetTask, 0, len(tasks))
-	for _, task := range tasks {
-		dt, err := w.getMagnetTask(ctx, task)
-		if err != nil {
-			return ListMagnetTasksResp{}, err
-		}
-		downloadTasks = append(downloadTasks, dt)
+	torrents := w.magnetTorrents(ctx, tasks)
+	downloadTasks := make([]MagnetTask, len(tasks))
+	for i, task := range tasks {
+		downloadTasks[i] = localMagnetTask(task, torrents[task.Torrent.Hash])
 	}
-	return ListMagnetTasksResp{
-		Total: total,
-		Tasks: downloadTasks,
-	}, nil
+	if err := w.updateMagnetProgress(ctx, downloadTasks); err != nil {
+		return ListMagnetTasksResp{}, err
+	}
+	return ListMagnetTasksResp{Total: total, Tasks: downloadTasks}, nil
 }
 
-func (w *Web) getMagnetTask(ctx context.Context, task magnet.Task) (MagnetTask, error) {
-	dt := MagnetTask{
-		Task: task,
+func (w *Web) magnetTorrents(ctx context.Context, tasks []magnet.Task) map[string]downloader.TorrentState {
+	hashes := make([]string, 0, len(tasks))
+	for _, task := range tasks {
+		if task.Status == magnet.TaskStatusInitSuccess && task.Torrent.Hash != "" {
+			hashes = append(hashes, task.Torrent.Hash)
+		}
 	}
+	byHash := make(map[string]downloader.TorrentState, len(hashes))
+	for batch := range slices.Chunk(hashes, 500) {
+		rows, err := w.torrentOperator.ListStates(ctx, downloader.TorrentFilter{Hashes: batch})
+		if err != nil {
+			// 保留本地任务，让列表在种子状态不可用时仍然可读。
+			log.Warnf(ctx, "查询磁力种子状态失败: %v", err)
+			continue
+		}
+		for _, row := range rows {
+			byHash[row.Hash] = row
+		}
+	}
+	return byHash
+}
 
-	// 如果任务状态不是 init success，说明还在等待解析或确认，不需要查询下载状态
+func localMagnetTask(task magnet.Task, torrent downloader.TorrentState) MagnetTask {
+	dt := MagnetTask{Task: task}
 	if task.Status != magnet.TaskStatusInitSuccess {
-		return dt, nil
+		return dt
 	}
-
-	// 查询种子状态
-	torrent, err := w.torrentOperator.Get(ctx, task.Torrent.Hash)
-	if err != nil {
-		log.Warnf(ctx, "查询种子状态失败: %v, taskID: %s, hash: %s", err, task.TaskID, task.Torrent.Hash)
-		return dt, nil
-	}
-
 	dt.DownloadStatus = torrent.Status
 	dt.DownloadStatusDetail = torrent.StatusDetail
-
-	// 如果种子还在下载中，查询下载进度和大小
-	if torrent.Status == downloader.TorrentStatusDownloaded && len(torrent.FileNames) > 0 {
+	if torrent.Status == downloader.TorrentStatusDownloaded && torrent.HasFiles {
 		dt.Progress = 1
-		return dt, nil
 	}
-	if torrent.Status != downloader.TorrentStatusTransferred && torrent.Status != downloader.TorrentStatusTransferredError {
-		ds, err := w.downloader.GetDownloadStatuses(ctx, []string{torrent.Hash})
-		if err != nil {
-			return MagnetTask{}, err
+	return dt
+}
+
+func (dt *MagnetTask) needsLiveProgress() bool {
+	return dt.DownloadStatus != "" && dt.Progress != 1 && needsDownloadStatus(dt.DownloadStatus) && dt.Torrent.Hash != ""
+}
+
+func (w *Web) updateMagnetProgress(ctx context.Context, tasks []MagnetTask) error {
+	var hashes []string
+	for _, dt := range tasks {
+		if dt.needsLiveProgress() {
+			hashes = append(hashes, dt.Torrent.Hash)
 		}
-		if len(ds) == 0 {
-			return dt, nil
-		}
-		dt.DownloadSpeed = ds[0].DownloadSpeed
-		dt.Progress = ds[0].Progress
-		if ds[0].Size > 0 {
-			dt.Torrent.Size = ds[0].Size
-		}
-		dt.DownloadStatus = ds[0].Status
-		dt.DownloadStatusDetail = ds[0].Error
 	}
-	return dt, nil
+	live, err := w.liveStatuses(ctx, hashes)
+	if err != nil {
+		return err
+	}
+	for i := range tasks {
+		dt := &tasks[i]
+		ds, ok := live[dt.Torrent.Hash]
+		if !ok || !dt.needsLiveProgress() {
+			continue
+		}
+		dt.DownloadSpeed = ds.DownloadSpeed
+		dt.Progress = ds.Progress
+		if ds.Size > 0 {
+			dt.Torrent.Size = ds.Size
+		}
+		dt.DownloadStatus = ds.Status
+		dt.DownloadStatusDetail = ds.Error
+	}
+	return nil
 }
 
 func (w *Web) GetMagnetTask(ctx context.Context, taskID string) (MagnetTask, error) {
@@ -567,41 +765,43 @@ func (w *Web) GetMagnetTask(ctx context.Context, taskID string) (MagnetTask, err
 	if err != nil {
 		return MagnetTask{}, err
 	}
-	mt, err := w.getMagnetTask(ctx, task)
+	torrent, err := w.torrentOperator.Get(ctx, task.Torrent.Hash)
 	if err != nil {
 		return MagnetTask{}, err
 	}
-	return w.fillLinkFile(ctx, mt)
+	tasks := []MagnetTask{localMagnetTask(task, torrent.State())}
+	if err := w.updateMagnetProgress(ctx, tasks); err != nil {
+		return MagnetTask{}, err
+	}
+	return w.fillLinkFile(ctx, tasks[0], torrent)
 }
 
-func (w *Web) fillLinkFile(ctx context.Context, mt MagnetTask) (MagnetTask, error) {
-	torrent, err := w.torrentOperator.Get(ctx, mt.Torrent.Hash)
-	if err != nil {
-		return MagnetTask{}, err
-	}
-
+func (w *Web) fillLinkFile(ctx context.Context, mt MagnetTask, torrent downloader.Torrent) (MagnetTask, error) {
 	// 尚未确认或完成下载的任务仍可编辑文件，两种状态都没有可转移文件。
 	mt.CompletedFiles = torrent.FileNames
 	available, _ := mt.Task.TransferableFiles(torrent)
 	for _, file := range available {
 		mt.TransferableFiles = append(mt.TransferableFiles, file.FileName)
 	}
+	var paths []string
+	var selected []int
 	for i, file := range mt.Torrent.Files {
 		if !magnet.IsMediaCandidate(file.FileName) {
 			continue
 		}
 		mt.MediaCandidates = append(mt.MediaCandidates, file.FileName)
 		if file.Media && file.Download {
-			linkFile, err := w.transfer.GetTransferFile(ctx, filepath.Join(torrent.Path, file.FileName))
-			if err != nil {
-				if errors.Is(err, transfer.ErrFileTransferredNotFound) {
-					mt.Torrent.Files[i].LinkFile = ""
-					continue
-				}
-				return MagnetTask{}, err
-			}
-			mt.Torrent.Files[i].LinkFile = linkFile
+			paths = append(paths, filepath.Join(torrent.Path, file.FileName))
+			selected = append(selected, i)
 		}
+	}
+	records, err := w.transfersForOrigins(ctx, paths)
+	if err != nil {
+		return MagnetTask{}, err
+	}
+	for i, index := range selected {
+		// 记录被移除时也要清空旧链接。
+		mt.Torrent.Files[index].LinkFile = records[paths[i]].NewFile
 	}
 	return mt, nil
 }
@@ -654,6 +854,9 @@ func (w *Web) ListDirs(ctx context.Context, path string) (ListDirsResp, error) {
 		return ListDirsResp{}, errors.New("请传入有效的路径")
 	}
 
+	if err := ctx.Err(); err != nil {
+		return ListDirsResp{}, err
+	}
 	path = filepath.Clean(path)
 	entries, err := os.ReadDir(path)
 	if err != nil {
@@ -664,25 +867,31 @@ func (w *Web) ListDirs(ctx context.Context, path string) (ListDirsResp, error) {
 	files := make([]FileInfo, 0)
 
 	for _, entry := range entries {
-		fullPath := filepath.Join(path, entry.Name())
+		if err := ctx.Err(); err != nil {
+			return ListDirsResp{}, err
+		}
 		if entry.IsDir() {
-			hasDir, subtitleCount, _ := w.dirStats(fullPath)
-			dirs = append(dirs, DirInfo{
-				Path:          fullPath,
-				Name:          entry.Name(),
-				HasDir:        hasDir,
-				SubtitleCount: subtitleCount,
-			})
+			dirs = append(dirs, DirInfo{Path: filepath.Join(path, entry.Name()), Name: entry.Name()})
 		} else if utils.IsSubtitleFile(entry.Name()) {
-			info, _ := entry.Info()
+			info, err := entry.Info()
+			if err != nil {
+				// 目录读取期间文件可能已移动。
+				continue
+			}
 			files = append(files, FileInfo{
-				Path: fullPath,
+				Path: filepath.Join(path, entry.Name()),
 				Name: entry.Name(),
 				Size: info.Size(),
 			})
 		}
 	}
 
+	err = utils.ReadBatch(ctx, len(dirs), func(i int) {
+		dirs[i].HasDir, dirs[i].SubtitleCount = dirStats(ctx, dirs[i].Path)
+	})
+	if err != nil {
+		return ListDirsResp{}, err
+	}
 	return ListDirsResp{
 		Dirs:          dirs,
 		Files:         files,
@@ -709,27 +918,29 @@ func (w *Web) getWindowsDrives() []string {
 	return drives
 }
 
-// dirStats 返回目录下是否包含子目录以及字幕文件数量
-func (w *Web) dirStats(dirPath string) (bool, int, []string) {
-	entries, err := os.ReadDir(dirPath)
+// 子目录只需计数。分批读取，避免收集并排序每个子目录的完整清单。
+func dirStats(ctx context.Context, dirPath string) (bool, int) {
+	dir, err := os.Open(dirPath)
 	if err != nil {
-		return false, 0, nil
+		return false, 0
 	}
+	defer dir.Close()
 
-	var (
-		hasDir        bool
-		subtitleCount int
-		subtitleFiles []string
-	)
-	for _, entry := range entries {
-		if entry.IsDir() {
-			hasDir = true
+	hasDir, subtitles := false, 0
+	for ctx.Err() == nil {
+		entries, err := dir.ReadDir(256)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return false, 0
 		}
-		if utils.IsSubtitleFile(entry.Name()) {
-			subtitleCount++
-			subtitleFiles = append(subtitleFiles, entry.Name())
+		for _, entry := range entries {
+			hasDir = hasDir || entry.IsDir()
+			if utils.IsSubtitleFile(entry.Name()) {
+				subtitles++
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			break
 		}
 	}
-
-	return hasDir, subtitleCount, subtitleFiles
+	return hasDir, subtitles
 }

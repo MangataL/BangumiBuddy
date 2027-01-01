@@ -200,10 +200,9 @@ func TestRepository_RSSRecord(t *testing.T) {
 	assert.NoError(t, err)
 	assert.True(t, processed)
 
-	// 测试获取所有已处理GUID
-	guids, err := repo.ListProcessedGUIDs(ctx, subscriptionID)
+	guids, err := repo.FindProcessedGUIDs(ctx, subscriptionID, []string{guid1, guid2})
 	assert.NoError(t, err)
-	assert.ElementsMatch(t, []string{guid1, guid2}, guids)
+	assert.Equal(t, map[string]bool{guid1: true, guid2: true}, guids)
 
 	// 测试删除处理记录
 	err = repo.DeleteProcessed(ctx, subscriptionID, guid1)
@@ -217,4 +216,91 @@ func TestRepository_RSSRecord(t *testing.T) {
 	processed, err = repo.IsProcessed(ctx, subscriptionID, guid2)
 	assert.NoError(t, err)
 	assert.True(t, processed)
+}
+
+func TestFindProcessedGUIDsRestrictsHistoryAndChunks(t *testing.T) {
+	db := setupTestDB(t)
+	repo := New(db)
+	ctx := t.Context()
+	require.NoError(t, repo.MarkProcessed(ctx, "a", "first", "last", "older"))
+	require.NoError(t, repo.MarkProcessed(ctx, "b", "another"))
+	queries := 0
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("count", func(*gorm.DB) { queries++ }))
+	empty, err := repo.FindProcessedGUIDs(ctx, "a", nil)
+	require.NoError(t, err)
+	assert.Empty(t, empty)
+	assert.Zero(t, queries)
+	ids := make([]string, 503)
+	ids[0], ids[1], ids[501], ids[502] = "first", "another", "first", "last"
+	got, err := repo.FindProcessedGUIDs(ctx, "a", ids)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{"first": true, "last": true}, got)
+	assert.Equal(t, 2, queries)
+	require.NoError(t, db.Migrator().DropTable(&rssRecordSchema{}))
+	_, err = repo.FindProcessedGUIDs(ctx, "a", ids)
+	require.Error(t, err)
+}
+
+func TestCardProjectionKeepsGroupFieldsAndOmitsDetails(t *testing.T) {
+	db := setupTestDB(t)
+	repo := New(db)
+	ctx := t.Context()
+	row := subscriber.Bangumi{
+		SubscriptionID: "one", Name: "示例", Season: 2, Active: true,
+		Priority: 1, EpisodeOffset: -3, EpisodeTotalNum: 13, LastAirEpisode: 3,
+		ReleaseGroup: "组", PosterURL: "/poster", AirWeekday: 4,
+		RSSLink: "https://example.test/rss", IncludeRegs: []string{"long"},
+		BackdropURL: "/backdrop", Overview: "简介",
+	}
+	require.NoError(t, repo.Save(ctx, row))
+	full, err := repo.List(ctx, subscriber.ListBangumiReq{})
+	require.NoError(t, err)
+	require.Len(t, full, 1)
+	require.Equal(t, row.Overview, full[0].Overview)
+	cards, err := repo.List(ctx, subscriber.ListBangumiReq{CardsOnly: true})
+	require.NoError(t, err)
+	require.Len(t, cards, 1)
+	require.Empty(t, cards[0].RSSLink)
+	require.Empty(t, cards[0].IncludeRegs)
+	require.Empty(t, cards[0].Overview)
+	require.Empty(t, cards[0].BackdropURL)
+	require.Equal(t, row.ReleaseGroup, cards[0].ReleaseGroup)
+	require.Equal(t, row.EpisodeOffset, cards[0].EpisodeOffset)
+	require.Equal(t, row.EpisodeTotalNum, cards[0].EpisodeTotalNum)
+	require.Equal(t, row.LastAirEpisode, cards[0].LastAirEpisode)
+	require.Equal(t, row.PosterURL, cards[0].PosterURL)
+	require.Equal(t, row.AirWeekday, cards[0].AirWeekday)
+	require.Equal(t, full[0].CreatedAt, cards[0].CreatedAt)
+}
+
+func TestUpdateSettingsDoesNotRecreateSubscriptionOrOverwriteProgress(t *testing.T) {
+	ctx := t.Context()
+	repo := New(setupTestDB(t))
+	original := subscriber.Bangumi{
+		SubscriptionID: "live", Name: "更新测试", ReleaseGroup: "Group", Season: 2, RSSLink: "rss",
+		Active: true, Priority: 99, LastAirEpisode: 4, EpisodeOffset: 1, EpisodeTotalNum: 12, PosterURL: "poster",
+	}
+	require.NoError(t, repo.Save(ctx, original))
+	settings := subscriber.Bangumi{SubscriptionID: "live", EpisodeOffset: -1, IncludeRegs: []string{"筛选"}, Overview: "新简介"}
+	require.NoError(t, repo.UpdateLastAirEpisode(ctx, original.SubscriptionID, 9))
+	for range 2 {
+		require.NoError(t, repo.UpdateSettings(ctx, settings))
+		got, err := repo.Get(ctx, original.SubscriptionID)
+		require.NoError(t, err)
+		assert.Equal(t, 7, got.LastAirEpisode)
+		assert.Equal(t, -1, got.EpisodeOffset)
+		assert.Equal(t, original.RSSLink, got.RSSLink)
+		assert.Equal(t, original.PosterURL, got.PosterURL)
+		assert.Equal(t, original.Name, got.Name)
+		assert.Equal(t, original.Season, got.Season)
+		assert.Equal(t, settings.IncludeRegs, got.IncludeRegs)
+		assert.Equal(t, settings.Overview, got.Overview)
+		assert.False(t, got.Active)
+		assert.Zero(t, got.Priority)
+		assert.Zero(t, got.EpisodeTotalNum)
+	}
+	require.NoError(t, repo.Delete(ctx, original.SubscriptionID))
+	require.ErrorIs(t, repo.UpdateSettings(ctx, settings), subscriber.ErrSubscriberNotFound)
+	_, err := repo.Get(ctx, original.SubscriptionID)
+	require.ErrorIs(t, err, subscriber.ErrSubscriberNotFound)
 }

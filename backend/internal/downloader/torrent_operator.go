@@ -187,6 +187,9 @@ func applyStatusAndIDFilter(query *gorm.DB, filter TorrentFilter) *gorm.DB {
 		}
 		query = query.Where("status IN ?", statuses)
 	}
+	if len(filter.Hashes) > 0 {
+		query = query.Where("hash IN ?", filter.Hashes)
+	}
 	if filter.SubscriptionID != "" {
 		query = query.Where("subscription_id = ?", filter.SubscriptionID)
 	}
@@ -216,19 +219,49 @@ func applyTimeAndTaskFilter(query *gorm.DB, filter TorrentFilter) *gorm.DB {
 	return query
 }
 
+func (t *torrentOperator) filtered(ctx context.Context, filter TorrentFilter) *gorm.DB {
+	query := t.db.WithContext(ctx).Model(&torrentSchema{})
+	return applyTimeAndTaskFilter(applyStatusAndIDFilter(query, filter), filter)
+}
+
+func (t *torrentOperator) ListStates(ctx context.Context, filter TorrentFilter) ([]TorrentState, error) {
+	// SQLite 可直接从 BLOB 长度判断是否为空，历史 NULL 和空清单等价。
+	query := t.filtered(ctx, filter).Select(
+		"hash, task_id, status, status_detail, COALESCE(length(CAST(file_names AS BLOB)), 0) > 0 AS has_files")
+	var states []TorrentState
+	err := filter.Order.Apply(filter.Page.Apply(query)).Find(&states).Error
+	return states, err
+}
+
+func (t *torrentOperator) UniqueTorrentHashes(ctx context.Context, hashes []string) (map[string]string, error) {
+	keys := make(map[string]string, len(hashes))
+	for batch := range slices.Chunk(hashes, 500) {
+		// 历史表的唯一索引区分大小写。仅取哈希，已转移和已完成的行也参与消歧。
+		var originals []string
+		err := t.db.WithContext(ctx).Model(&torrentSchema{}).
+			Where("hash COLLATE NOCASE IN ?", batch).
+			Group("hash COLLATE NOCASE").Having("COUNT(*) = 1").
+			Pluck("hash", &originals).Error
+		if err != nil {
+			return nil, err
+		}
+		for _, hash := range originals {
+			keys[strings.ToLower(hash)] = hash
+		}
+	}
+	return keys, nil
+}
+
 // List 列出所有种子文件
 func (t *torrentOperator) List(ctx context.Context, filter TorrentFilter) ([]Torrent, int, error) {
 	var models []torrentSchema
-	query := applyTimeAndTaskFilter(applyStatusAndIDFilter(t.db.WithContext(ctx), filter), filter)
+	query := t.filtered(ctx, filter)
 
 	var total int64
 	if !filter.Page.Empty() {
-		if err := query.WithContext(ctx).Model(&torrentSchema{}).Count(&total).Error; err != nil {
+		if err := query.Count(&total).Error; err != nil {
 			return nil, 0, err
 		}
-	}
-	if filter.FilesOnly {
-		query = query.Select("subscription_id", "path", "file_names")
 	}
 
 	query = filter.Order.Apply(filter.Page.Apply(query))
@@ -245,6 +278,34 @@ func (t *torrentOperator) List(ctx context.Context, filter TorrentFilter) ([]Tor
 	}
 
 	return torrents, int(total), nil
+}
+
+func (t *torrentOperator) VisitTransferredFiles(ctx context.Context, subscriptionIDs []string, visit func(Torrent)) error {
+	for ids := range slices.Chunk(subscriptionIDs, 500) {
+		if err := t.visitTransferredBatch(ctx, ids, visit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (t *torrentOperator) visitTransferredBatch(ctx context.Context, ids []string, visit func(Torrent)) error {
+	rows, err := t.db.WithContext(ctx).Model(&torrentSchema{}).
+		Select("subscription_id, COALESCE(path, ''), file_names").
+		Where("subscription_id IN ? AND status = ? AND file_names <> ''", ids, TorrentStatusTransferred).Rows()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	var item torrentSchema
+	for rows.Next() {
+		if err := rows.Scan(&item.SubscriptionID, &item.Path, &item.FileNames); err != nil {
+			return err
+		}
+		visit(item.ToTorrent())
+	}
+	return rows.Err()
 }
 
 func (t *torrentOperator) SummarizeTransferAttemptedSubscriptions(

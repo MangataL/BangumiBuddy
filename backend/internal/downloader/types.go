@@ -53,7 +53,7 @@ type TorrentFileSelection struct {
 
 // TorrentFilter 种子过滤条件
 type TorrentFilter struct {
-	FilesOnly       bool            // 仅查询订阅 ID、下载路径和文件列表
+	Hashes          []string        // 按种子哈希过滤
 	Statuses        []TorrentStatus // 状态过滤
 	SubscriptionID  string          // 按订阅ID过滤
 	SubscriptionIDs []string        // 按多个订阅ID过滤
@@ -80,6 +80,22 @@ type Torrent struct {
 	CreatedAt      time.Time // 创建时间
 	UpdatedAt      time.Time // 更新时间
 	FileNames      []string  // 种子文件名
+}
+
+// TorrentState 是轮询和磁力列表使用的本地状态，不包含文件清单。
+type TorrentState struct {
+	Hash         string
+	TaskID       string
+	Status       TorrentStatus
+	StatusDetail string
+	HasFiles     bool
+}
+
+func (t Torrent) State() TorrentState {
+	return TorrentState{
+		Hash: t.Hash, TaskID: t.TaskID, Status: t.Status,
+		StatusDetail: t.StatusDetail, HasFiles: len(t.FileNames) > 0,
+	}
 }
 
 type TorrentStatus = types.TorrentStatus

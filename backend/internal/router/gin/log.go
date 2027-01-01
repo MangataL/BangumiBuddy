@@ -12,12 +12,15 @@ import (
 // GetLogContent 获取日志文件内容
 // GET /apis/v1/logs?level=debug&keyword=error
 func GetLogContent(c *gin.Context) {
-	entries, err := log.ReadEntries(log.Query{
+	entries, err := log.ReadEntries(c.Request.Context(), log.Query{
 		Level:   c.Query("level"),
 		Keyword: c.Query("keyword"),
 		Limit:   parseLogQueryInt(c.Query("limit")),
 		Offset:  parseLogQueryInt(c.Query("offset")),
 	})
+	if c.Request.Context().Err() != nil {
+		return
+	}
 	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, log.ErrNoFileName) {

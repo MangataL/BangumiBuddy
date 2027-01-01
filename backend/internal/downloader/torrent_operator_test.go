@@ -147,3 +147,54 @@ func TestTorrentOperatorRSSPublishedAt(t *testing.T) {
 	require.NotNil(t, got.RSSPublishedAt)
 	assert.True(t, got.RSSPublishedAt.Equal(t2))
 }
+
+func TestVisitTransferredFiles(t *testing.T) {
+	db, err := gorm.Open(sqlitedriver.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	op := NewTorrentOperator(db)
+	ctx := t.Context()
+	for _, item := range []Torrent{
+		{Hash: "live", SubscriptionID: "a", Status: TorrentStatusDownloading, FileNames: []string{"live.mkv"}},
+		{Hash: "other", SubscriptionID: "other", Status: TorrentStatusTransferred, FileNames: []string{"other.mkv"}},
+		{Hash: "pack", SubscriptionID: "a", Status: TorrentStatusTransferred, Path: "/dl", FileNames: []string{"1.mkv", "2.mkv"}},
+		{Hash: "second", SubscriptionID: "b", Status: TorrentStatusTransferred, FileNames: []string{"b.mkv"}},
+	} {
+		require.NoError(t, op.Save(ctx, item))
+	}
+	var got []Torrent
+	visit := func(t Torrent) { got = append(got, t) }
+	require.NoError(t, op.VisitTransferredFiles(ctx, nil, visit))
+	require.Empty(t, got)
+	ids := make([]string, 501)
+	ids[0], ids[500] = "a", "b"
+	require.NoError(t, op.VisitTransferredFiles(ctx, ids, visit))
+	require.Len(t, got, 2)
+	assert.Equal(t, Torrent{SubscriptionID: "a", Path: "/dl", FileNames: []string{"1.mkv", "2.mkv"}}, got[0])
+	assert.Equal(t, "b", got[1].SubscriptionID)
+	require.NoError(t, db.Migrator().DropTable(&torrentSchema{}))
+	require.Error(t, op.VisitTransferredFiles(ctx, ids, visit))
+}
+
+func TestListStatesMatchesLocalRecords(t *testing.T) {
+	db, err := gorm.Open(sqlitedriver.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	conn, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	op := NewTorrentOperator(db)
+	rows := []Torrent{
+		{Hash: "absent", Status: TorrentStatusDownloadError, StatusDetail: "网络异常"},
+		{Hash: "empty", Status: TorrentStatusDownloading},
+		{Hash: "ready", TaskID: "magnet", Status: TorrentStatusDownloaded, FileNames: []string{"中文.mkv", "sub.ass"}},
+	}
+	for _, row := range rows {
+		require.NoError(t, op.Save(t.Context(), row))
+	}
+	require.NoError(t, db.Exec("UPDATE torrents SET file_names=NULL WHERE hash='absent'").Error)
+	states, err := op.ListStates(t.Context(), TorrentFilter{Hashes: []string{"absent", "empty", "ready"}})
+	require.NoError(t, err)
+	require.ElementsMatch(t, []TorrentState{rows[0].State(), rows[1].State(), rows[2].State()}, states)
+	states, err = op.ListStates(t.Context(), TorrentFilter{Statuses: []TorrentStatus{TorrentStatusDownloaded}})
+	require.NoError(t, err)
+	require.Equal(t, []TorrentState{rows[2].State()}, states)
+}
