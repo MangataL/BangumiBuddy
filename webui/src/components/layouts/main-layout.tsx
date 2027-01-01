@@ -74,7 +74,7 @@ export default function MainLayout({ children }: MainLayoutProps) {
       <div className="flex h-20 shrink-0 items-center px-6">
         <Link to="/" className="flex items-center gap-2">
           <div className="rounded-xl bg-primary p-1 animate-pulse-glow">
-            <img src="/logo.png" alt="Logo" className="h-8 w-8" />
+            <img src="/favicon.ico" alt="Logo" className="h-8 w-8" />
           </div>
           <span className="text-xl font-bold anime-gradient-text">
             BangumiBuddy

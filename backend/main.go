@@ -24,10 +24,14 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
+	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	sqlitedriver "github.com/glebarez/sqlite"
 	"go.uber.org/zap/zapcore"
+	"golang.org/x/net/http/httpguts"
 	"gorm.io/gorm"
 	"k8s.io/utils/keymutex"
 
@@ -145,6 +149,7 @@ func registerRoutes(r *gin.Engine, router *ginrouter.Router) {
 	apisRouter.POST("/bangumis", router.Subscribe)
 	apisRouter.GET("/bangumis/:id", router.GetBangumi)
 	apisRouter.GET("/bangumis/base", router.ListBangumisBase)
+	apisRouter.GET("/bangumis/cleanable", router.ListCleanableSubscriptions)
 	apisRouter.GET("/bangumis", router.ListBangumis)
 	apisRouter.PUT("/bangumis/:id", router.UpdateSubscription)
 	apisRouter.DELETE("/bangumis/:id", router.DeleteSubscription)
@@ -430,20 +435,36 @@ func main() {
 }
 
 func serverStatic(prefix string, embedFS embed.FS) gin.HandlerFunc {
+	fsys, err := fs.Sub(embedFS, prefix)
+	if err != nil {
+		log.Fatalf(context.Background(), "create sub fs failed %s", err)
+	}
+	files := http.FS(fsys)
+	server := http.FileServer(files)
 	return func(c *gin.Context) {
-		fsys, err := fs.Sub(embedFS, prefix)
-		if err != nil {
-			log.Fatalf(context.Background(), "create sub fs failed %s", err)
-		}
-		fs2 := http.FS(fsys)
-		f, err := fs2.Open(c.Request.URL.Path)
+		name := path.Clean(c.Request.URL.Path)
+		f, err := files.Open(name)
 		if err != nil {
 			c.Next()
 			return
 		}
 		defer f.Close()
-		http.FileServer(fs2).ServeHTTP(c.Writer, c.Request)
 		c.Abort()
+
+		// Vite 的构建资源带内容哈希，入口 HTML 仍需每次检查更新。
+		if strings.HasPrefix(name, "/assets/") && (path.Ext(name) == ".js" || path.Ext(name) == ".css") {
+			c.Header("Cache-Control", "public, max-age=31536000, immutable")
+			c.Writer.Header().Add("Vary", "Accept-Encoding")
+			if httpguts.HeaderValuesContainsToken(c.Request.Header.Values("Accept-Encoding"), "gzip") {
+				if gz, err := files.Open(name + ".gz"); err == nil {
+					defer gz.Close()
+					c.Header("Content-Encoding", "gzip")
+					http.ServeContent(c.Writer, c.Request, name, time.Time{}, gz)
+					return
+				}
+			}
+		}
+		server.ServeHTTP(c.Writer, c.Request)
 	}
 }
 

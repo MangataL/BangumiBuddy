@@ -2,7 +2,7 @@ import type React from "react";
 
 import { cn } from "@/lib/utils";
 
-import { useState, useEffect, useCallback, useRef } from "react";
+import { lazy, useState, useEffect, useCallback, useRef } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
   Plus,
@@ -17,22 +17,33 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/useToast";
 
-import { AddSubscriptionDialog } from "./add-subscription-dialog";
-import { SubscriptionCalendarDialog } from "./subscription-calendar-dialog";
-import { SubscriptionDetailDialog } from "./subscription-detail-dialog";
-import { RecentUpdatesDialog } from "./recent-updates-dialog";
+import { LazyBoundary } from "@/components/common/lazy-boundary";
 import subscriptionAPI, {
   BangumiBase,
   ReleaseGroupSubscription,
 } from "@/api/subscription";
 import { extractErrorMessage } from "@/utils/error";
 
+const AddSubscriptionDialog = lazy(() =>
+  import("./add-subscription-dialog").then(m => ({ default: m.AddSubscriptionDialog }))
+);
+const SubscriptionCalendarDialog = lazy(() =>
+  import("./subscription-calendar-dialog").then(m => ({ default: m.SubscriptionCalendarDialog }))
+);
+const SubscriptionDetailDialog = lazy(() =>
+  import("./subscription-detail-dialog").then(m => ({ default: m.SubscriptionDetailDialog }))
+);
+const RecentUpdatesDialog = lazy(() =>
+  import("./recent-updates-dialog").then(m => ({ default: m.RecentUpdatesDialog }))
+);
+
 export default function SubscriptionManagement() {
   const { toast } = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
-  const [addDialogOpen, setAddDialogOpen] = useState(false);
-  const [calendarDialogOpen, setCalendarDialogOpen] = useState(false);
-  const [recentUpdatesDialogOpen, setRecentUpdatesDialogOpen] = useState(false);
+  // 首次打开后保持挂载，保留添加订阅的确认步骤和近期更新的缓存。
+  const [addDialogOpen, setAddDialogOpen] = useState<boolean>();
+  const [calendarDialogOpen, setCalendarDialogOpen] = useState<boolean>();
+  const [recentUpdatesDialogOpen, setRecentUpdatesDialogOpen] = useState<boolean>();
   const [expandedPoster, setExpandedPoster] = useState<BangumiBase | null>(null);
   const posterPointerType = useRef("");
   const [selectedBangumi, setSelectedBangumi] = useState<BangumiBase | null>(
@@ -41,6 +52,8 @@ export default function SubscriptionManagement() {
   const [selectedSubscriptionID, setSelectedSubscriptionID] =
     useState<string>("");
   const [bangumis, setBangumis] = useState<BangumiBase[]>([]);
+  const [cleanableIDs, setCleanableIDs] = useState<Set<string> | null>(null);
+  const currentRequest = useRef<AbortController | null>(null);
   const [loading, setLoading] = useState(false);
   const [refreshSuccess, setRefreshSuccess] = useState(false);
   const [showActiveOnly, setShowActiveOnly] = useState(() => {
@@ -50,28 +63,50 @@ export default function SubscriptionManagement() {
 
   // 获取番剧列表
   const fetchBangumis = useCallback(async () => {
+    currentRequest.current?.abort();
+    const controller = new AbortController();
+    currentRequest.current = controller;
+    const { signal } = controller;
+    const params = showActiveOnly ? { active: true } : undefined;
     try {
       setLoading(true);
       setRefreshSuccess(false);
-      const params = showActiveOnly ? { active: true } : undefined;
-      const data = await subscriptionAPI.listBangumisBase(params);
+      const data = await subscriptionAPI.listBangumisBase(params, signal);
+      if (signal.aborted) return;
       setBangumis(data);
+      setCleanableIDs(null);
       setRefreshSuccess(true);
-      // 短暂显示刷新成功状态
-      setTimeout(() => setRefreshSuccess(false), 500);
+      setTimeout(() => {
+        if (!signal.aborted) setRefreshSuccess(false);
+      }, 500);
+      if (data.length === 0) return;
     } catch (error) {
-      const description = extractErrorMessage(error);
+      if (signal.aborted) return;
       toast({
         title: "获取番剧列表失败",
-        description: description,
+        description: extractErrorMessage(error),
         variant: "destructive",
       });
+      return;
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
-  }, [showActiveOnly]);
 
-  // 保存过滤状态到 sessionStorage
+    // 角标需要比对历史文件，不阻塞卡片展示、筛选和刷新。
+    try {
+      const ids = await subscriptionAPI.listCleanableSubscriptionIDs(params, signal);
+      if (!signal.aborted && ids.length > 0) setCleanableIDs(new Set(ids));
+    } catch (error) {
+      if (signal.aborted) return;
+      toast({
+        title: "获取可清理标记失败",
+        description: extractErrorMessage(error),
+        variant: "destructive",
+      });
+    }
+  }, [showActiveOnly, toast]);
+
+  // 保存过滤状态到 localStorage
   useEffect(() => {
     localStorage.setItem(
       "subscription-show-active-only",
@@ -82,6 +117,7 @@ export default function SubscriptionManagement() {
   // 初始化加载
   useEffect(() => {
     fetchBangumis();
+    return () => currentRequest.current?.abort();
   }, [fetchBangumis]);
 
   useEffect(() => {
@@ -173,11 +209,6 @@ export default function SubscriptionManagement() {
               <Plus className="icon-button" />
               <span className="hidden sm:inline">添加订阅</span>
             </Button>
-            <AddSubscriptionDialog
-              open={addDialogOpen}
-              onOpenChange={setAddDialogOpen}
-              onSubscribed={fetchBangumis}
-            />
 
             <Button
               variant="outline"
@@ -187,10 +218,6 @@ export default function SubscriptionManagement() {
               <Calendar className="icon-button" />
               <span className="hidden sm:inline">订阅日历</span>
             </Button>
-            <SubscriptionCalendarDialog
-              open={calendarDialogOpen}
-              onOpenChange={setCalendarDialogOpen}
-            />
 
             <Button
               variant="outline"
@@ -200,10 +227,6 @@ export default function SubscriptionManagement() {
               <Clock className="icon-button" />
               <span className="hidden sm:inline">近期更新</span>
             </Button>
-            <RecentUpdatesDialog
-              open={recentUpdatesDialogOpen}
-              onOpenChange={setRecentUpdatesDialogOpen}
-            />
 
             <Button
               variant="outline"
@@ -237,7 +260,7 @@ export default function SubscriptionManagement() {
         )}
       >
         <div className="grid grid-cols-2 gap-4 p-4 pb-10 sm:grid-cols-[repeat(auto-fill,minmax(160px,1fr))]">
-          {bangumis.map((bangumi) => (
+          {bangumis.map((bangumi, index) => (
             <div
               key={bangumi.bangumiName + bangumi.season}
               className="relative"
@@ -272,6 +295,8 @@ export default function SubscriptionManagement() {
                     }}
                   >
                     <img
+                      loading={index < 2 ? "eager" : "lazy"}
+                      decoding="async"
                       src={
                         bangumi.posterURL ||
                         "/placeholder.svg?height=300&width=200"
@@ -331,7 +356,9 @@ export default function SubscriptionManagement() {
                         expandedPoster === bangumi && "transform-gpu"
                       )}
                     >
-                      {bangumi.hasDuplicateEpisodes && (
+                      {cleanableIDs && bangumi.releaseGroups.some((group) =>
+                        cleanableIDs.has(group.subscriptionID)
+                      ) && (
                         <div className="absolute top-2 left-2">
                           <Badge className="rounded-full bg-amber-500/90 text-white border-none px-2 py-0.5 text-xs font-medium shadow-sm">
                             可清理
@@ -373,14 +400,35 @@ export default function SubscriptionManagement() {
         </div>
       </div>
 
-      {selectedBangumi && (
-        <SubscriptionDetailDialog
-          key={selectedSubscriptionID}
-          bangumi={selectedBangumi}
-          selectedSubscriptionID={selectedSubscriptionID}
-          onClose={handleDetailClose}
-        />
-      )}
+      <LazyBoundary>
+        {addDialogOpen !== undefined && (
+          <AddSubscriptionDialog
+            open={addDialogOpen}
+            onOpenChange={setAddDialogOpen}
+            onSubscribed={fetchBangumis}
+          />
+        )}
+        {calendarDialogOpen !== undefined && (
+          <SubscriptionCalendarDialog
+            open={calendarDialogOpen}
+            onOpenChange={setCalendarDialogOpen}
+          />
+        )}
+        {recentUpdatesDialogOpen !== undefined && (
+          <RecentUpdatesDialog
+            open={recentUpdatesDialogOpen}
+            onOpenChange={setRecentUpdatesDialogOpen}
+          />
+        )}
+        {selectedBangumi && (
+          <SubscriptionDetailDialog
+            key={selectedSubscriptionID}
+            bangumi={selectedBangumi}
+            selectedSubscriptionID={selectedSubscriptionID}
+            onClose={handleDetailClose}
+          />
+        )}
+      </LazyBoundary>
     </div>
   );
 }

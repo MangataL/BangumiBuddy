@@ -152,6 +152,9 @@ func (r *transferFilesRepo) Get(ctx context.Context, req transfer.GetFileTransfe
 func (r *transferFilesRepo) List(ctx context.Context, req transfer.ListFileTransferredReq) ([]transfer.FileTransferred, error) {
 	var models []fileTransferredSchema
 	stmt := r.db.WithContext(ctx)
+	if req.OriginsOnly {
+		stmt = stmt.Select("origin_file", "new_file", "bangumi_name", "season")
+	}
 	if req.NewFile != "" {
 		stmt = stmt.Where("new_file = ?", cleanPath(req.NewFile))
 	}

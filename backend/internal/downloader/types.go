@@ -53,6 +53,7 @@ type TorrentFileSelection struct {
 
 // TorrentFilter 种子过滤条件
 type TorrentFilter struct {
+	FilesOnly       bool            // 仅查询订阅 ID、下载路径和文件列表
 	Statuses        []TorrentStatus // 状态过滤
 	SubscriptionID  string          // 按订阅ID过滤
 	SubscriptionIDs []string        // 按多个订阅ID过滤

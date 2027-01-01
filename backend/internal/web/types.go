@@ -9,16 +9,15 @@ import (
 )
 
 type BangumiBase struct {
-	BangumiName          string                    `json:"bangumiName"`
-	Season               int                       `json:"season"`
-	PosterURL            string                    `json:"posterURL"`
-	BackdropURL          string                    `json:"backdropURL"`
-	Overview             string                    `json:"overview"`
-	Genres               string                    `json:"genres"`
-	AirWeekday           time.Weekday              `json:"airWeekday"`
-	ReleaseGroups        []ReleaseGroupSubsription `json:"releaseGroups"`
-	HasDuplicateEpisodes bool                      `json:"hasDuplicateEpisodes"`
-	CreatedAt            time.Time                 `json:"-"`
+	BangumiName   string                    `json:"bangumiName"`
+	Season        int                       `json:"season"`
+	PosterURL     string                    `json:"posterURL"`
+	BackdropURL   string                    `json:"backdropURL"`
+	Overview      string                    `json:"overview"`
+	Genres        string                    `json:"genres"`
+	AirWeekday    time.Weekday              `json:"airWeekday"`
+	ReleaseGroups []ReleaseGroupSubsription `json:"releaseGroups"`
+	CreatedAt     time.Time                 `json:"-"`
 }
 
 type ReleaseGroupSubsription struct {

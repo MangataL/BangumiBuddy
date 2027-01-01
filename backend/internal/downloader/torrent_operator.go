@@ -222,13 +222,21 @@ func (t *torrentOperator) List(ctx context.Context, filter TorrentFilter) ([]Tor
 	query := applyTimeAndTaskFilter(applyStatusAndIDFilter(t.db.WithContext(ctx), filter), filter)
 
 	var total int64
-	if err := query.WithContext(ctx).Model(&torrentSchema{}).Count(&total).Error; err != nil {
-		return nil, 0, err
+	if !filter.Page.Empty() {
+		if err := query.WithContext(ctx).Model(&torrentSchema{}).Count(&total).Error; err != nil {
+			return nil, 0, err
+		}
+	}
+	if filter.FilesOnly {
+		query = query.Select("subscription_id", "path", "file_names")
 	}
 
 	query = filter.Order.Apply(filter.Page.Apply(query))
 	if err := query.Find(&models).Error; err != nil {
 		return nil, 0, err
+	}
+	if filter.Page.Empty() {
+		total = int64(len(models))
 	}
 
 	torrents := make([]Torrent, len(models))

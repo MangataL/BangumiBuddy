@@ -18,7 +18,8 @@ import (
 
 type stubTransfer struct {
 	transfer.Interface
-	files []transfer.FileTransferred
+	files    []transfer.FileTransferred
+	requests []transfer.ListFileTransferredReq
 }
 
 func (s *stubTransfer) Transfer(context.Context, string) error { return nil }
@@ -28,22 +29,57 @@ func (s *stubTransfer) DeleteByOriginFile(context.Context, string) error {
 func (s *stubTransfer) GetTransferFile(context.Context, string) (string, error) {
 	return "", transfer.ErrFileTransferredNotFound
 }
-func (s *stubTransfer) ListTransferFiles(context.Context, transfer.ListFileTransferredReq) ([]transfer.FileTransferred, error) {
+func (s *stubTransfer) ListTransferFiles(_ context.Context, req transfer.ListFileTransferredReq) ([]transfer.FileTransferred, error) {
+	s.requests = append(s.requests, req)
 	return s.files, nil
 }
 func (s *stubTransfer) DeleteTransferCache(context.Context, transfer.DeleteFileTransferredReq) error {
 	return nil
 }
 
-func TestListBangumisDetectsCleanableProjectsByTransferFiles(t *testing.T) {
+func TestCardsSkipHistoryAndCleanableIDsRespectFilterAndSeason(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	subs := subscriber.NewMockInterface(ctrl)
+	torrents := downloader.NewMockTorrentOperator(ctrl)
+	active := true
+	req := subscriber.ListBangumiReq{Active: &active}
+	items := []subscriber.Bangumi{
+		{Name: "番剧", Season: 1, SubscriptionID: "a", Active: true},
+		{Name: "番剧", Season: 1, SubscriptionID: "b", Active: true},
+		{Name: "番剧", Season: 2, SubscriptionID: "c", Active: true},
+	}
+	subs.EXPECT().List(gomock.Any(), req).Return(items, nil)
+	tr := &stubTransfer{files: []transfer.FileTransferred{
+		{BangumiName: "番剧", Season: 1, OriginFile: "/dl/current.mkv"},
+	}}
+	w := New(Dependency{Subscriber: subs, TorrentOperator: torrents, Transfer: tr})
+	cards, err := w.ListBangumis(t.Context(), req)
+	require.NoError(t, err)
+	require.Len(t, cards, 2)
+	assert.Empty(t, tr.requests)
+
+	summary := req
+	summary.SummaryOnly = true
+	subs.EXPECT().List(gomock.Any(), summary).Return(items, nil)
+	torrents.EXPECT().List(gomock.Any(), downloader.TorrentFilter{
+		SubscriptionIDs: []string{"a", "b"},
+		Statuses:        []downloader.TorrentStatus{downloader.TorrentStatusTransferred},
+		FilesOnly:       true,
+	}).Return([]downloader.Torrent{{SubscriptionID: "b", Path: "/dl", FileNames: []string{"old.mkv"}}}, 1, nil)
+	ids, err := w.ListCleanableSubscriptionIDs(t.Context(), req)
+	require.NoError(t, err)
+	assert.Equal(t, []transfer.ListFileTransferredReq{{OriginsOnly: true}}, tr.requests)
+	assert.ElementsMatch(t, []string{"a", "b"}, ids)
+}
+
+func TestListCleanableSubscriptionIDsByTransferFiles(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
 	subMock := subscriber.NewMockInterface(ctrl)
 	torrentMock := downloader.NewMockTorrentOperator(ctrl)
 
-	req := subscriber.ListBangumiReq{}
-	subMock.EXPECT().List(gomock.Any(), req).Return([]subscriber.Bangumi{
+	subMock.EXPECT().List(gomock.Any(), subscriber.ListBangumiReq{SummaryOnly: true}).Return([]subscriber.Bangumi{
 		// 项目1：两个字幕组，组B第3集已完成但未在媒体库生效（且即使修改过 EpisodeOffset 也不受影响）
 		{Name: "葬送的芙莉莲", Season: 1, ReleaseGroup: "字幕组A", SubscriptionID: "f-a", Priority: 10, Active: true, EpisodeOffset: -12},
 		{Name: "葬送的芙莉莲", Season: 1, ReleaseGroup: "字幕组B", SubscriptionID: "f-b", Priority: 5, Active: true, EpisodeOffset: 5},
@@ -58,7 +94,8 @@ func TestListBangumisDetectsCleanableProjectsByTransferFiles(t *testing.T) {
 
 	torrentMock.EXPECT().List(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, filter downloader.TorrentFilter) ([]downloader.Torrent, int, error) {
-			assert.ElementsMatch(t, []string{"f-a", "f-b", "d-a", "d-b", "b-a", "n-a"}, filter.SubscriptionIDs)
+			assert.ElementsMatch(t, []string{"f-a", "f-b", "d-a", "d-b", "b-a"}, filter.SubscriptionIDs)
+			assert.True(t, filter.FilesOnly)
 			assert.Equal(t, []downloader.TorrentStatus{downloader.TorrentStatusTransferred}, filter.Statuses)
 			return []downloader.Torrent{
 				{
@@ -165,18 +202,9 @@ func TestListBangumisDetectsCleanableProjectsByTransferFiles(t *testing.T) {
 		BangumiFileParser: anito.NewParser(),
 	})
 
-	got, err := w.ListBangumis(t.Context(), req)
+	ids, err := w.ListCleanableSubscriptionIDs(t.Context(), subscriber.ListBangumiReq{})
 	require.NoError(t, err)
-	require.Len(t, got, 4)
-
-	byName := make(map[string]BangumiBase)
-	for _, b := range got {
-		byName[b.BangumiName] = b
-	}
-	assert.True(t, byName["葬送的芙莉莲"].HasDuplicateEpisodes)
-	assert.False(t, byName["迷宫饭"].HasDuplicateEpisodes)
-	assert.True(t, byName["孤独摇滚"].HasDuplicateEpisodes)
-	assert.False(t, byName["无生效番"].HasDuplicateEpisodes)
+	assert.ElementsMatch(t, []string{"f-a", "f-b", "b-a"}, ids)
 }
 
 func TestGetBangumiEpisodes(t *testing.T) {
@@ -585,13 +613,13 @@ func TestMultiEpisodeFileDuplicateDetectionAndOverview(t *testing.T) {
 		},
 	}
 
-	t.Run("ListBangumis does not mark cleanable while both torrents remain active in file_transferred", func(t *testing.T) {
+	t.Run("no cleanable IDs while both torrents remain active in file_transferred", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
 		subMock := subscriber.NewMockInterface(ctrl)
 		torrentMock := downloader.NewMockTorrentOperator(ctrl)
-		subMock.EXPECT().List(gomock.Any(), subscriber.ListBangumiReq{}).Return([]subscriber.Bangumi{subA, subB}, nil)
+		subMock.EXPECT().List(gomock.Any(), subscriber.ListBangumiReq{SummaryOnly: true}).Return([]subscriber.Bangumi{subA, subB}, nil)
 		torrentMock.EXPECT().List(gomock.Any(), gomock.Any()).Return([]downloader.Torrent{torrentA, torrentB}, 2, nil)
 
 		w := New(Dependency{
@@ -601,10 +629,9 @@ func TestMultiEpisodeFileDuplicateDetectionAndOverview(t *testing.T) {
 			BangumiFileParser: anito.NewParser(),
 		})
 
-		got, err := w.ListBangumis(t.Context(), subscriber.ListBangumiReq{})
+		ids, err := w.ListCleanableSubscriptionIDs(t.Context(), subscriber.ListBangumiReq{})
 		require.NoError(t, err)
-		require.Len(t, got, 1)
-		assert.False(t, got[0].HasDuplicateEpisodes)
+		assert.Equal(t, []string{}, ids)
 	})
 
 	t.Run("GetBangumiTorrents uses the primary episode for duplicate detection", func(t *testing.T) {
