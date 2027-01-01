@@ -43,6 +43,15 @@ python .agents/skills/verify/scripts/verify.py doctor "$session"
 python .agents/skills/verify/scripts/verify.py api "$session" GET /subtitle/meta-sets/stats
 ```
 
+## 订阅、磁力列表与下载监控
+
+完成 Launch 中的前端构建和 Python 环境准备后，在仓库根目录运行下列命令。脚本使用独立实例和本地样例下载器，覆盖列表摘要与详情、可清理和跨组重复、近期更新、文件归属、字幕目录、跨超长行日志搜索及已选文件落库。完整运行约需一个监控周期，追加 `--skip-monitor` 可仅检查请求与响应。
+
+```sh
+"$verify_env/venv/bin/python" -B .agents/skills/verify/scripts/downloads.py \
+  "artifacts/verify/downloads-$(date +%Y%m%d-%H%M%S)"
+```
+
 ## 验收剧集管理的真实下载
 
 准备 Google Chrome 和 qBittorrent。从仓库根目录运行以下命令。macOS 默认使用 `/Applications/qBittorrent.app`，其他安装位置用 `--qbittorrent` 指定可执行文件。

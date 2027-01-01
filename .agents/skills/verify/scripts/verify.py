@@ -307,15 +307,19 @@ def subtitles(session, scratch):
         "任务记录未指向预期入库文件",
     )
     checked(dest.with_suffix(".mkv").samefile(download / VIDEO), "视频未按硬链接入库")
-    checked(
-        subset_file.samefile(download / "Show.01.subset.zh-CN.forced.ass"), "入库字幕来源或后缀错误"
-    )
+    # 原始轨道硬链接入库，生成的子集直接写到媒体库，下载目录只保留原件。
+    plain_subset = dest.with_suffix(".subset.commentary.ass")
+    for source, track, subset in (
+        (original, dest.with_suffix(".zh-CN.forced.ass"), subset_file),
+        (download / SECOND, dest.with_suffix(".commentary.ass"), plain_subset),
+    ):
+        checked(track.samefile(source), f"原字幕未按硬链接入库: {track.name}")
+        checked(subset.is_file() and not subset.is_symlink() and not subset.samefile(source),
+                f"媒体库未生成独立的子集字幕: {subset.name}")
+    checked(not list(download.glob("*.subset.*")), "下载目录不应写入子集副本")
+    checked(not list(library.rglob("*.bbsubtmp")), "子集入库后仍有临时文件")
     checked(
         original.read_bytes() == (evidence / "source-with-stale-fonts.ass").read_bytes(), "原字幕被覆盖"
-    )
-    plain_subset = dest.with_suffix(".subset.commentary.ass")
-    checked(
-        plain_subset.samefile(download / "Show.01.subset.commentary.ass"), "无附件字幕的入库路径错误"
     )
     shutil.copyfile(plain_subset, evidence / plain_subset.name)
     shutil.copyfile(dest.with_suffix(".mkv"), evidence / "S01E01.mkv")
