@@ -73,7 +73,6 @@ export interface BangumiBase {
   posterURL: string;
   airWeekday: number;
   releaseGroups: ReleaseGroupSubscription[];
-  hasDuplicateEpisodes?: boolean;
 }
 
 // RSS匹配项（与后端types.go中的RSSMatch结构保持一致）
@@ -225,14 +224,24 @@ export const subscriptionAPI = {
     return http.post("/bangumis", data);
   },
 
-  // 获取番剧基础信息列表
-  listBangumisBase: async (params?: {
-    fuzz_name?: string;
-    active?: boolean;
-    name?: string;
-    season?: number;
-  }): Promise<BangumiBase[]> => {
-    return http.get("/bangumis/base", { params });
+  // 卡片和字幕组不依赖可清理标记，后者由首页单独查询。
+  listBangumisBase: async (
+    params?: {
+      fuzz_name?: string;
+      active?: boolean;
+      name?: string;
+      season?: number;
+    },
+    signal?: AbortSignal
+  ): Promise<BangumiBase[]> => {
+    return http.get("/bangumis/base", { params, signal });
+  },
+
+  listCleanableSubscriptionIDs: async (
+    params?: { active?: boolean },
+    signal?: AbortSignal
+  ): Promise<string[]> => {
+    return http.get("/bangumis/cleanable", { params, signal });
   },
 
   // 获取单个番剧详细信息

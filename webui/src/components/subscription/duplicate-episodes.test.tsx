@@ -24,7 +24,6 @@ const bangumiWithDuplicates: BangumiBase = {
   season: 1,
   posterURL: "",
   airWeekday: 5,
-  hasDuplicateEpisodes: true,
   releaseGroups: [
     {
       subscriptionID: "sub-a",
@@ -50,7 +49,6 @@ const bangumiWithoutDuplicates: BangumiBase = {
   season: 1,
   posterURL: "",
   airWeekday: 4,
-  hasDuplicateEpisodes: false,
   releaseGroups: [
     {
       subscriptionID: "sub-c",
@@ -221,7 +219,9 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it("订阅管理卡片墙仅对存在跨字幕组重复的番剧展示可清理角标", async () => {
+it("先显示订阅卡片，再按订阅 ID 补上可清理角标", async () => {
+  const badges = Promise.withResolvers<string[]>();
+  vi.spyOn(subscriptionAPI, "listCleanableSubscriptionIDs").mockReturnValue(badges.promise);
   vi.spyOn(subscriptionAPI, "listBangumisBase").mockResolvedValue([
     bangumiWithDuplicates,
     bangumiWithoutDuplicates,
@@ -234,8 +234,35 @@ it("订阅管理卡片墙仅对存在跨字幕组重复的番剧展示可清理�
   );
 
   await screen.findByText("葬送的芙莉莲");
-  const badges = screen.getAllByText("可清理");
-  expect(badges).toHaveLength(1);
+  expect(screen.queryByText("可清理")).toBeNull();
+  await act(async () => badges.resolve(["sub-b"]));
+  expect(screen.getAllByText("可清理")).toHaveLength(1);
+});
+
+it("切换只看启用后忽略旧的角标请求，角标失败也保留卡片", async () => {
+  const stale = Promise.withResolvers<string[]>();
+  const badges = vi.spyOn(subscriptionAPI, "listCleanableSubscriptionIDs")
+    .mockReturnValueOnce(stale.promise)
+    .mockResolvedValueOnce(["sub-c"])
+    .mockRejectedValueOnce(new Error("查询失败"));
+  vi.spyOn(subscriptionAPI, "listBangumisBase").mockResolvedValue([bangumiWithoutDuplicates]);
+  render(
+    <MemoryRouter>
+      <SubscriptionManagement />
+    </MemoryRouter>
+  );
+  await screen.findByText("迷宫饭");
+  fireEvent.click(screen.getByText("只看启用"));
+  await screen.findByText("可清理");
+  expect(badges.mock.calls[0][1]?.aborted).toBe(true);
+  expect(badges.mock.calls[1][0]).toEqual({ active: true });
+  await act(async () => stale.resolve(["sub-a"]));
+  expect(screen.getByText("可清理")).toBeTruthy();
+
+  await act(async () => fireEvent.click(screen.getByText("只看启用")));
+  expect(badges).toHaveBeenCalledTimes(3);
+  expect(screen.getByText("迷宫饭")).toBeTruthy();
+  expect(screen.queryByText("可清理")).toBeNull();
 });
 
 it("文件管理区分未生效状态并支持点击重复标签进入剧集总览矩阵", async () => {
@@ -309,7 +336,6 @@ it("剧集总览支持筛选重复、转移、合集删除保护以及按列头�
   vi.spyOn(subscriptionAPI, "listBangumisBase").mockResolvedValue([
     {
       ...bangumiWithDuplicates,
-      hasDuplicateEpisodes: false,
       releaseGroups: [bangumiWithDuplicates.releaseGroups[0]],
     },
   ]);

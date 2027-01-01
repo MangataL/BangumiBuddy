@@ -59,34 +59,24 @@ func hasOnlyInactiveMedia(t downloader.Torrent, activeOrigins map[string]struct{
 	return hasMedia
 }
 
-func indexBangumisBySubID(bangumis []subscriber.Bangumi) (map[string]subscriber.Bangumi, []string) {
-	subByID := make(map[string]subscriber.Bangumi, len(bangumis))
-	subIDs := make([]string, 0, len(bangumis))
+// ListCleanableSubscriptionIDs 返回可清理季度下的订阅 ID，供首页匹配当前卡片。
+func (w *Web) ListCleanableSubscriptionIDs(ctx context.Context, req subscriber.ListBangumiReq) ([]string, error) {
+	req.SummaryOnly = true
+	bangumis, err := w.subscriber.List(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	projects, err := w.detectDuplicateProjects(ctx, bangumis)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(projects))
 	for _, b := range bangumis {
-		subByID[b.SubscriptionID] = b
-		subIDs = append(subIDs, b.SubscriptionID)
-	}
-	return subByID, subIDs
-}
-
-func markInactiveProjectTorrents(
-	torrents []downloader.Torrent,
-	subByID map[string]subscriber.Bangumi,
-	activeOrigins map[string]struct{},
-	hasActiveByProject map[episode.SeasonKey]bool,
-) map[episode.SeasonKey]bool {
-	result := make(map[episode.SeasonKey]bool)
-	for _, t := range torrents {
-		sub, ok := subByID[t.SubscriptionID]
-		if !ok {
-			continue
-		}
-		key := episode.SeasonKey{Name: sub.Name, Season: sub.Season}
-		if !result[key] && hasActiveByProject[key] && hasOnlyInactiveMedia(t, activeOrigins) {
-			result[key] = true
+		if projects[episode.SeasonKey{Name: b.Name, Season: b.Season}] {
+			ids = append(ids, b.SubscriptionID)
 		}
 	}
-	return result
+	return ids, nil
 }
 
 func (w *Web) detectDuplicateProjects(ctx context.Context, bangumis []subscriber.Bangumi) (map[episode.SeasonKey]bool, error) {
@@ -94,25 +84,41 @@ func (w *Web) detectDuplicateProjects(ctx context.Context, bangumis []subscriber
 		return make(map[episode.SeasonKey]bool), nil
 	}
 
-	subByID, subIDs := indexBangumisBySubID(bangumis)
-	transferredFiles, err := w.transfer.ListTransferFiles(ctx, transfer.ListFileTransferredReq{})
+	transferredFiles, err := w.transfer.ListTransferFiles(ctx, transfer.ListFileTransferredReq{OriginsOnly: true})
 	if err != nil {
 		return nil, err
 	}
 	activeOrigins, hasActiveByProject := indexActiveTransferOrigins(transferredFiles)
-	if len(hasActiveByProject) == 0 {
+	projects := make(map[string]episode.SeasonKey, len(bangumis))
+	subIDs := make([]string, 0, len(bangumis))
+	for _, b := range bangumis {
+		key := episode.SeasonKey{Name: b.Name, Season: b.Season}
+		if hasActiveByProject[key] {
+			projects[b.SubscriptionID] = key
+			subIDs = append(subIDs, b.SubscriptionID)
+		}
+	}
+	if len(subIDs) == 0 {
 		return make(map[episode.SeasonKey]bool), nil
 	}
 
 	torrents, _, err := w.torrentOperator.List(ctx, downloader.TorrentFilter{
 		SubscriptionIDs: subIDs,
 		Statuses:        []downloader.TorrentStatus{downloader.TorrentStatusTransferred},
+		FilesOnly:       true,
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	return markInactiveProjectTorrents(torrents, subByID, activeOrigins, hasActiveByProject), nil
+	result := make(map[episode.SeasonKey]bool)
+	for _, t := range torrents {
+		key, ok := projects[t.SubscriptionID]
+		if ok && !result[key] && hasOnlyInactiveMedia(t, activeOrigins) {
+			result[key] = true
+		}
+	}
+	return result, nil
 }
 
 func (w *Web) findDuplicateEpisodes(ctx context.Context, subByID map[string]subscriber.Bangumi, torrents []downloader.Torrent) map[int]bool {

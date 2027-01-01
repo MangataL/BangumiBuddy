@@ -79,6 +79,21 @@ func (r *Router) ListBangumisBase(c *gin.Context) {
 	c.JSON(http.StatusOK, bangumiList)
 }
 
+// ListCleanableSubscriptions GET /apis/v1/bangumis/cleanable?active=true
+func (r *Router) ListCleanableSubscriptions(c *gin.Context) {
+	var req subscriber.ListBangumiReq
+	if err := c.ShouldBindQuery(&req); err != nil {
+		writeError(c, err)
+		return
+	}
+	ids, err := r.web.ListCleanableSubscriptionIDs(c.Request.Context(), req)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, ids)
+}
+
 // ListBangumis 列出所有订阅
 // GET /apis/v1/bangumis?fuzz_name=xxx&active=true
 func (r *Router) ListBangumis(c *gin.Context) {

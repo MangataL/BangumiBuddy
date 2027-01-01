@@ -319,7 +319,7 @@ def verify_ui(session, qbit, subscriptions, paths, channel):
             require_cleanup(EARLY, LATE)
             checked(late_link == require_link(after_group, LATE), "后半媒体库链接应保留")
             checked(
-                not any(card["hasDuplicateEpisodes"] for card in session.api("GET", "/bangumis/base")),
+                session.api("GET", "/bangumis/cleanable") == [],
                 "卡片应清除可清理角标",
             )
             screenshot("07-后半订阅保留")

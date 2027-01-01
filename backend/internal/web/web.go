@@ -70,27 +70,21 @@ func (w *Web) ListBangumis(ctx context.Context, req subscriber.ListBangumiReq) (
 		return nil, err
 	}
 
-	duplicateProjects, err := w.detectDuplicateProjects(ctx, bangumis)
-	if err != nil {
-		return nil, err
-	}
-
 	bangumiMap := make(map[episode.SeasonKey]BangumiBase)
 	for _, bangumi := range bangumis {
 		key := episode.SeasonKey{Name: bangumi.Name, Season: bangumi.Season}
 		bangumiBase, ok := bangumiMap[key]
 		if !ok {
 			bangumiBase = BangumiBase{
-				BangumiName:          bangumi.Name,
-				Season:               bangumi.Season,
-				PosterURL:            bangumi.PosterURL,
-				BackdropURL:          bangumi.BackdropURL,
-				Overview:             bangumi.Overview,
-				Genres:               bangumi.Genres,
-				AirWeekday:           bangumi.AirWeekday,
-				ReleaseGroups:        make([]ReleaseGroupSubsription, 0),
-				HasDuplicateEpisodes: duplicateProjects[key],
-				CreatedAt:            bangumi.CreatedAt,
+				BangumiName:   bangumi.Name,
+				Season:        bangumi.Season,
+				PosterURL:     bangumi.PosterURL,
+				BackdropURL:   bangumi.BackdropURL,
+				Overview:      bangumi.Overview,
+				Genres:        bangumi.Genres,
+				AirWeekday:    bangumi.AirWeekday,
+				ReleaseGroups: make([]ReleaseGroupSubsription, 0),
+				CreatedAt:     bangumi.CreatedAt,
 			}
 		}
 		if bangumi.CreatedAt.After(bangumiBase.CreatedAt) {

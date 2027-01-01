@@ -13,6 +13,7 @@ type Interface interface {
 	TransferMagnetFiles(ctx context.Context, taskID string, req transfer.MagnetTransferReq) (transfer.MagnetTransferResult, error)
 	TransferTorrent(ctx context.Context, hash string) error
 	ListBangumis(ctx context.Context, req subscriber.ListBangumiReq) ([]BangumiBase, error)
+	ListCleanableSubscriptionIDs(ctx context.Context, req subscriber.ListBangumiReq) ([]string, error)
 	GetBangumiTorrents(ctx context.Context, subscriptionID string) ([]Torrent, error)
 	GetBangumiEpisodes(ctx context.Context, subscriptionID string) (BangumiEpisodesResp, error)
 	DeleteTorrent(ctx context.Context, req DeleteTorrentReq) error
