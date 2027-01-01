@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useCallback, useRef } from "react";
 import { useLocation } from "react-router-dom";
 import { Trash2, ArrowUpFromLine, Loader2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -38,9 +38,10 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Checkbox } from "@/components/ui/checkbox";
-import magnetAPI, { DownloadTask, TaskStatusSet } from "@/api/magnet";
+import magnetAPI, { DownloadTaskSummary, ListTasksResp, TaskStatusSet } from "@/api/magnet";
 import subscriptionAPI, { TorrentStatusSet } from "@/api/subscription";
 import { useToast } from "@/hooks/useToast";
+import { useVisibleInterval } from "@/hooks/useVisibleInterval";
 import { useMobile } from "@/hooks/useMobile";
 import { extractErrorMessage } from "@/utils/error";
 import { MagnetDetailDialog } from "./magnet-detail-dialog";
@@ -54,6 +55,25 @@ interface MagnetTaskListProps {
   openTaskID?: string | null;
 }
 
+function taskPage(response: ListTasksResp, page: number, size: number) {
+  const lastPage = Math.max(1, Math.ceil(response.total / size));
+  return {
+    page: Math.min(page, lastPage),
+    size,
+    tasks: Array.isArray(response.tasks) ? response.tasks : [],
+  };
+}
+
+function pollingDelay(tasks: DownloadTaskSummary[]) {
+  let delay = null;
+  for (const task of tasks) {
+    if (task.status !== TaskStatusSet.InitSuccess) continue;
+    if (task.downloadStatus === TorrentStatusSet.Downloading) return 1000;
+    if (task.downloadStatus === TorrentStatusSet.DownloadPaused) delay = 10000;
+  }
+  return delay;
+}
+
 export function MagnetTaskList({
   refresh,
   onRefreshComplete,
@@ -63,176 +83,93 @@ export function MagnetTaskList({
   const location = useLocation();
   const { toast } = useToast();
   const isMobile = useMobile();
-  const [tasks, setTasks] = useState<DownloadTask[]>([]);
+  const [result, setResult] = useState<ReturnType<typeof taskPage> | null>(null);
   const [loading, setLoading] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
   const [total, setTotal] = useState(0);
-  const [showDeleteDialog, setShowDeleteDialog] = useState(false);
+  const [finishedTransfers, setFinishedTransfers] = useState<string[]>([]);
+  const tasks = result?.page === currentPage && result.size === pageSize ? result.tasks : [];
   const [deleteTaskInfo, setDeleteTaskInfo] = useState<{
     taskID: string;
     taskName: string;
+    deleteFiles: boolean;
   } | null>(null);
   const [showDetailDialog, setShowDetailDialog] = useState(false);
   const [selectedTaskID, setSelectedTaskID] = useState<string | null>(null);
-  const [refreshInterval, setRefreshInterval] = useState<number>(10000);
-  const [isPageVisible, setIsPageVisible] = useState(() => !document.hidden);
+  const requestRef = useRef<AbortController | null>(null);
 
-  // 添加定时器引用
-  const refreshTimerRef = useRef<NodeJS.Timeout | null>(null);
-  const isUpdatingRef = useRef(false);
-  const shouldAutoRefreshRef = useRef(false);
-
-  const isDownloadTabActive = location.pathname.startsWith("/download");
-  const shouldAutoRefresh =
-    isDownloadTabActive &&
-    isPageVisible &&
-    !pauseRefresh &&
-    !showDetailDialog &&
-    !showDeleteDialog;
-
-  // 清理定时器的函数
-  const clearRefreshTimer = () => {
-    if (refreshTimerRef.current) {
-      clearInterval(refreshTimerRef.current);
-      refreshTimerRef.current = null;
-    }
-  };
-
-  // 启动定时器的函数
-  const startRefreshTimer = (interval?: number) => {
-    clearRefreshTimer();
-    if (!shouldAutoRefreshRef.current) {
-      return;
-    }
-    const actualInterval = interval ?? refreshInterval;
-    refreshTimerRef.current = setInterval(() => {
-      if (!shouldAutoRefreshRef.current) {
-        return;
-      }
-      updateTasks();
-    }, actualInterval);
-  };
-
-  // 检查是否有需要刷新的任务（下载中或暂停）
-  const hasTasksNeedingRefresh = (tasks: DownloadTask[]) => {
-    return tasks.some(
-      (task) =>
-        task.status === TaskStatusSet.InitSuccess &&
-        (task.downloadStatus === TorrentStatusSet.Downloading ||
-          task.downloadStatus === TorrentStatusSet.DownloadPaused)
-    );
-  };
-
-  // 更新刷新间隔
-  const updateRefreshInterval = (tasks: DownloadTask[]) => {
-    if (!shouldAutoRefreshRef.current) {
-      clearRefreshTimer();
-      return;
-    }
-
-    const needsRefresh = hasTasksNeedingRefresh(tasks);
-
-    if (!needsRefresh) {
-      // 没有需要刷新的任务，停止定时器
-      clearRefreshTimer();
-      return;
-    }
-
-    // 有下载中的任务用1秒间隔，否则用10秒
-    const hasDownloading = tasks.some(
-      (task) =>
-        task.status === TaskStatusSet.InitSuccess &&
-        task.downloadStatus === TorrentStatusSet.Downloading
-    );
-    const newInterval = hasDownloading ? 1000 : 10000;
-
-    if (newInterval !== refreshInterval) {
-      setRefreshInterval(newInterval);
-    }
-
-    // 如果定时器没有运行，启动它
-    if (!refreshTimerRef.current) {
-      startRefreshTimer(newInterval);
-    } else if (newInterval !== refreshInterval) {
-      // 间隔变化时重置定时器
-      startRefreshTimer(newInterval);
-    }
-  };
-
-  const fetchTasks = useCallback(async () => {
+  const fetchTasks = useCallback(async (background = false) => {
+    // 同一页只保留一个请求。手动刷新和翻页优先于后台轮询。
+    if (background && requestRef.current) return;
+    requestRef.current?.abort();
+    const request = new AbortController();
+    requestRef.current = request;
     try {
-      setLoading(true);
+      if (!background) setLoading(true);
       const response = await magnetAPI.listTasks({
         page: currentPage,
         page_size: pageSize,
-      });
-      const data = Array.isArray(response.tasks) ? response.tasks : [];
-      setTasks(data);
+      }, request.signal);
+      if (request.signal.aborted) return;
       setTotal(response.total);
-      // 检查并更新刷新间隔
-      updateRefreshInterval(data);
+      const result = taskPage(response, currentPage, pageSize);
+      if (result.page !== currentPage) {
+        setCurrentPage(result.page);
+        return;
+      }
+      setResult(result);
     } catch (error) {
-      const description = extractErrorMessage(error);
-      toast({
-        title: "获取磁力任务失败",
-        description: description,
-        variant: "destructive",
-      });
+      if (request.signal.aborted) return;
+      if (background) {
+        console.error("刷新磁力任务失败", error);
+      } else {
+        toast({
+          title: "获取磁力任务失败",
+          description: extractErrorMessage(error),
+          variant: "destructive",
+        });
+      }
     } finally {
-      setLoading(false);
-      onRefreshComplete?.();
+      if (requestRef.current === request) {
+        requestRef.current = null;
+        if (!background) {
+          setLoading(false);
+          onRefreshComplete?.();
+        }
+      }
     }
   }, [currentPage, pageSize, toast, onRefreshComplete]);
 
-  // 修改 updateTasks 用于定时刷新
-  const updateTasks = async () => {
-    if (!shouldAutoRefreshRef.current || isUpdatingRef.current) return;
+  const activePage = useRef<typeof fetchTasks | null>(null);
+  useLayoutEffect(() => {
+    activePage.current = fetchTasks;
+    return () => {
+      activePage.current = null;
+      requestRef.current?.abort();
+      requestRef.current = null;
+    };
+  }, [fetchTasks]);
 
-    try {
-      isUpdatingRef.current = true;
-      const response = await magnetAPI.listTasks({
-        page: currentPage,
-        page_size: pageSize,
-      });
-      const data = Array.isArray(response.tasks) ? response.tasks : [];
+  // 删除会改变总数和后续页的内容，刷新时始终使用用户所在页的查询条件。
+  const refreshAfterChange = useCallback(() => {
+    void activePage.current?.();
+  }, []);
 
-      setTasks((prevTasks) => {
-        // 如果是首次加载数据，直接返回新数据
-        if (prevTasks.length === 0) {
-          updateRefreshInterval(data);
-          return data;
-        }
-
-        // 否则，保持现有的 DOM 结构，只更新变化的数据
-        const newTasks = data.map((newTask) => {
-          const existingTask = prevTasks.find(
-            (t) => t.taskID === newTask.taskID
-          );
-          if (existingTask) {
-            return {
-              ...existingTask,
-              status: newTask.status,
-              downloadStatus: newTask.downloadStatus,
-              progress: newTask.progress,
-              downloadSpeed: newTask.downloadSpeed,
-            };
-          }
-          return newTask;
-        });
-
-        // 检查并更新刷新间隔
-        updateRefreshInterval(newTasks);
-        return newTasks;
-      });
-
-      setTotal(response.total);
-    } catch (error) {
-      console.error("Failed to update tasks:", error);
-    } finally {
-      isUpdatingRef.current = false;
+  // 转移只影响对应任务。等正在翻到的页返回后按任务 ID 合并补读，不打断无关页。
+  useEffect(() => {
+    if (loading || !finishedTransfers.length) return;
+    setFinishedTransfers([]);
+    if (result?.page === currentPage && result.size === pageSize &&
+        result.tasks.some(task => finishedTransfers.includes(task.taskID))) {
+      void fetchTasks();
     }
-  };
+  }, [loading, finishedTransfers, result, currentPage, pageSize, fetchTasks]);
+
+  const pollTasks = useCallback(() => fetchTasks(true), [fetchTasks]);
+  const polling = location.pathname.startsWith("/download") &&
+    !pauseRefresh && !showDetailDialog && !deleteTaskInfo;
+  useVisibleInterval(pollTasks, polling ? pollingDelay(tasks) : null);
 
   // 删除任务
   const handleDelete = async (taskID: string, deleteFiles: boolean = false) => {
@@ -242,7 +179,7 @@ export function MagnetTaskList({
         title: "删除成功",
         description: `磁力任务已删除${deleteFiles ? "（包含相关文件）" : ""}`,
       });
-      fetchTasks();
+      refreshAfterChange();
     } catch (error) {
       const description = extractErrorMessage(error);
       toast({
@@ -250,16 +187,12 @@ export function MagnetTaskList({
         description: description,
         variant: "destructive",
       });
-    } finally {
-      setShowDeleteDialog(false);
-      setDeleteTaskInfo(null);
     }
   };
 
   // 显示删除确认对话框
   const showDeleteConfirmation = (taskID: string, taskName: string) => {
-    setDeleteTaskInfo({ taskID, taskName });
-    setShowDeleteDialog(true);
+    setDeleteTaskInfo({ taskID, taskName, deleteFiles: false });
   };
 
   // 显示任务详情
@@ -269,14 +202,14 @@ export function MagnetTaskList({
   };
 
   // 转移文件
-  const handleTransfer = async (hash: string) => {
+  const handleTransfer = async (task: DownloadTaskSummary) => {
     try {
-      await subscriptionAPI.transferTorrent(hash);
+      await subscriptionAPI.transferTorrent(task.torrent.hash);
       toast({
         title: "转移成功",
         description: "文件转移已完成",
       });
-      fetchTasks();
+      setFinishedTransfers(ids => [...ids, task.taskID]);
     } catch (error) {
       const description = extractErrorMessage(error);
       toast({
@@ -287,55 +220,13 @@ export function MagnetTaskList({
     }
   };
 
-  // 在组件卸载时清理定时器
   useEffect(() => {
-    return () => clearRefreshTimer();
-  }, []);
-
-  // 页面不可见时暂停刷新
-  useEffect(() => {
-    const handleVisibilityChange = () => {
-      setIsPageVisible(!document.hidden);
-    };
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-    return () =>
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
-  }, []);
-
-  // 同步自动刷新条件到 ref，保证定时器回调拿到最新状态
-  useEffect(() => {
-    shouldAutoRefreshRef.current = shouldAutoRefresh;
-    if (!shouldAutoRefresh) {
-      clearRefreshTimer();
-    }
-  }, [shouldAutoRefresh]);
-
-  // 启动自动刷新定时器
-  useEffect(() => {
-    clearRefreshTimer();
-
-    // 立即加载一次数据，fetchTasks 会根据任务状态决定是否启动定时器
     fetchTasks();
-
-    return () => clearRefreshTimer();
-  }, [currentPage, pageSize]);
+  }, [fetchTasks]);
 
   useEffect(() => {
-    if (refresh) {
-      fetchTasks();
-    }
+    if (refresh) fetchTasks();
   }, [refresh, fetchTasks]);
-
-  // 监听刷新条件变化，控制定时器
-  useEffect(() => {
-    if (!shouldAutoRefresh) {
-      clearRefreshTimer();
-    } else {
-      if (tasks.length > 0) {
-        updateRefreshInterval(tasks);
-      }
-    }
-  }, [shouldAutoRefresh, tasks]);
 
   // 监听 openTaskID 变化，自动打开任务详情
   useEffect(() => {
@@ -351,7 +242,7 @@ export function MagnetTaskList({
     const pages: number[] = [];
     const maxVisiblePages = 5;
     let startPage = Math.max(1, currentPage - Math.floor(maxVisiblePages / 2));
-    let endPage = Math.min(totalPages, startPage + maxVisiblePages - 1);
+    const endPage = Math.min(totalPages, startPage + maxVisiblePages - 1);
 
     if (endPage - startPage < maxVisiblePages - 1) {
       startPage = Math.max(1, endPage - maxVisiblePages + 1);
@@ -438,16 +329,8 @@ export function MagnetTaskList({
     );
   };
 
-  if (loading && tasks.length === 0) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <div className="text-muted-foreground">加载中...</div>
-      </div>
-    );
-  }
-
   // 判断是否显示下载进度
-  const isDownloading = (task: DownloadTask) => {
+  const isDownloading = (task: DownloadTaskSummary) => {
     return (
       task.status === TaskStatusSet.InitSuccess &&
       task.downloadStatus === TorrentStatusSet.Downloading &&
@@ -459,6 +342,9 @@ export function MagnetTaskList({
     <div className="space-y-4 flex flex-col h-full">
       {/* 任务列表 */}
       <div className="flex-1 space-y-3 overflow-auto">
+        {loading && tasks.length === 0 && (
+          <div className="flex h-64 items-center justify-center text-muted-foreground">加载中...</div>
+        )}
         {tasks.map((task) => (
           <Card
             key={task.taskID}
@@ -609,7 +495,7 @@ export function MagnetTaskList({
                             }`}
                             onClick={(e) => {
                               e.stopPropagation();
-                              handleTransfer(task.torrent.hash);
+                              handleTransfer(task);
                             }}
                           >
                             <ArrowUpFromLine
@@ -690,25 +576,16 @@ export function MagnetTaskList({
   );
 
   // 删除确认对话框
-  const DeleteConfirmDialog = () => {
-    // 使用 ref 替代 state 避免重渲染
-    const deleteFilesRef = useRef(false);
-    // 添加一个状态钩子来强制重新渲染
-    const [, forceUpdate] = useState({});
-
-    // 强制组件更新的辅助函数
-    const forceRender = () => forceUpdate({});
+  const renderDeleteDialog = () => {
+    if (!deleteTaskInfo) return null;
+    const setDeleteFiles = (deleteFiles: boolean) =>
+      setDeleteTaskInfo({ ...deleteTaskInfo, deleteFiles });
 
     return (
       <AlertDialog
-        open={showDeleteDialog}
+        open
         onOpenChange={(open) => {
-          if (!loading) {
-            setShowDeleteDialog(open);
-            if (!open) {
-              setDeleteTaskInfo(null);
-            }
-          }
+          if (!open) setDeleteTaskInfo(null);
         }}
       >
         <AlertDialogContent
@@ -721,7 +598,7 @@ export function MagnetTaskList({
             </AlertDialogTitle>
             <AlertDialogDescription className="text-sm mt-2 break-words">
               你确定要删除磁力任务{" "}
-              <strong className="break-all">{deleteTaskInfo?.taskName}</strong>{" "}
+              <strong className="break-all">{deleteTaskInfo.taskName}</strong>{" "}
               吗？此操作无法撤销。
             </AlertDialogDescription>
           </AlertDialogHeader>
@@ -732,20 +609,15 @@ export function MagnetTaskList({
           >
             <Checkbox
               id="delete-files-option"
-              checked={deleteFilesRef.current}
-              onCheckedChange={(checked) => {
-                deleteFilesRef.current = checked as boolean;
-                // 强制重新渲染复选框
-                forceRender();
-              }}
+              checked={deleteTaskInfo.deleteFiles}
+              onCheckedChange={(checked) => setDeleteFiles(checked === true)}
             />
             <div
               className="cursor-pointer select-none text-sm"
               onClick={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
-                deleteFilesRef.current = !deleteFilesRef.current;
-                forceRender();
+                setDeleteFiles(!deleteTaskInfo.deleteFiles);
               }}
             >
               同时删除已下载的文件及其相关文件
@@ -753,14 +625,11 @@ export function MagnetTaskList({
           </div>
 
           <AlertDialogFooter className="flex-col space-y-2 sm:space-y-0 sm:flex-row">
-            <AlertDialogCancel className="mt-2 sm:mt-0" disabled={loading}>
+            <AlertDialogCancel className="mt-2 sm:mt-0">
               取消
             </AlertDialogCancel>
             <AlertDialogAction
-              onClick={() =>
-                deleteTaskInfo &&
-                handleDelete(deleteTaskInfo.taskID, deleteFilesRef.current)
-              }
+              onClick={() => handleDelete(deleteTaskInfo.taskID, deleteTaskInfo.deleteFiles)}
               disabled={loading}
               className="bg-destructive hover:bg-destructive/90"
             >
@@ -776,12 +645,12 @@ export function MagnetTaskList({
   return (
     <>
       {renderContent()}
-      <DeleteConfirmDialog />
+      {renderDeleteDialog()}
       <MagnetDetailDialog
         taskID={selectedTaskID}
         open={showDetailDialog}
         onOpenChange={setShowDetailDialog}
-        onUpdated={fetchTasks}
+        onUpdated={refreshAfterChange}
       />
     </>
   );

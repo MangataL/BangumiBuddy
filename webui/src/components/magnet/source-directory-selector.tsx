@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Input } from "@/components/ui/input";
@@ -45,19 +45,29 @@ export function SourceDirectorySelector({
   const [loading, setLoading] = useState(false);
   const [filePathSplit, setFilePathSplit] = useState<string>("/");
   const [fileRoots, setFileRoots] = useState<string[]>([]);
-  const [showRoots, setShowRoots] = useState(false);
+  const request = useRef<AbortController | null>(null);
   const [searchTerm, setSearchTerm] = useState("");
 
-  const loadDirectories = async (path: string) => {
+  const startRequest = useCallback(() => {
+    request.current?.abort();
+    request.current = new AbortController();
     setLoading(true);
     setSearchTerm("");
+    return request.current.signal;
+  }, []);
+
+  const handleEnterDir = useCallback(async (path: string) => {
+    const signal = startRequest();
+    setCurrentPath(path);
     try {
-      const resp = await magnetAPI.listDirs(path);
+      const resp = await magnetAPI.listDirs(path, signal);
+      if (signal.aborted) return;
       setDirectories(resp.dirs);
       setFiles(resp.files);
       setFilePathSplit(resp.filePathSplit);
       setFileRoots(resp.fileRoots);
     } catch (error) {
+      if (signal.aborted) return;
       const description = extractErrorMessage(error);
       toast({
         title: "加载目录失败",
@@ -67,40 +77,25 @@ export function SourceDirectorySelector({
       setDirectories([]);
       setFiles([]);
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
-  };
+  }, [startRequest, toast]);
 
   useEffect(() => {
-    if (showRoots) return;
-    if (initialPath) {
-      setCurrentPath(initialPath);
-      loadDirectories(initialPath);
-    }
-  }, [initialPath]);
-
-  const handleEnterDir = async (dirPath: string) => {
-    setShowRoots(false);
-    setCurrentPath(dirPath);
-    await loadDirectories(dirPath);
-  };
+    if (initialPath) void handleEnterDir(initialPath);
+    return () => request.current?.abort();
+  }, [initialPath, handleEnterDir]);
 
   const handleGoHome = async () => {
-    setSearchTerm("");
     if (fileRoots.length <= 1) {
-      setShowRoots(false);
-      const rootPath = fileRoots[0] || filePathSplit || "/";
-      setCurrentPath(rootPath);
-      await loadDirectories(rootPath);
-      return;
+      return handleEnterDir(fileRoots[0] || filePathSplit || "/");
     }
-    setShowRoots(true);
-    setLoading(true);
+    const signal = startRequest();
     try {
       const rootDirs = await Promise.all(
         fileRoots.map(async (rootPath) => {
           try {
-            const resp = await magnetAPI.listDirs(rootPath);
+            const resp = await magnetAPI.listDirs(rootPath, signal);
             return {
               path: rootPath,
               name: rootPath,
@@ -117,10 +112,11 @@ export function SourceDirectorySelector({
           }
         })
       );
+      if (signal.aborted) return;
       setDirectories(rootDirs);
       setFiles([]);
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
   };
 
@@ -130,7 +126,7 @@ export function SourceDirectorySelector({
     const matchedRoot =
       roots.find((r) => currentPath.startsWith(r)) || roots[0];
 
-    let relative = currentPath.slice(matchedRoot.length);
+    const relative = currentPath.slice(matchedRoot.length);
     const segments = relative.split(sep).filter(Boolean);
 
     return [

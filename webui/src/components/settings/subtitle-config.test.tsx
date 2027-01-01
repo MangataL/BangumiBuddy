@@ -8,7 +8,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { configAPI, type SubtitleOperatorConfig } from "@/api/config";
-import { TouchProvider } from "@/components/common/tooltip";
+import { TouchProvider } from "@/components/common/touch-provider";
 import { SubtitleConfig } from "./subtitle-config";
 
 beforeAll(() => {

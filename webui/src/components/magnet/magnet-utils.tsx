@@ -59,7 +59,7 @@ export const getTaskStatus = (
 };
 
 // 判断任务是否可以转移
-export const canTransfer = (task: DownloadTask) => {
+export const canTransfer = (task: Pick<DownloadTask, "status" | "downloadStatus">) => {
   return (
     task.status === TaskStatusSet.InitSuccess &&
     torrentCanTransfer(task.downloadStatus)

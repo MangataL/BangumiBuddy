@@ -6,7 +6,7 @@ import NavigationService from "@/utils/navigation";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ReactQueryDevtools } from "@tanstack/react-query-devtools";
 import { AuthProvider } from "@/contexts/auth";
-import { TouchProvider } from "@/components/common/tooltip";
+import { TouchProvider } from "@/components/common/touch-provider";
 // 创建一个QueryClient实例
 const queryClient = new QueryClient({
   defaultOptions: {

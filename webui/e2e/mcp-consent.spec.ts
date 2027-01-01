@@ -51,6 +51,7 @@ test.describe("MCP OAuth 授权同意页", () => {
     await page.goto("/mcp-consent?ticket=ticket-e2e-001");
 
     await expect(page.getByText("授权 MCP 客户端")).toBeVisible();
+    await expect(page.locator("main img")).toHaveJSProperty("naturalWidth", 256);
     await expect(page.getByText("Grok Bot")).toBeVisible();
 
     const readCheckbox = page.locator('input[type="checkbox"][value="library:read"]');

@@ -120,7 +120,7 @@ export default function MCPConsent() {
       <Card className="w-full max-w-md rounded-xl border-primary/10">
         <CardHeader>
           <div className="mb-3 flex items-center gap-2 font-semibold">
-            <img src="/logo.png" alt="" className="h-8 w-8" />
+            <img src="/favicon.ico?v=1" alt="" className="h-8 w-8" />
             BangumiBuddy
           </div>
           <CardTitle>授权 MCP 客户端</CardTitle>

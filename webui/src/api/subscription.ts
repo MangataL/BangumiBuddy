@@ -234,7 +234,7 @@ export const subscriptionAPI = {
     },
     signal?: AbortSignal
   ): Promise<BangumiBase[]> => {
-    return http.get("/bangumis/base", { params, signal });
+    return http.get("/bangumis/base", { params: { ...params, summary: true }, signal });
   },
 
   listCleanableSubscriptionIDs: async (
@@ -245,13 +245,13 @@ export const subscriptionAPI = {
   },
 
   // 获取单个番剧详细信息
-  getBangumi: async (id: string): Promise<Bangumi> => {
-    return http.get(`/bangumis/${id}`);
+  getBangumi: async (id: string, signal?: AbortSignal): Promise<Bangumi> => {
+    return http.get(`/bangumis/${id}`, { signal });
   },
 
   // 获取番剧的RSS匹配情况
-  getRSSMatch: async (id: string): Promise<RSSMatch[]> => {
-    const response: RSSMatch[] = await http.get(`/bangumis/${id}/rss_match`);
+  getRSSMatch: async (id: string, signal?: AbortSignal): Promise<RSSMatch[]> => {
+    const response: RSSMatch[] = await http.get(`/bangumis/${id}/rss_match`, { signal });
     return response;
   },
 
@@ -299,8 +299,8 @@ export const subscriptionAPI = {
   },
 
   // 获取番剧全部本地单集与各字幕组状态总览
-  getBangumiEpisodes: async (id: string): Promise<BangumiEpisodesResp> => {
-    return http.get(`/bangumis/${id}/episodes`);
+  getBangumiEpisodes: async (id: string, signal?: AbortSignal): Promise<BangumiEpisodesResp> => {
+    return http.get(`/bangumis/${id}/episodes`, { signal });
   },
 
   // 获取订阅日历
@@ -339,9 +339,10 @@ export const subscriptionAPI = {
 
   // 获取近期更新的种子
   listRecentUpdatedTorrents: async (
-    params: ListRecentUpdatedTorrentsReq
+    params: ListRecentUpdatedTorrentsReq,
+    signal?: AbortSignal
   ): Promise<ListRecentUpdatedTorrentsResp> => {
-    return http.get(`/torrents/recent`, { params });
+    return http.get(`/torrents/recent`, { params, signal });
   },
 };
 

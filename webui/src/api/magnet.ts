@@ -97,9 +97,13 @@ export interface ListTasksReq {
   page_size: number;
 }
 
+export type DownloadTaskSummary = Omit<DownloadTask,
+  "torrent" | "magnetLink" | "mediaCandidates" | "transferableFiles" | "completedFiles"
+> & { torrent: Omit<Torrent, "files"> };
+
 export interface ListTasksResp {
   total: number;
-  tasks: DownloadTask[];
+  tasks: DownloadTaskSummary[];
 }
 
 export interface AddSubtitlesRequest {
@@ -145,9 +149,10 @@ const magnetAPI = {
   },
 
   // 列出磁力任务
-  listTasks: async (params: ListTasksReq): Promise<ListTasksResp> => {
+  listTasks: async (params: ListTasksReq, signal?: AbortSignal): Promise<ListTasksResp> => {
     return http.get("/magnets", {
-      params,
+      params: { ...params, summary: true },
+      signal,
     });
   },
 
@@ -236,16 +241,18 @@ const magnetAPI = {
   },
 
   // 查找任务中相似的文件
-  findSimilarFiles: (taskID: string, filePath: string): Promise<string[]> => {
+  findSimilarFiles: (taskID: string, filePath: string, signal?: AbortSignal): Promise<string[]> => {
     return http.get(`/magnets/${taskID}/files`, {
       params: { similar_file_path: filePath },
+      signal,
     });
   },
 
   // 列出目录（返回目录路径数组）
-  listDirs: async (path: string): Promise<ListDirsResp> => {
+  listDirs: async (path: string, signal?: AbortSignal): Promise<ListDirsResp> => {
     return http.get("/utils/dirs", {
       params: { path },
+      signal,
     });
   },
 };

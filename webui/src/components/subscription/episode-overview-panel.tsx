@@ -24,6 +24,8 @@ import type {
   ReleaseGroupSubscription,
 } from "@/api/subscription";
 
+const EMPTY_EPISODES: BangumiEpisode[] = [];
+
 interface EpisodeOverviewPanelProps {
   data: BangumiEpisodesResp | null;
   loading: boolean;
@@ -33,9 +35,10 @@ interface EpisodeOverviewPanelProps {
     name: string,
     hash: string,
     deleteSourceFile: boolean,
-    isCollection: boolean
+    isCollection: boolean,
+    subscriptionID: string
   ) => void;
-  onTransferFile: (hash: string) => void;
+  onTransferFile: (hash: string, subscriptionID: string) => void;
 }
 
 interface ReleaseGroupColumn {
@@ -120,7 +123,7 @@ export function EpisodeOverviewPanel({
     data?.releaseGroups && data.releaseGroups.length > 0
       ? data.releaseGroups
       : releaseGroups;
-  const allEpisodes = data?.episodes ?? [];
+  const allEpisodes = data?.episodes ?? EMPTY_EPISODES;
   const duplicateCount = data?.duplicateEpisodeCount ?? 0;
   const visibleEpisodes =
     onlyDuplicates && duplicateCount > 0
@@ -410,7 +413,7 @@ export function EpisodeOverviewPanel({
                                           aria-label={`转移 ${displayName}`}
                                           className="h-6 w-6 rounded-full text-muted-foreground hover:text-foreground"
                                           onClick={() =>
-                                            onTransferFile(file.torrentHash)
+                                            onTransferFile(file.torrentHash, file.subscriptionID)
                                           }
                                         >
                                           <CircleArrowRight className="h-3.5 w-3.5" />
@@ -439,7 +442,8 @@ export function EpisodeOverviewPanel({
                                               displayName,
                                               file.torrentHash,
                                               false,
-                                              file.collection
+                                              file.collection,
+                                              file.subscriptionID
                                             )
                                           }
                                         >
@@ -451,7 +455,8 @@ export function EpisodeOverviewPanel({
                                               displayName,
                                               file.torrentHash,
                                               true,
-                                              file.collection
+                                              file.collection,
+                                              file.subscriptionID
                                             )
                                           }
                                         >

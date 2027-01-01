@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useRef } from "react";
+import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { ChevronDown } from "lucide-react";
 import {
   Dialog,
@@ -47,6 +47,57 @@ type TimeRange = {
   endTime: Date;
 };
 
+const getDayTime = (date: Date) => {
+  const start = new Date(date.setHours(0, 0, 0, 0));
+  const end = new Date(date);
+  end.setHours(23, 59, 59, 999);
+  return { start, end };
+};
+
+const getTimeRanges = (day: number): Record<string, TimeRange> => {
+  const now = new Date(day);
+  const { start: todayStart, end: todayEnd } = getDayTime(now);
+
+  const weekAgo = new Date(now);
+  weekAgo.setDate(weekAgo.getDate() - 6);
+  const { start: weekAgoStart } = getDayTime(weekAgo);
+
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  const { start: yesterdayStart, end: yesterdayEnd } = getDayTime(yesterday);
+
+  const pastThreeDays = new Date(now);
+  pastThreeDays.setDate(pastThreeDays.getDate() - 2);
+  const { start: pastThreeDaysStart } = getDayTime(pastThreeDays);
+  return {
+    "yesterday-to-now": {
+      label: "昨天至今",
+      startTime: yesterdayStart,
+      endTime: todayEnd,
+    },
+    today: {
+      label: "今天",
+      startTime: todayStart,
+      endTime: todayEnd,
+    },
+    yesterday: {
+      label: "昨天",
+      startTime: yesterdayStart,
+      endTime: yesterdayEnd,
+    },
+    "three-days": {
+      label: "近三天",
+      startTime: pastThreeDaysStart,
+      endTime: todayEnd,
+    },
+    week: {
+      label: "最近一周",
+      startTime: weekAgoStart,
+      endTime: todayEnd,
+    },
+  };
+};
+
 export function RecentUpdatesDialog({
   open,
   onOpenChange,
@@ -60,63 +111,13 @@ export function RecentUpdatesDialog({
   const [showLoadingUI, setShowLoadingUI] = useState(false);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const pageSize = 5;
-  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const currentRequest = useRef<AbortController | null>(null);
   const cacheRef = useRef<
     Record<string, { torrents: RecentUpdatedTorrent[]; total: number }>
   >({});
 
-  const getDayTime = (date: Date) => {
-    const start = new Date(date.setHours(0, 0, 0, 0));
-    const end = new Date(date);
-    end.setHours(23, 59, 59, 999);
-    return { start, end };
-  };
-
-  const getTimeRanges = (): Record<string, TimeRange> => {
-    const now = new Date();
-    const { start: todayStart, end: todayEnd } = getDayTime(now);
-
-    const weekAgo = new Date(now);
-    weekAgo.setDate(weekAgo.getDate() - 6);
-    const { start: weekAgoStart } = getDayTime(weekAgo);
-
-    const yesterday = new Date(now);
-    yesterday.setDate(now.getDate() - 1);
-    const { start: yesterdayStart, end: yesterdayEnd } = getDayTime(yesterday);
-
-    const pastThreeDays = new Date(now);
-    pastThreeDays.setDate(pastThreeDays.getDate() - 2);
-    const { start: pastThreeDaysStart } = getDayTime(pastThreeDays);
-    return {
-      "yesterday-to-now": {
-        label: "昨天至今",
-        startTime: yesterdayStart,
-        endTime: todayEnd,
-      },
-      today: {
-        label: "今天",
-        startTime: todayStart,
-        endTime: todayEnd,
-      },
-      yesterday: {
-        label: "昨天",
-        startTime: yesterdayStart,
-        endTime: yesterdayEnd,
-      },
-      "three-days": {
-        label: "近三天",
-        startTime: pastThreeDaysStart,
-        endTime: todayEnd,
-      },
-      week: {
-        label: "最近一周",
-        startTime: weekAgoStart,
-        endTime: todayEnd,
-      },
-    };
-  };
-
-  const timeRanges = getTimeRanges();
+  const today = new Date().setHours(0, 0, 0, 0);
+  const timeRanges = useMemo(() => getTimeRanges(today), [today]);
   const totalPages = useMemo(
     () => Math.ceil(total / pageSize),
     [total, pageSize]
@@ -132,59 +133,58 @@ export function RecentUpdatesDialog({
     return () => window.clearTimeout(t);
   }, [loading]);
 
-  const toRFC3339WithTimezone = (date: Date) => {
-    const zonedDate = toZonedTime(date, timeZone);
-    return format(zonedDate, "yyyy-MM-dd'T'HH:mm:ssXXX", { timeZone });
-  };
-
-  const fetchTorrents = async (page: number = 1) => {
+  const fetchTorrents = useCallback(async (page: number) => {
     const selectedRange = timeRanges[activeTab];
-
     if (!selectedRange) return;
-
+    currentRequest.current?.abort();
+    const request = new AbortController();
+    currentRequest.current = request;
+    const { signal } = request;
     try {
       setLoading(true);
       setExpandedKey(null);
-
+      const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      const toRFC3339 = (date: Date) =>
+        format(toZonedTime(date, timeZone), "yyyy-MM-dd'T'HH:mm:ssXXX", { timeZone });
       const params: ListRecentUpdatedTorrentsReq = {
-        start_time: toRFC3339WithTimezone(selectedRange.startTime),
-        end_time: toRFC3339WithTimezone(selectedRange.endTime),
-        page: page,
+        start_time: toRFC3339(selectedRange.startTime),
+        end_time: toRFC3339(selectedRange.endTime),
+        page,
         page_size: pageSize,
       };
-
-      const data = await subscriptionAPI.listRecentUpdatedTorrents(params);
+      const data = await subscriptionAPI.listRecentUpdatedTorrents(params, signal);
+      if (signal.aborted) return;
       setTorrents(data.torrents);
       setTotal(data.total);
       setCurrentPage(page);
-      cacheRef.current[`${activeTab}:${page}`] = {
-        torrents: data.torrents,
-        total: data.total,
-      };
+      // 只在重开弹窗或切换日期时复用第一页。
+      if (page === 1) cacheRef.current[activeTab] = data;
     } catch (error) {
-      const description = extractErrorMessage(error);
-      toast({
-        title: "获取近期更新失败",
-        description: description,
-        variant: "destructive",
-      });
+      if (!signal.aborted) {
+        toast({
+          title: "获取近期更新失败",
+          description: extractErrorMessage(error),
+          variant: "destructive",
+        });
+      }
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
-  };
+  }, [activeTab, timeRanges, toast]);
 
   useEffect(() => {
-    if (open) {
-      setCurrentPage(1);
-      setExpandedKey(null);
-      const cached = cacheRef.current[`${activeTab}:1`];
-      if (cached) {
-        setTorrents(cached.torrents);
-        setTotal(cached.total);
-      }
-      fetchTorrents(1);
-    }
-  }, [open, activeTab]);
+    cacheRef.current = {};
+  }, [today]);
+
+  useEffect(() => {
+    if (!open) return;
+    setCurrentPage(1);
+    const cached = cacheRef.current[activeTab];
+    setTorrents(cached?.torrents ?? []);
+    setTotal(cached?.total ?? 0);
+    void fetchTorrents(1);
+    return () => currentRequest.current?.abort();
+  }, [open, activeTab, fetchTorrents]);
 
   const toggleExpand = (key: string) => {
     setExpandedKey((prev) => (prev === key ? null : key));
@@ -337,7 +337,7 @@ export function RecentUpdatesDialog({
                       <div className="h-full flex items-center justify-center py-8 sm:py-12 text-center px-4">
                         <div className="flex flex-col items-center justify-center">
                           <img
-                            src="/logo.png"
+                            src="/favicon.ico?v=1"
                             alt="暂无更新"
                             onError={(e) => {
                               const target = e.target as HTMLImageElement;
