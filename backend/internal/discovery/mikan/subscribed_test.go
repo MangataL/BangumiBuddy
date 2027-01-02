@@ -139,13 +139,9 @@ func TestGetBangumiDetailAppliesSubscribedState(t *testing.T) {
 		},
 		fakeHTTPClientProvider{response: `
 			<html><body>
-				<h1>哆啦A梦</h1>
-				<section class="subgroup" data-subgroupid="370">
-					<a href="/Home/PublishGroup/370">夜莺工作室</a>
-				</section>
-				<section class="subgroup" data-subgroupid="371">
-					<a href="/Home/PublishGroup/371">其他发布组</a>
-				</section>
+				<h1 class="yz-t-title">哆啦A梦</h1>
+				<a class="yz-gnav__item" href="#370"><span>夜莺工作室</span></a>
+				<a class="yz-gnav__item" href="#371"><span>其他发布组</span></a>
 			</body></html>`},
 	)
 

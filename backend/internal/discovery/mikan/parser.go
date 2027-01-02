@@ -2,6 +2,7 @@ package mikan
 
 import (
 	"io"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -12,15 +13,6 @@ import (
 	"github.com/MangataL/BangumiBuddy/internal/discovery"
 )
 
-var (
-	bangumiIDPattern  = regexp.MustCompile(`/Home/Bangumi/(\d+)`)
-	subgroupIDPattern = regexp.MustCompile(`(?i)(?:subgroupid|subgroup_id|subgroup)=(\d+)`)
-	sizePattern       = regexp.MustCompile(`(?i)\d+(?:\.\d+)?\s*(?:GB|MB|GiB|MiB)`)
-	dateTimePattern   = regexp.MustCompile(`\d{4}/\d{1,2}/\d{1,2}(?:\s+\d{1,2}:\d{2})?`)
-	releaseGroupPat   = regexp.MustCompile(`^[\[【]([^\]】]+)[\]】]`)
-	cssURLPattern     = regexp.MustCompile(`url\(['"]?([^'")]+)['"]?\)`)
-)
-
 func parseSearchDocument(reader io.Reader, baseURL string) (discovery.SearchResp, error) {
 	doc, err := goquery.NewDocumentFromReader(reader)
 	if err != nil {
@@ -28,7 +20,7 @@ func parseSearchDocument(reader io.Reader, baseURL string) (discovery.SearchResp
 	}
 	return discovery.SearchResp{
 		Bangumis:  parseBangumiCandidates(doc, baseURL),
-		Resources: parseResourceCandidates(doc),
+		Resources: parseResourceCandidates(doc.Find("table.yz-table"), ""),
 	}, nil
 }
 
@@ -37,285 +29,128 @@ func parseSeasonDocument(reader io.Reader, baseURL string) ([]discovery.BangumiC
 	if err != nil {
 		return nil, err
 	}
-	candidates := parseSeasonBangumiCandidates(doc, baseURL)
-	if len(candidates) > 0 {
-		return candidates, nil
-	}
 	return parseBangumiCandidates(doc, baseURL), nil
-}
-
-func parseDetailDocument(reader io.Reader, bangumiID, baseURL string) (discovery.BangumiDetail, error) {
-	doc, err := goquery.NewDocumentFromReader(reader)
-	if err != nil {
-		return discovery.BangumiDetail{}, err
-	}
-	return detailFromDocument(doc, bangumiID, baseURL), nil
-}
-
-func detailFromDocument(doc *goquery.Document, bangumiID, baseURL string) discovery.BangumiDetail {
-	detail := discovery.BangumiDetail{
-		MikanBangumiID: bangumiID,
-		Name:           firstText(doc, "h1", ".bangumi-title", "title"),
-		PosterURL:      parsePosterURL(doc, baseURL),
-		Overview:       parseOverview(doc),
-		ReleaseGroups:  parseReleaseGroups(doc),
-		Resources:      parseResourceCandidates(doc),
-	}
-	fillBangumiDetailMeta(&detail, doc.Text())
-	return detail
 }
 
 func parseBangumiCandidates(doc *goquery.Document, baseURL string) []discovery.BangumiCandidate {
 	seen := map[string]bool{}
 	candidates := make([]discovery.BangumiCandidate, 0)
-	doc.Find("a[href*='/Home/Bangumi/']").Each(func(_ int, sel *goquery.Selection) {
-		href, _ := sel.Attr("href")
-		id := extractBangumiID(href)
-		if id == "" || seen[id] {
+	doc.Find(".yz-card[data-bangumi-id]").Each(func(_ int, card *goquery.Selection) {
+		id := card.AttrOr("data-bangumi-id", "")
+		name := cleanText(card.Find(".yz-card__title").First().Text())
+		if !numericID.MatchString(id) || seen[id] || name == "" {
 			return
 		}
 		seen[id] = true
-		candidate := discovery.BangumiCandidate{
-			MikanBangumiID: id,
-			Name:           cleanText(pickBangumiName(sel)),
-			PosterURL:      absoluteMikanURL(pickImageURL(sel), baseURL),
-			Weekday:        parseMikanDayOfWeek(sel.Closest(".sk-bangumi,[data-dayofweek]")),
+		weekday, err := strconv.Atoi(card.Closest(".yz-dow").AttrOr("data-dayofweek", ""))
+		if err != nil || weekday < 0 || weekday > int(discovery.WeekdayOther) {
+			weekday = int(discovery.WeekdayOther)
 		}
-		candidates = append(candidates, candidate)
-	})
-	return candidates
-}
-
-func parseSeasonBangumiCandidates(doc *goquery.Document, baseURL string) []discovery.BangumiCandidate {
-	seen := map[string]bool{}
-	candidates := make([]discovery.BangumiCandidate, 0)
-	doc.Find(".sk-bangumi").Each(func(_ int, day *goquery.Selection) {
-		weekday := parseMikanDayOfWeek(day)
-		day.Find("li").Each(func(_ int, item *goquery.Selection) {
-			link := item.Find("a[href*='/Home/Bangumi/']").First()
-			id := pickSeasonBangumiID(item, link)
-			if id == "" || seen[id] {
-				return
-			}
-			name := pickSeasonBangumiName(item, link)
-			if name == "" {
-				return
-			}
-			seen[id] = true
-			candidates = append(candidates, discovery.BangumiCandidate{
-				MikanBangumiID:          id,
-				Name:                    name,
-				PosterURL:               absoluteMikanURL(pickImageURL(item), baseURL),
-				Weekday:                 weekday,
-				ReleaseGroupsKnownEmpty: isSeasonBangumiWithoutWorks(item),
-			})
+		candidates = append(candidates, discovery.BangumiCandidate{
+			MikanBangumiID:          id,
+			Name:                    name,
+			PosterURL:               absoluteMikanURL(card.Find(".yz-poster img").AttrOr("src", ""), baseURL),
+			Weekday:                 time.Weekday(weekday),
+			ReleaseGroupsKnownEmpty: card.HasClass("yz-card--none"),
 		})
 	})
 	return candidates
 }
 
-func pickSeasonBangumiID(item, link *goquery.Selection) string {
-	if link != nil && link.Length() > 0 {
-		href, _ := link.Attr("href")
-		return extractBangumiID(href)
+func summaryFromDocument(doc *goquery.Document, bangumiID, baseURL string) discovery.BangumiDetail {
+	poster := doc.Find(".yz-banner__poster, .yz-mbanner__poster").AttrOr("src", "")
+	detail := discovery.BangumiDetail{
+		MikanBangumiID: bangumiID,
+		Name:           cleanText(doc.Find("h1.yz-t-title").First().Text()),
+		PosterURL:      absoluteMikanURL(poster, baseURL),
+		Overview:       cleanText(doc.Find(".yz-banner__desc, .yz-mbangumi__desc").First().Text()),
 	}
-	if id, ok := item.Find("[data-bangumiid]").First().Attr("data-bangumiid"); ok {
-		return strings.TrimSpace(id)
-	}
-	return ""
+	meta := doc.Find(".yz-banner__meta, .yz-mbanner__meta").First()
+	meta.ChildrenFiltered("span").Each(func(_ int, field *goquery.Selection) {
+		value := strings.Join(strings.Fields(field.Text()), "")
+		if date, ok := strings.CutSuffix(value, "开播"); ok {
+			if start, err := time.Parse("2006年1月2日", date); err == nil {
+				detail.AirStartDate = start.Format(time.DateOnly)
+			}
+		}
+		if strings.HasPrefix(value, "共") && strings.HasSuffix(value, "集") {
+			detail.EpisodeTotalText = strings.TrimSuffix(strings.TrimPrefix(value, "共"), "集")
+		}
+	})
+	return detail
 }
 
-func pickSeasonBangumiName(item, link *goquery.Selection) string {
-	if link != nil && link.Length() > 0 {
-		return cleanText(pickBangumiName(link))
+// PublishGroup links identify the publisher, not the RSS group.
+func sectionGroupID(section *goquery.Selection) string {
+	if key, ok := normalizeRSSKey(section.Find(".yz-gsec__rss").AttrOr("href", "")); ok {
+		return key.SubgroupID
 	}
-	if title, ok := item.Find("[title]").Last().Attr("title"); ok {
-		return cleanText(title)
-	}
-	return cleanText(item.Find(".date-text").Last().Text())
+	return section.AttrOr("data-subtitle-group-id", "")
 }
 
-func isSeasonBangumiWithoutWorks(item *goquery.Selection) bool {
-	if item.Find(".greyout").Length() > 0 {
-		return true
-	}
-	return strings.Contains(cleanText(item.Text()), "此番组下暂无作品")
+func sectionGroups(doc *goquery.Document) []discovery.ReleaseGroupCandidate {
+	groups := make([]discovery.ReleaseGroupCandidate, 0)
+	seen := map[string]bool{}
+	doc.Find(".yz-gsec").Each(func(_ int, section *goquery.Selection) {
+		id := sectionGroupID(section)
+		title := section.Find(".yz-gsec__title").First()
+		if button := title.ChildrenFiltered("button").First(); button.Length() > 0 {
+			title = button
+		}
+		name := cleanText(title.Text())
+		if !numericID.MatchString(id) || seen[id] || name == "" {
+			return
+		}
+		seen[id] = true
+		groups = append(groups, discovery.ReleaseGroupCandidate{MikanSubgroupID: id, Name: name})
+	})
+	return groups
 }
 
-func parseResourceCandidates(doc *goquery.Document) []discovery.ResourceCandidate {
+var releaseGroupPat = regexp.MustCompile(`^[\[【]([^\]】]+)[\]】]`)
+
+// The mobile list duplicates the desktop table. Read each table row once.
+func parseResourceCandidates(tables *goquery.Selection, groupID string) []discovery.ResourceCandidate {
 	resources := make([]discovery.ResourceCandidate, 0)
-	doc.Find("a[href^='magnet:'], [data-clipboard-text^='magnet:']").Each(func(_ int, sel *goquery.Selection) {
-		magnetLink := pickMagnetLink(sel)
-		if magnetLink == "" {
-			return
-		}
-		container := closestResourceContainer(sel)
-		if container == nil || container.Length() == 0 {
-			return
-		}
-		title := pickResourceTitle(container)
+	tables.Find("tbody > tr[data-magnet^='magnet:']").Each(func(_ int, row *goquery.Selection) {
+		title := cleanText(row.Find(".yz-table__name").First().Text())
 		if title == "" {
 			return
 		}
-		resources = append(resources, discovery.ResourceCandidate{
+		resource := discovery.ResourceCandidate{
 			Title:                 title,
-			MikanSubgroupID:       pickResourceSubgroupID(container),
-			MagnetLink:            magnetLink,
-			Size:                  firstMatch(sizePattern, container.Text()),
-			PublishedAt:           parseTimePtr(firstMatch(dateTimePattern, container.Text())),
-			ReleaseGroup:          parseReleaseGroup(title),
+			MikanSubgroupID:       row.AttrOr("data-subtitle-group-id", groupID),
+			MagnetLink:            row.AttrOr("data-magnet", ""),
+			Size:                  cleanText(row.Find(".yz-table__size").Text()),
 			SuggestedDownloadType: discovery.SuggestDownloadType(title),
-		})
+		}
+		if matches := releaseGroupPat.FindStringSubmatch(title); len(matches) > 1 {
+			resource.ReleaseGroup = matches[1]
+		}
+		raw := cleanText(row.Find(".yz-table__time").Text())
+		if published, err := time.ParseInLocation("2006/1/2 15:04", raw, time.Local); err == nil {
+			resource.PublishedAt = &published
+		}
+		resources = append(resources, resource)
 	})
 	return resources
 }
 
-func parseMikanDayOfWeek(sel *goquery.Selection) time.Weekday {
-	if raw, ok := sel.Attr("data-dayofweek"); ok {
-		parsed, err := strconv.Atoi(strings.TrimSpace(raw))
-		if err == nil && parsed >= 0 && parsed <= int(discovery.WeekdayOther) {
-			return time.Weekday(parsed)
-		}
-	}
-	// Only the schedule header describes the day. A title or an adjacent
-	// section can also contain a weekday, and search pages often have none.
-	if weekday, ok := parseWeekday(sel.Find(".row").First().Text()); ok {
-		return weekday
-	}
-	return discovery.WeekdayOther
-}
-
-func parseReleaseGroups(doc *goquery.Document) []discovery.ReleaseGroupCandidate {
-	if groups := parseSubgroupTextReleaseGroups(doc); len(groups) > 0 {
-		return groups
-	}
-
-	seenIDs := map[string]bool{}
-	seenNames := map[string]bool{}
-	groups := make([]discovery.ReleaseGroupCandidate, 0)
-	doc.Find("[data-subgroupid], a[href*='subgroup'], a[href*='PublishGroup']").Each(func(_ int, sel *goquery.Selection) {
-		id := extractSubgroupID(sel)
-		if id == "" || seenIDs[id] {
-			return
-		}
-		container := closestReleaseGroupContainer(sel)
-		name := pickReleaseGroupName(sel, container)
-		nameKey := normalizeReleaseGroupName(name)
-		if nameKey != "" && seenNames[nameKey] {
-			seenIDs[id] = true
-			return
-		}
-		seenIDs[id] = true
-		if nameKey != "" {
-			seenNames[nameKey] = true
-		}
-		groups = append(groups, discovery.ReleaseGroupCandidate{
-			MikanSubgroupID: id,
-			Name:            name,
-		})
-	})
-	return groups
-}
-
-func parseSubgroupTextReleaseGroups(doc *goquery.Document) []discovery.ReleaseGroupCandidate {
-	seenIDs := map[string]bool{}
-	seenNames := map[string]bool{}
-	groups := make([]discovery.ReleaseGroupCandidate, 0)
-	doc.Find(".subgroup-text").Each(func(_ int, sel *goquery.Selection) {
-		id := pickSubgroupTextID(sel)
-		if id == "" || seenIDs[id] {
-			return
-		}
-		name := pickSubgroupTextName(sel)
-		nameKey := normalizeReleaseGroupName(name)
-		if nameKey != "" && seenNames[nameKey] {
-			seenIDs[id] = true
-			return
-		}
-		seenIDs[id] = true
-		if nameKey != "" {
-			seenNames[nameKey] = true
-		}
-		groups = append(groups, discovery.ReleaseGroupCandidate{
-			MikanSubgroupID: id,
-			Name:            name,
-		})
-	})
-	return groups
-}
-
-func pickSubgroupTextID(sel *goquery.Selection) string {
-	if href, ok := sel.Find(".mikan-rss").First().Attr("href"); ok {
-		if matches := subgroupIDPattern.FindStringSubmatch(href); len(matches) > 1 {
-			return strings.TrimSpace(matches[1])
-		}
-	}
-	if id, ok := sel.Attr("id"); ok {
-		return strings.TrimSpace(id)
-	}
-	return ""
-}
-
-func pickSubgroupTextName(sel *goquery.Selection) string {
-	header := sel.Children().First()
-	if header.Length() > 0 {
-		clone := header.Clone()
-		clone.Find(".mikan-rss,.subscribed,.dropdown,a[href*='PublishGroup']").Remove()
-		if text := cleanText(clone.Text()); text != "" {
-			return text
-		}
-	}
-	if text := cleanText(sel.Find(".dropdown span").First().Text()); text != "" {
-		return text
-	}
-	if text := cleanText(sel.Find("a[href*='PublishGroup']").First().Text()); text != "" {
-		return text
-	}
-	return "生肉/不明字幕"
-}
-
-func fillBangumiDetailMeta(detail *discovery.BangumiDetail, text string) {
-	detail.AirStartDate = extractLabelValue(text, "放送开始")
-	detail.EpisodeTotalText = extractLabelValue(text, "总集数")
-}
-
-func parseOverview(doc *goquery.Document) string {
-	if overview := cleanOverviewText(doc.Find(".header2-desc").First()); overview != "" {
-		return overview
-	}
-	if overview := cleanOverviewText(doc.Find(".overview").First()); overview != "" {
-		return overview
-	}
-	var got string
-	doc.Find("h1,h2,h3,section-title,div").EachWithBreak(func(_ int, sel *goquery.Selection) bool {
-		if !strings.Contains(cleanText(sel.Text()), "概况") {
-			return true
-		}
-		got = cleanOverviewText(sel.Next())
-		return got == ""
-	})
-	return got
-}
-
-func cleanOverviewText(sel *goquery.Selection) string {
-	if sel == nil || sel.Length() == 0 {
+func absoluteMikanURL(raw, baseURL string) string {
+	if raw == "" {
 		return ""
 	}
-	clone := sel.Clone()
-	clone.Find("section,.subgroup,.subgroup-item,.resource,.torrent-item,table,ul,ol").Remove()
-	clone.Find("a[href*='PublishGroup'],a[href*='subgroup'],a[href^='magnet:'],[data-clipboard-text^='magnet:']").Remove()
-	if text := cleanText(clone.Find("p").First().Text()); text != "" {
-		return text
+	base, err := url.Parse(baseURL)
+	if err != nil {
+		return ""
 	}
-	return cleanText(clone.Text())
+	resolved, err := base.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return resolved.String()
 }
 
-func pickBangumiName(sel *goquery.Selection) string {
-	if text := cleanText(sel.Text()); text != "" {
-		return text
-	}
-	if alt, ok := sel.Find("img").First().Attr("alt"); ok {
-		return alt
-	}
-	return cleanText(sel.Parent().Text())
+func cleanText(text string) string {
+	return strings.Join(strings.Fields(text), " ")
 }

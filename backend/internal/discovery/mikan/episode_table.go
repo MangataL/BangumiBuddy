@@ -5,9 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/url"
-	"regexp"
 	"strconv"
-	"strings"
 
 	"github.com/PuerkitoBio/goquery"
 
@@ -24,47 +22,9 @@ func (s *Service) GetGroupResources(ctx context.Context, id, groupID string, tak
 	}
 	base := s.currentBaseURL()
 	if take == 0 {
-		// If the full page is already available, keep its rows visible even
-		// on mirrors that don't implement ExpandEpisodeTable.
-		if page, ok := s.cachedPage(base, id); ok && !page.directoryOnly {
-			rows := rowsForGroup(page.detail, groupID)
-			if len(rows) > 0 {
-				return discovery.GroupResources{Resources: rows, NextTake: page.expand[groupID]}, nil
-			}
-		}
 		take = initialTake
 	}
 	return s.episodeTable(ctx, base, id, groupID, take)
-}
-
-var groupPunctuation = regexp.MustCompile(`[\s【】（）·・&＆+\[\]()]+`)
-
-// Older mirrors may omit table group IDs. Use the title credit only for
-// such rows, never to override an explicit ID (including co-releases).
-func rowsForGroup(detail discovery.BangumiDetail, id string) []discovery.ResourceCandidate {
-	normalize := func(name string) string {
-		return strings.ToLower(groupPunctuation.ReplaceAllString(name, ""))
-	}
-	var name string
-	for _, group := range detail.ReleaseGroups {
-		if group.MikanSubgroupID == id {
-			name = normalize(group.Name)
-			break
-		}
-	}
-	rows := []discovery.ResourceCandidate{}
-	for _, row := range detail.Resources {
-		if row.MikanSubgroupID == "" && name != "" {
-			credit := normalize(row.ReleaseGroup)
-			if credit != "" && (strings.Contains(credit, name) || strings.Contains(name, credit)) {
-				row.MikanSubgroupID = id
-			}
-		}
-		if row.MikanSubgroupID == id {
-			rows = append(rows, row)
-		}
-	}
-	return rows
 }
 
 func (s *Service) episodeTable(ctx context.Context, base, id, groupID string, take int) (discovery.GroupResources, error) {
@@ -88,12 +48,11 @@ func (s *Service) episodeTable(ctx context.Context, base, id, groupID string, ta
 			if err != nil {
 				return discovery.GroupResources{}, err
 			}
-			table := doc.Find(".episode-table")
+			table := doc.Find("table.yz-table")
 			if table.Length() != 1 || table.Find("tbody").Length() != 1 {
 				return discovery.GroupResources{}, errors.New("missing Mikan episode table")
 			}
-			table.SetAttr("data-subgroupid", groupID)
-			page := discovery.GroupResources{Resources: parseResourceCandidates(doc)}
+			page := discovery.GroupResources{Resources: parseResourceCandidates(table, groupID)}
 			// Mikan returns an increasing prefix, never a disjoint next page.
 			if table.Find("tbody > tr").Length() == take && take < 5000 {
 				page.NextTake = min(take+50, 5000)
