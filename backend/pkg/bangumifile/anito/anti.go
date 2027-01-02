@@ -11,16 +11,39 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/hashicorp/golang-lru/v2"
 	"github.com/nssteinbrenner/anitogo"
 
 	"github.com/MangataL/BangumiBuddy/pkg/bangumifile"
 	"github.com/MangataL/BangumiBuddy/pkg/utils"
 )
 
-type parser struct{}
+const (
+	nameCacheSize      = 512
+	maxCachedNameBytes = 1024
+)
+
+// 只保留与订阅规则无关的原始信息。episodeNumbers 只读，偏移作用于每次新生成的 []int。
+type parsedName struct {
+	normalized        string
+	episodeNumbers    []string
+	animeTitle        string
+	releaseGroup      string
+	season            int
+	hasExplicitSeason bool
+	ambiguous         bool
+}
+
+type parser struct {
+	names *lru.Cache[string, parsedName]
+}
 
 func NewParser() bangumifile.Parser {
-	return &parser{}
+	names, err := lru.New[string, parsedName](nameCacheSize)
+	if err != nil {
+		panic(err)
+	}
+	return &parser{names: names}
 }
 
 func parseSeasonMeta(anitogoMeta *anitogo.Elements) (season int, hasExplicit bool, ambiguous bool) {
@@ -35,12 +58,8 @@ func parseSeasonMeta(anitogoMeta *anitogo.Elements) (season int, hasExplicit boo
 	return season, hasExplicit, len(anitogoMeta.AnimeSeason) > 1
 }
 
-func (p *parser) mergeLocationWithMeta(
-	episodes []int,
-	anitogoMeta *anitogo.Elements,
-	normalized string,
-) ([]int, bool) {
-	metaEpisodes, metaAmbiguous, metaErr := p.parseEpisodesFromAnitogoMeta(anitogoMeta, normalized)
+func (name parsedName) mergeLocationWithMeta(episodes []int) ([]int, bool) {
+	metaEpisodes, metaAmbiguous, metaErr := name.defaultEpisodes()
 	if metaErr != nil || (!metaAmbiguous && len(metaEpisodes) <= 1) {
 		return episodes, false
 	}
@@ -50,32 +69,28 @@ func (p *parser) mergeLocationWithMeta(
 	return episodes, true
 }
 
-func (p *parser) resolveEpisodes(
-	fileName, normalized string,
-	anitogoMeta *anitogo.Elements,
-	location string,
-) ([]int, bool, error) {
+func (p *parser) resolveEpisodes(fileName string, name parsedName, location string) ([]int, bool, error) {
 	if location == "" {
-		return p.parseEpisodesFromAnitogoMeta(anitogoMeta, normalized)
+		return name.defaultEpisodes()
 	}
 	episodes, ambiguous, err := p.parseEpisodesWithLocation(fileName, location)
 	if err == nil && !ambiguous && len(episodes) == 1 {
-		episodes, ambiguous = p.mergeLocationWithMeta(episodes, anitogoMeta, normalized)
+		episodes, ambiguous = name.mergeLocationWithMeta(episodes)
 	}
 	return episodes, ambiguous, err
 }
 
 func applyEpisodeOffset(episodes []int, offset int) (episode int, ambiguous bool) {
+	if len(episodes) == 0 {
+		return offset, false // 宽松模式允许无法识别集数的文件名。
+	}
 	for i := range episodes {
 		episodes[i] += offset
 		if len(episodes) > 1 && episodes[i] <= 0 {
 			ambiguous = true
 		}
 	}
-	if len(episodes) > 0 {
-		episode = episodes[0]
-	}
-	return episode, ambiguous
+	return episodes[0], ambiguous
 }
 
 func firstNonEmpty(primary, fallback string) string {
@@ -85,47 +100,74 @@ func firstNonEmpty(primary, fallback string) string {
 	return fallback
 }
 
+func parseName(fileName string) (parsedName, string) {
+	raw, normalized, fractional := parserNames(fileName)
+	meta := anitogo.Parse(normalized, anitogo.DefaultOptions)
+	season, explicit, ambiguous := parseSeasonMeta(meta)
+	return parsedName{
+		normalized:        normalized,
+		episodeNumbers:    meta.EpisodeNumber,
+		animeTitle:        meta.AnimeTitle,
+		releaseGroup:      meta.ReleaseGroup,
+		season:            season,
+		hasExplicitSeason: explicit,
+		ambiguous:         ambiguous || fractional,
+	}, raw
+}
+
 func (p *parser) Parse(ctx context.Context, fileName string, opts ...bangumifile.ParserOption) (bangumifile.BangumiFile, error) {
 	options := &bangumifile.ParseOptions{}
 	for _, opt := range opts {
 		opt(options)
 	}
+	cacheable := len(fileName) <= maxCachedNameBytes
 	if !options.PreserveOriginName {
 		fileName = filepath.Base(fileName)
 	}
 
-	raw, normalized, fractionalChineseCounter := parserNames(fileName)
-	anitogoMeta := anitogo.Parse(normalized, anitogo.DefaultOptions)
+	var name parsedName
+	var hit bool
+	if cacheable {
+		name, hit = p.names.Get(fileName)
+		if !hit {
+			// 文件名可能是整份种子清单的子串，避免缓存持有原始大字符串。
+			fileName = strings.Clone(fileName)
+		}
+	}
+	var raw string
+	if !hit {
+		name, raw = parseName(fileName)
+	}
 
-	season, hasExplicitSeason, seasonAmbiguous := parseSeasonMeta(anitogoMeta)
-	episodes, ambiguous, err := p.resolveEpisodes(fileName, normalized, anitogoMeta, options.EpisodeLocation)
-
-	var episode int
-	if err == nil {
-		var offsetAmbiguous bool
-		episode, offsetAmbiguous = applyEpisodeOffset(episodes, options.EpisodeOffset)
-		ambiguous = ambiguous || offsetAmbiguous
-	} else if !options.IgnoreValidateEpisode {
+	episodes, ambiguous, err := p.resolveEpisodes(fileName, name, options.EpisodeLocation)
+	if err != nil && !options.IgnoreValidateEpisode {
 		return bangumifile.BangumiFile{}, err
-	} else {
-		episode += options.EpisodeOffset
 	}
-	ambiguous = ambiguous || seasonAmbiguous || fractionalChineseCounter
+	if !hit {
+		// 全角字符或连集展开可能改变标题、字幕组。仅在成功或宽松返回时补读原文。
+		if raw != name.normalized {
+			original := anitogo.Parse(raw, anitogo.DefaultOptions)
+			name.animeTitle = firstNonEmpty(original.AnimeTitle, name.animeTitle)
+			name.releaseGroup = firstNonEmpty(original.ReleaseGroup, name.releaseGroup)
+		}
+		if cacheable && err == nil {
+			p.names.Add(fileName, name)
+		}
+	}
+	return name.result(episodes, ambiguous, options.EpisodeOffset), nil
+}
 
-	// 全角字符或连集展开可能改变标题、字幕组。两种输入相同时只解析一次。
-	rawMeta := anitogoMeta
-	if raw != normalized {
-		rawMeta = anitogo.Parse(raw, anitogo.DefaultOptions)
-	}
+func (name parsedName) result(episodes []int, ambiguous bool, offset int) bangumifile.BangumiFile {
+	episode, offsetAmbiguous := applyEpisodeOffset(episodes, offset)
 	return bangumifile.BangumiFile{
-		Season:            season,
-		HasExplicitSeason: hasExplicitSeason,
+		Season:            name.season,
+		HasExplicitSeason: name.hasExplicitSeason,
 		Episode:           episode,
 		Episodes:          episodes,
-		AmbiguousEpisodes: ambiguous,
-		AnimeTitle:        firstNonEmpty(rawMeta.AnimeTitle, anitogoMeta.AnimeTitle),
-		ReleaseGroup:      firstNonEmpty(rawMeta.ReleaseGroup, anitogoMeta.ReleaseGroup),
-	}, nil
+		AmbiguousEpisodes: ambiguous || offsetAmbiguous || name.ambiguous,
+		AnimeTitle:        name.animeTitle,
+		ReleaseGroup:      name.releaseGroup,
+	}
 }
 
 var (
@@ -463,14 +505,14 @@ func allMetaEpisodesIn(rawEpisodes []string, episodes []int) bool {
 	return true
 }
 
-func parseMultiHuaEpisodes(anitogoMeta *anitogo.Elements, normalized string, huaMatches [][]int) ([]int, bool, error) {
-	episodes, ambiguous := collectHuaEpisodes(normalized, huaMatches)
+func (name parsedName) parseMultiHuaEpisodes(huaMatches [][]int) ([]int, bool, error) {
+	episodes, ambiguous := collectHuaEpisodes(name.normalized, huaMatches)
 	if len(episodes) == 0 {
 		return nil, true, errors.New("不是有效的集数信息")
 	}
 	if !ambiguous && (!isConsecutiveEpisodes(episodes) ||
-		!allMetaEpisodesIn(anitogoMeta.EpisodeNumber, episodes) ||
-		hasUnrecordedJoinedEpisode(normalized, episodes)) {
+		!allMetaEpisodesIn(name.episodeNumbers, episodes) ||
+		hasUnrecordedJoinedEpisode(name.normalized, episodes)) {
 		ambiguous = true
 	}
 	return episodes, ambiguous, nil
@@ -509,18 +551,19 @@ func parseMultiAnitogoEpisodes(rawEpisodes []string, normalized string) ([]int, 
 	return episodes, ambiguous, nil
 }
 
-func (p *parser) parseEpisodesFromAnitogoMeta(anitogoMeta *anitogo.Elements, normalized string) ([]int, bool, error) {
-	huaMatches := reNormalizedHua.FindAllStringSubmatchIndex(normalized, -1)
+func (name parsedName) defaultEpisodes() ([]int, bool, error) {
+	huaMatches := reNormalizedHua.FindAllStringSubmatchIndex(name.normalized, -1)
 	if len(huaMatches) >= 2 {
-		return parseMultiHuaEpisodes(anitogoMeta, normalized, huaMatches)
+		return name.parseMultiHuaEpisodes(huaMatches)
 	}
-	if len(anitogoMeta.EpisodeNumber) == 0 {
+	switch len(name.episodeNumbers) {
+	case 0:
 		return nil, false, errors.New("无法识别集数信息")
+	case 1:
+		return parseSingleAnitogoEpisode(name.episodeNumbers[0], name.normalized, huaMatches)
+	default:
+		return parseMultiAnitogoEpisodes(name.episodeNumbers, name.normalized)
 	}
-	if len(anitogoMeta.EpisodeNumber) == 1 {
-		return parseSingleAnitogoEpisode(anitogoMeta.EpisodeNumber[0], normalized, huaMatches)
-	}
-	return parseMultiAnitogoEpisodes(anitogoMeta.EpisodeNumber, normalized)
 }
 
 func parseEpisodeToken(token string) (int, error) {
