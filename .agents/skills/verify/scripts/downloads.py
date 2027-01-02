@@ -147,6 +147,42 @@ def check_lists(session, server):
     checked(len(server.calls) == count and not server.added, "已处理项被重复提交")
 
 
+def check_repeated_reads(session, server, db):
+    """同一进程反复读取相同文件名，后续请求必须使用最新规则和下载状态。"""
+    def check_season(episode, duplicate):
+        row, = session.api("GET", "/bangumis/old/torrents")
+        checked(row.get("episode") == episode, "重复读取文件时未应用最新集数规则")
+        overview = session.api("GET", "/bangumis/current/episodes")
+        checked(overview["duplicateEpisodeCount"] == int(duplicate), "总览仍在使用旧的重复集数")
+
+    check_season(1, True)
+    for offset, location, expected in [(1, "- {ep}", 2), (0, "第{ep}话", None), (0, "", 1)]:
+        session.api("PUT", "/bangumis/old", {
+            "active": False, "episodeOffset": offset, "episodeLocation": location, "priority": 2,
+            "episodeTotalNum": 12, "includeRegs": ["Verify"], "excludeRegs": ["Excluded"],
+        })
+        check_season(expected, expected == 1)
+
+    # 可清理取决于已转移的源文件是否仍在使用，与当前集数规则无关。
+    checked(set(session.api("GET", "/bangumis/cleanable")) == {"old", "current"}, "可清理标记丢失")
+    with db:
+        record = db.execute(
+            """INSERT INTO file_transferred(origin_file,new_file,new_file_id,subscription_id,bangumi_name,season)
+               VALUES('/dl/[old] Repeat - 01.mkv','/library/02.mkv','重复测试/1/2','old','重复测试',1)"""
+        )
+    checked(session.api("GET", "/bangumis/cleanable") == [], "已重新入库的源文件仍被标记为可清理")
+    with db:
+        db.execute("DELETE FROM file_transferred WHERE rowid=?", (record.lastrowid,))
+    checked(set(session.api("GET", "/bangumis/cleanable")) == {"old", "current"}, "移除入库记录后未恢复可清理标记")
+
+    task = server.torrents[torrent_hash(3)]
+    task.update(progress=0.9, dlspeed=8192)
+    rows = session.api("GET", "/bangumis/live/torrents")
+    third = next(row for row in rows if row["hash"] == torrent_hash(3))
+    checked(third["episode"] == 3 and third["progress"] == 0.9 and third["downloadSpeed"] == 8192,
+            "重复读取文件时下载进度或速度未刷新")
+
+
 def check_ready_magnet(session, server, db):
     names = [video(i) for i in range(1, 101)]
     db.execute("UPDATE torrents SET status='downloaded', file_names=? WHERE task_id='task-110'",
@@ -320,6 +356,8 @@ if __name__ == "__main__":
     with ExitStack() as stack:
         session, server, db = instance(stack, proof)
         check_lists(session, server)
+        check_repeated_reads(session, server, db)
+        print("PASS 重复读取同季文件、偏移与定位规则、跨组总览、实时可清理状态和下载进度", flush=True)
         check_file_ownership(session, db)
         check_ready_magnet(session, server, db)
         check_failed_downloads(session, server)
