@@ -707,6 +707,141 @@ test("切组后首次读取失败时，不会留下原组文件或操作按钮",
   await expect(page.locator("button:has(.lucide-circle-arrow-right)")).toHaveCount(0);
 });
 
+async function removeFromOverview(page: Page, releaseGroup: string) {
+  await page.getByRole("button", { name: `删除 ${releaseGroup} 订阅` }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "确认删除" }).click();
+  await expect(page.getByRole("button", { name: /剧集管理/ })).toHaveCount(0);
+}
+
+for (const action of ["保存配置", "转移"]) {
+  test(`删至单组后${action}只刷新同季摘要，不再读取完整剧集`, async ({ page }) => {
+    await subscriptions(page, true);
+    const [removed, kept] = action === "保存配置" ? [group, disabled] : [disabled, group];
+    let single = false;
+    let changed = false;
+    const overviews: string[] = [];
+    const summaries: string[] = [];
+    const remaining = () => ({ ...show, releaseGroups: [{ ...kept, lastAirEpisode: changed ? 4 : 3 }] });
+    await page.route("**/bangumis/*/episodes*", route => {
+      overviews.push(new URL(route.request().url()).pathname);
+      if (!single) return route.fallback();
+      return route.fulfill({ json: { ...remaining(), duplicateEpisodeCount: 0, episodes: [] } });
+    });
+    await page.route(`**/bangumis/${removed.subscriptionID}?*`, route => {
+      single = route.request().method() === "DELETE";
+      return route.fulfill({ json: {} });
+    });
+    await page.route("**/bangumis/base*", route => {
+      if (!single) return route.fallback();
+      const params = new URL(route.request().url()).searchParams;
+      if (params.get("summary") === "true" && !params.has("active")) {
+        summaries.push(`${params.get("name")}/${params.get("season")}`);
+      }
+      return route.fulfill({ json: [remaining()] });
+    });
+    await page.route("**/bangumis/live/torrents*", route => route.fulfill({ json: [readyFile] }));
+    const write = action === "保存配置" ? "**/bangumis/old" : "**/torrents/live-hash/transfer";
+    await page.route(write, route => {
+      if (route.request().method() === "GET") return route.fallback();
+      changed = true;
+      return route.fulfill({ json: {} });
+    });
+
+    await page.goto("/");
+    await page.getByRole("heading", { name: show.bangumiName }).click();
+    await page.getByRole("button", { name: /剧集管理/ }).click();
+    await removeFromOverview(page, removed.releaseGroup);
+    if (action === "保存配置") {
+      await page.getByRole("button", { name: "保存配置" }).click();
+    } else {
+      await page.getByRole("tab", { name: "文件管理" }).click();
+      await page.locator("button:has(.lucide-circle-arrow-right)").click();
+    }
+    await expect(page.getByRole("button", { name: `${kept.releaseGroup} (4/12)` })).toBeVisible();
+    expect(overviews).toEqual(["/apis/v1/bangumis/live/episodes"]);
+    expect(summaries).toEqual(["下载测试/1", "下载测试/1"]);
+
+    if (action === "保存配置") {
+      // 在其他页面重新添加字幕组，下一次保存应恢复完整总览，使用仍选中的订阅。
+      single = false;
+      await page.getByRole("button", { name: "保存配置" }).click();
+      await expect(page.getByLabel("存在重复单集")).toBeVisible();
+      expect(overviews.at(-1)).toBe("/apis/v1/bangumis/old/episodes");
+    }
+  });
+}
+
+for (const source of ["总览已记录", "修改定位后才识别"]) {
+  test(`删至单组后首次读到后台转移的文件（${source}），只补读一次摘要`, async ({ page }) => {
+    await subscriptions(page, true);
+    const correctLocation = source === "修改定位后才识别";
+    const fourth = { ...readyFile, name: "Sample - 04.mkv", episode: 4 };
+    let deleted = false;
+    let transferred = false;
+    let overviews = 0;
+    const summaries: URLSearchParams[] = [];
+    await page.route("**/bangumis/*/episodes*", route => {
+      overviews++;
+      if (correctLocation) return route.fallback(); // 旧定位下没有第四集的哈希。
+      return route.fulfill({ json: {
+        ...show, releaseGroups: [group, disabled], duplicateEpisodeCount: 0,
+        episodes: [{ episode: 4, season: 1, duplicated: false, files: [{
+          ...group, torrentName: fourth.name, torrentHash: fourth.hash, fileName: fourth.name,
+          torrentStatus: "downloaded", effectiveStatus: "downloaded",
+        }] }],
+      } });
+    });
+    await page.route("**/bangumis/old?*", route => {
+      deleted = true;
+      return route.fulfill({ json: {} });
+    });
+    await page.route("**/bangumis/base*", route => {
+      if (!deleted) return route.fallback();
+      if (transferred) summaries.push(new URL(route.request().url()).searchParams);
+      const kept = { ...group, lastAirEpisode: transferred ? 4 : 3 };
+      return route.fulfill({ json: [{ ...show, releaseGroups: [kept] }] });
+    });
+    await page.route("**/bangumis/live/torrents*", route => route.fulfill({
+      json: [{ ...fourth, status: "transferred" }],
+    }));
+    if (correctLocation) {
+      await page.route("**/bangumis/live", route => route.fulfill({
+        json: { ...groupDetail, episodeLocation: "第{ep}话" },
+      }));
+    }
+    await page.goto("/");
+    await page.getByRole("heading", { name: show.bangumiName }).click();
+    await page.getByRole("button", { name: /剧集管理/ }).click();
+    if (!correctLocation) await expect(page.getByLabel("当前组 S01E04 已下载")).toBeVisible();
+    await removeFromOverview(page, "旧组");
+    if (correctLocation) {
+      const location = page.getByLabel("集数定位", { exact: true });
+      await expect(location).toHaveValue("第{ep}话");
+      await location.fill("- {ep}");
+      const update = page.waitForRequest(req => req.method() === "PUT" && req.url().endsWith("/bangumis/live"));
+      const saved = page.waitForResponse("**/bangumis/base*");
+      await page.getByRole("button", { name: "保存配置" }).click();
+      expect((await update).postDataJSON().episodeLocation).toBe("- {ep}");
+      await saved;
+      await page.route("**/bangumis/live/torrents*", route =>
+        route.fulfill({ status: 503, json: { error: "首次读取失败" } }), { times: 1 });
+    }
+    await expect(page.getByRole("button", { name: "当前组 (3/12)" })).toBeVisible();
+    transferred = true;
+    const files = page.getByRole("tab", { name: "文件管理" });
+    await files.click();
+    if (correctLocation) await page.getByRole("button", { name: "重新获取" }).click();
+    await expect(page.getByRole("button", { name: "当前组 (4/12)" })).toBeVisible();
+    await page.getByRole("tab", { name: "配置信息" }).click();
+    await files.click();
+    await expect(page.getByText(fourth.name, { exact: true })).toBeVisible();
+    expect(overviews).toBe(1);
+    expect(summaries.map(params => Object.fromEntries(params))).toEqual([
+      { name: show.bangumiName, season: "1", summary: "true" },
+    ]);
+  });
+}
+
 for (const [tab, endpoint] of [["文件管理", "torrents"], ["订阅预览", "rss_match"]]) {
   test(`${tab}未返回就进入剧集管理，删除确认框能退出且只提交一次`, async ({ page }) => {
     await subscriptions(page, true);

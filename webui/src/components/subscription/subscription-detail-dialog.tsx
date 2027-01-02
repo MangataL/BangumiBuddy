@@ -172,6 +172,7 @@ export function SubscriptionDetailDialog({
   } | null>(null);
   const [curReleaseGroups, setCurReleaseGroups] =
     useState(bangumi.releaseGroups);
+  const hasMultipleGroups = useRef(curReleaseGroups.length > 1);
   const [fileList, setFileList] = useState<{ subscriptionID: string; rows: Torrent[] } | null>(null);
   const torrents = fileList?.subscriptionID === subscriptionID ? fileList.rows : [];
   const [detailHash, setDetailHash] = useState<string | null>(null);
@@ -182,6 +183,7 @@ export function SubscriptionDetailDialog({
   const overviewFailed = useRef(false);
   const overviewPending = useRef(new Map<string, Set<string>>());
   const pendingHashes = useRef(new Map<string, Set<string>>());
+  const checkProgressOnFirstRead = useRef<string | null>(null);
   const currentView = useRef<DetailView | null>(null);
   const torrentRequestRef = useRef<AbortController | null>(null);
   const torrentLoadErrorRef = useRef<string | null>(null);
@@ -229,6 +231,26 @@ export function SubscriptionDetailDialog({
     </TooltipProvider>
   );
 
+  // 写操作可能在删组后才返回。同步更新判断依据，避免组数变化重启首次请求、查到已删的订阅。
+  const updateReleaseGroups = useCallback((groups: ReleaseGroupSubscription[]) => {
+    // 删至单组后不再取总览。旧总览也可能缺少修改集数定位后才识别出的文件。
+    if (groups.length > 1) {
+      checkProgressOnFirstRead.current = null;
+    } else if (hasMultipleGroups.current && groups.length === 1) {
+      const id = groups[0].subscriptionID;
+      checkProgressOnFirstRead.current = pendingHashes.current.has(id) ? null : id;
+    }
+    hasMultipleGroups.current = groups.length > 1;
+    setCurReleaseGroups(groups);
+  }, []);
+
+  const clearOverview = useCallback(() => {
+    overviewFailed.current = false;
+    overviewPending.current.clear();
+    setEpisodesData(null);
+    setViewMode("group");
+  }, []);
+
   const fetchEpisodesOverview = useCallback(async (targetSubID: string) => {
     if (!targetSubID) return;
     overviewRequest.current?.abort();
@@ -238,18 +260,15 @@ export function SubscriptionDetailDialog({
     try {
       setEpisodesLoading(true);
       // 首页可能过滤了停用组。先用同季的完整组列表确认是否需要计算单集总览。
-      if (bangumi.releaseGroups.length < 2) {
+      if (!hasMultipleGroups.current) {
         const cards = await subscriptionAPI.listBangumisBase(
           { name: bangumi.bangumiName, season: bangumi.season }, signal
         ).catch(() => []); // 摘要不可用时通过剧集接口取完整分组。
         if (signal.aborted) return;
         const groups = cards.find((card) => card.season === bangumi.season)?.releaseGroups;
         if (groups?.length === 1) {
-          overviewFailed.current = false;
-          overviewPending.current.clear();
-          setCurReleaseGroups(groups);
-          setEpisodesData(null);
-          setViewMode("group");
+          updateReleaseGroups(groups);
+          clearOverview();
           return;
         }
       }
@@ -258,7 +277,7 @@ export function SubscriptionDetailDialog({
       overviewFailed.current = false;
       overviewPending.current = pendingInOverview(data);
       setEpisodesData(data);
-      if (data.releaseGroups.length > 0) setCurReleaseGroups(data.releaseGroups);
+      if (data.releaseGroups.length > 0) updateReleaseGroups(data.releaseGroups);
       if (data.releaseGroups.length < 2) setViewMode("group");
     } catch (error) {
       if (!signal.aborted) {
@@ -268,7 +287,7 @@ export function SubscriptionDetailDialog({
     } finally {
       if (!signal.aborted) setEpisodesLoading(false);
     }
-  }, [bangumi.bangumiName, bangumi.season, bangumi.releaseGroups.length]);
+  }, [bangumi.bangumiName, bangumi.season, updateReleaseGroups, clearOverview]);
 
   useEffect(() => {
     fetchEpisodesOverview(selectedSubscriptionID);
@@ -290,8 +309,10 @@ export function SubscriptionDetailDialog({
       torrentLoadErrorRef.current = null;
       // 首次成功读取后以文件快照为准，迟到的总览不能重新加入已消费的变化。
       const pending = pendingHashes.current.get(subscriptionID) ?? overviewPending.current.get(subscriptionID);
+      const checkProgress = checkProgressOnFirstRead.current === subscriptionID;
+      if (checkProgress) checkProgressOnFirstRead.current = null;
       const transferred = torrentList.some((torrent) =>
-        torrent.status === TorrentStatusSet.Transferred && pending?.has(torrent.hash)
+        torrent.status === TorrentStatusSet.Transferred && (checkProgress || pending?.has(torrent.hash))
       );
       pendingHashes.current.set(subscriptionID, new Set(
         torrentList.filter((t) => t.status !== TorrentStatusSet.Transferred).map((t) => t.hash)
@@ -653,7 +674,7 @@ export function SubscriptionDetailDialog({
       }
 
       const remainingGroups = bangumiBases[0].releaseGroups;
-      setCurReleaseGroups(remainingGroups);
+      updateReleaseGroups(remainingGroups);
 
       let nextSubID = subscriptionID;
       if (targetID === subscriptionID) {
@@ -667,8 +688,7 @@ export function SubscriptionDetailDialog({
       if (remainingGroups.length < 2) {
         overviewRequest.current?.abort();
         setEpisodesLoading(false);
-        setEpisodesData(null);
-        setViewMode("group");
+        clearOverview();
       } else {
         await fetchEpisodesOverview(nextSubID);
       }
