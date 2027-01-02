@@ -53,7 +53,7 @@ func (s *Service) page(ctx context.Context, base, id string, preview bool) (bang
 
 // Mikan lists every group, its RSS anchor and its last update in the sidebar
 // before the large episode tables. Stop at the first table section only if
-// the directory is valid. Older mirrors can still use the complete page.
+// the directory is valid. Otherwise read the individual group sections.
 func readBangumiPage(body io.Reader, base, id string, preview bool) (bangumiPage, error) {
 	if preview {
 		var prefix bytes.Buffer
@@ -70,7 +70,7 @@ func readBangumiPage(body io.Reader, base, id string, preview bool) (bangumiPage
 				continue
 			}
 			token := tokens.Token()
-			if token.Data != "div" || !beginsResources(token) {
+			if !beginsResources(token) {
 				continue
 			}
 			end := prefix.Len() - len(tokens.Buffered()) - len(tokens.Raw())
@@ -79,7 +79,7 @@ func readBangumiPage(body io.Reader, base, id string, preview bool) (bangumiPage
 				return bangumiPage{}, err
 			}
 			if groups := directoryGroups(doc); len(groups) > 0 {
-				detail := detailFromDocument(doc, id, base)
+				detail := summaryFromDocument(doc, id, base)
 				detail.ReleaseGroups = groups
 				return bangumiPage{detail: detail, directoryOnly: true}, nil
 			}
@@ -87,23 +87,37 @@ func readBangumiPage(body io.Reader, base, id string, preview bool) (bangumiPage
 		}
 		body = io.MultiReader(&prefix, body)
 	}
+	return readFullBangumiPage(body, base, id)
+}
+
+func readFullBangumiPage(body io.Reader, base, id string) (bangumiPage, error) {
 	doc, err := goquery.NewDocumentFromReader(body)
 	if err != nil {
 		return bangumiPage{}, err
 	}
-	detail := detailFromDocument(doc, id, base)
+	detail := summaryFromDocument(doc, id, base)
+	detail.ReleaseGroups = directoryGroups(doc)
+	if len(detail.ReleaseGroups) == 0 {
+		detail.ReleaseGroups = sectionGroups(doc)
+	}
 	if detail.Name == "" && len(detail.ReleaseGroups) == 0 {
 		return bangumiPage{}, errors.New("missing anime and group directory")
 	}
+	detail.Resources = []discovery.ResourceCandidate{}
 	expand := make(map[string]int)
-	links := doc.Find(".js-expand-episode")
-	for i := range links.Length() {
-		link := links.Eq(i)
-		original := link.PrevAllFiltered(".episode-table").First()
-		group := link.AttrOr("data-subtitlegroupid", "")
+	sections := doc.Find(".yz-gsec")
+	for i := range sections.Length() {
+		section := sections.Eq(i)
+		group := sectionGroupID(section)
+		table := section.Find("table.yz-table")
+		detail.Resources = append(detail.Resources, parseResourceCandidates(table, group)...)
+		link := section.Find(".js-more-episodes")
+		if link.Length() == 0 {
+			continue
+		}
 		take, err := strconv.Atoi(link.AttrOr("data-take", ""))
 		if err != nil || take <= 0 || !numericID.MatchString(group) ||
-			original.Length() != 1 || pickResourceSubgroupID(original) != group {
+			table.Length() != 1 || section.AttrOr("data-subtitle-group-id", "") != group {
 			return bangumiPage{}, errors.New("invalid Mikan episode table link")
 		}
 		expand[group] = take
@@ -112,24 +126,25 @@ func readBangumiPage(body io.Reader, base, id string, preview bool) (bangumiPage
 }
 
 func beginsResources(token html.Token) bool {
+	if token.Data != "section" {
+		return false
+	}
 	for _, attr := range token.Attr {
 		if attr.Key == "class" {
-			classes := strings.Fields(attr.Val)
-			return slices.Contains(classes, "subgroup-text") || slices.Contains(classes, "episode-table")
+			return slices.Contains(strings.Fields(attr.Val), "yz-gsec")
 		}
 	}
 	return false
 }
 
 func directoryGroups(doc *goquery.Document) []discovery.ReleaseGroupCandidate {
-	items := doc.Find(".leftbar-item")
+	items := doc.Find(".yz-gnav__item")
 	groups := make([]discovery.ReleaseGroupCandidate, 0, items.Length())
 	seen := make(map[string]bool)
 	for i := range items.Length() {
 		item := items.Eq(i)
-		link := item.Find(".subgroup-name").First()
-		anchor, ok := strings.CutPrefix(link.AttrOr("data-anchor", ""), "#")
-		name := cleanText(link.Text())
+		anchor, ok := strings.CutPrefix(item.AttrOr("href", ""), "#")
+		name := cleanText(item.Find("span").First().Text())
 		if !ok || !numericID.MatchString(anchor) || name == "" {
 			return nil
 		}
@@ -138,12 +153,20 @@ func directoryGroups(doc *goquery.Document) []discovery.ReleaseGroupCandidate {
 		}
 		seen[anchor] = true
 		group := discovery.ReleaseGroupCandidate{MikanSubgroupID: anchor, Name: name}
-		if date := parseTimePtr(cleanText(item.Find(".date").Text())); date != nil {
-			group.UpdatedAt = date.Format(time.DateOnly)
-		}
+		group.UpdatedAt = groupUpdateDate(item.Find("time").First())
 		groups = append(groups, group)
 	}
 	return groups
+}
+
+func groupUpdateDate(stamp *goquery.Selection) string {
+	// Mikan omits the year from the visible text for current-year dates.
+	for _, raw := range []string{stamp.AttrOr("title", ""), stamp.Text()} {
+		if date, err := time.Parse("2006/1/2", strings.TrimSpace(raw)); err == nil {
+			return date.Format(time.DateOnly)
+		}
+	}
+	return ""
 }
 
 func (s *Service) GetBangumiPreview(ctx context.Context, id string) (discovery.BangumiDetail, error) {

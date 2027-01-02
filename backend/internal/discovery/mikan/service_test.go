@@ -80,19 +80,11 @@ func TestListBangumisDoesNotFetchDetails(t *testing.T) {
 		&staticSubscriptionLister{},
 		routeHTTPClientProvider{responses: map[string]string{
 			"/Home/BangumiCoverFlowByDayOfWeek": `
-				<html><body>
-					<div class="sk-bangumi" data-dayofweek="1">
-						<ul>
-							<li>
-								<div class="num-node text-center">2</div>
-								<div class="an-info">
-									<div class="date-text">2026/07/07 更新</div>
-									<a href="/Home/Bangumi/999" class="an-text">欺诈游戏</a>
-								</div>
-							</li>
-						</ul>
-					</div>
-				</body></html>`,
+				<section class="yz-dow" data-dayofweek="1">
+					<li class="yz-card" data-bangumi-id="999">
+						<a class="yz-card__title" href="/Home/Bangumi/999">欺诈游戏</a>
+					</li>
+				</section>`,
 		}, requests: requests},
 	)
 
@@ -115,13 +107,13 @@ func TestSearchPaginatesBangumisAndResources(t *testing.T) {
 			responses: map[string]string{
 				"/Home/Search": `
 					<html><body>
-						<a href="/Home/Bangumi/1">番剧一</a>
-						<a href="/Home/Bangumi/2">番剧二</a>
-						<a href="/Home/Bangumi/3">番剧三</a>
-						<table>
-							<tr><td><a href="/Home/Episode/1">[组一] 资源一</a></td><td><button data-clipboard-text="magnet:?xt=urn:btih:1">复制</button></td></tr>
-							<tr><td><a href="/Home/Episode/2">[组二] 资源二</a></td><td><button data-clipboard-text="magnet:?xt=urn:btih:2">复制</button></td></tr>
-							<tr><td><a href="/Home/Episode/3">[组三] 资源三</a></td><td><button data-clipboard-text="magnet:?xt=urn:btih:3">复制</button></td></tr>
+						<li class="yz-card" data-bangumi-id="1"><a class="yz-card__title" href="/Home/Bangumi/1">番剧一</a></li>
+						<li class="yz-card" data-bangumi-id="2"><a class="yz-card__title" href="/Home/Bangumi/2">番剧二</a></li>
+						<li class="yz-card" data-bangumi-id="3"><a class="yz-card__title" href="/Home/Bangumi/3">番剧三</a></li>
+						<table class="yz-table">
+							<tr data-magnet="magnet:?xt=urn:btih:1"><td><a class="yz-table__name">[组一] 资源一</a></td></tr>
+							<tr data-magnet="magnet:?xt=urn:btih:2"><td><a class="yz-table__name">[组二] 资源二</a></td></tr>
+							<tr data-magnet="magnet:?xt=urn:btih:3"><td><a class="yz-table__name">[组三] 资源三</a></td></tr>
 						</table>
 					</body></html>`,
 			},
@@ -158,13 +150,13 @@ func TestSearchOnlyUsesCachedDetailsAndSharesPages(t *testing.T) {
 		&staticSubscriptionLister{},
 		routeHTTPClientProvider{
 			responses: map[string]string{
-				"/Home/Search": `<a href="/Home/Bangumi/681">哆啦A梦</a>`,
+				"/Home/Search": `<li class="yz-card" data-bangumi-id="681"><a class="yz-card__title" href="/Home/Bangumi/681">哆啦A梦</a></li>`,
 				"/Home/Bangumi/681": `
 					<html><body>
-						<section class="bangumi-info">
-							<div class="bangumi-poster" style="background-image: url('/images/doraemon.jpg');"></div>
-							<h1>哆啦A梦</h1>
-							<p>放送开始：4/15/2005</p>
+						<section class="yz-banner">
+							<img class="yz-banner__poster" src="/images/doraemon.jpg">
+							<h1 class="yz-t-title">哆啦A梦</h1>
+							<div class="yz-banner__meta"><span>2005 年 4 月 15 日开播</span></div>
 						</section>
 					</body></html>`,
 			},
@@ -186,7 +178,7 @@ func TestSearchOnlyUsesCachedDetailsAndSharesPages(t *testing.T) {
 	got, err = service.Search(t.Context(), discovery.SearchReq{Query: " 哆啦A梦 ", Page: 2})
 	require.NoError(t, err)
 	assert.Equal(t, 1, requests["/Home/Search"])
-	assert.Equal(t, "4/15/2005", got.Bangumis[0].AirStartDate)
+	assert.Equal(t, "2005-04-15", got.Bangumis[0].AirStartDate)
 	assert.Equal(t, "https://mikanani.me/images/doraemon.jpg", got.Bangumis[0].PosterURL)
 	assert.Equal(t, 1, requests["/Home/Bangumi/681"])
 }
@@ -372,12 +364,11 @@ func TestGetBangumiDetailDeduplicatesConcurrentRequests(t *testing.T) {
 
 func TestGetBangumiDetailLoadsAllReleaseGroupResources(t *testing.T) {
 	row := func(group, episode int) string {
-		return fmt.Sprintf(`<tr><td><a href="/Home/Episode/%d-%d">第 %d 集</a></td>
-			<td><button data-clipboard-text="magnet:?xt=urn:btih:%d-%d">复制</button></td></tr>`,
-			group, episode, episode, group, episode)
+		return fmt.Sprintf(`<tr data-subtitle-group-id="%d" data-magnet="magnet:?xt=urn:btih:%d-%d">
+			<td><a class="yz-table__name">第 %d 集</a></td></tr>`, group, group, episode, episode)
 	}
 	table := func(rows ...string) string {
-		return `<div class="episode-table"><table><tbody>` + strings.Join(rows, "") + `</tbody></table></div>`
+		return `<table class="yz-table"><tbody>` + strings.Join(rows, "") + `</tbody></table>`
 	}
 	const expandPath = "/Home/ExpandEpisodeTable"
 	requests := map[string]int{}
@@ -386,11 +377,12 @@ func TestGetBangumiDetailLoadsAllReleaseGroupResources(t *testing.T) {
 		requests: requests,
 		statuses: statuses,
 		responses: map[string]string{
-			"/Home/Bangumi/1": `<h1>番剧</h1><div class="subgroup-text" id="10"><a href="/Home/PublishGroup/10">甲组</a></div>` +
+			"/Home/Bangumi/1": `<h1 class="yz-t-title">番剧</h1>
+				<section class="yz-gsec" data-subtitle-group-id="10"><h2 class="yz-gsec__title">甲组</h2>` +
 				table(row(10, 3)) +
-				`<a class="js-expand-episode" data-bangumiid="1" data-subtitlegroupid="10" data-take="2">显示更多</a>
-				<div class="subgroup-text" id="20"><a href="/Home/PublishGroup/20">乙组</a></div>` +
-				table(row(20, 1)),
+				`<button class="js-more-episodes" data-take="2">显示更多</button></section>
+				<section class="yz-gsec" data-subtitle-group-id="20"><h2 class="yz-gsec__title">乙组</h2>` +
+				table(row(20, 1)) + `</section>`,
 			expandPath + "?bangumiId=1&subtitleGroupId=10&take=2":  table(row(10, 3), row(10, 2)),
 			expandPath + "?bangumiId=1&subtitleGroupId=10&take=52": table(row(10, 3), row(10, 2), row(10, 1)),
 		},
@@ -424,10 +416,6 @@ func TestGetBangumiDetailLoadsAllReleaseGroupResources(t *testing.T) {
 }
 
 func detailDocument(name, subgroupID, subgroupName string) string {
-	return `<html><body>
-		<h1>` + name + `</h1>
-		<section class="subgroup" data-subgroupid="` + subgroupID + `">
-			<a href="/Home/PublishGroup/` + subgroupID + `">` + subgroupName + `</a>
-		</section>
-	</body></html>`
+	return `<h1 class="yz-t-title">` + name + `</h1>
+		<a class="yz-gnav__item" href="#` + subgroupID + `"><span>` + subgroupName + `</span></a>`
 }
